@@ -356,6 +356,65 @@ pub fn observe_runtime(config_path: &Path) -> RuntimeObservation {
     }
 }
 
+/// Signal only the process identified by a fresh, config-bound runtime
+/// snapshot. A numeric pidfile alone cannot distinguish a recycled PID from
+/// the daemon that originally wrote it.
+pub fn request_runtime_reload(config_path: &Path) -> Result<u32> {
+    let observation = observe_runtime(config_path);
+    anyhow::ensure!(
+        observation.ready(),
+        "Cannot reload daemon: runtime identity is {} for {}; start the daemon or wait for its live snapshot",
+        observation.status,
+        config_path.display()
+    );
+    let snapshot = observation
+        .snapshot
+        .context("Ready daemon observation has no runtime snapshot")?;
+    signal_identified_process(&snapshot.identity, libc::SIGHUP)?;
+    Ok(snapshot.identity.pid)
+}
+
+fn signal_identified_process(identity: &ProcessIdentity, signal: libc::c_int) -> Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let pid = libc::pid_t::try_from(identity.pid).context("Invalid daemon process ID")?;
+    anyhow::ensure!(pid > 0, "Invalid daemon process ID");
+    // SAFETY: pid and flags are scalar syscall arguments. On success the
+    // returned descriptor is owned here and is closed by OwnedFd.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error()).context(
+            "Cannot acquire stable daemon process handle; safe reload requires Linux pidfd support",
+        );
+    }
+    // SAFETY: pidfd_open returned a new, valid descriptor, transferred once.
+    let process = unsafe { OwnedFd::from_raw_fd(raw as libc::c_int) };
+    // Recheck after opening the handle: the numeric PID may have been reused
+    // between observing the runtime snapshot and pidfd_open. Once verified,
+    // the handle cannot be retargeted if the daemon exits before signaling.
+    anyhow::ensure!(
+        identity.matches_live_process()?,
+        "Daemon process identity changed; refusing to signal PID {}",
+        identity.pid
+    );
+    // SAFETY: process is a live owned pidfd; null siginfo requests ordinary
+    // signal semantics, and zero flags select exactly that process.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            process.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0_u32,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("Failed signaling identified daemon process");
+    }
+    Ok(())
+}
+
 fn observe_runtime_at(config_path: &Path, runtime_path: &Path) -> RuntimeObservation {
     let observation = || -> Result<RuntimeObservation> {
         let bytes = match fs::read(runtime_path) {
@@ -1192,8 +1251,14 @@ pub fn write_pidfile(path: &std::path::Path, pid: u32) -> anyhow::Result<()> {
 }
 
 /// Remove the pidfile if present; missing is success.
-pub fn remove_pidfile(path: &std::path::Path) {
-    let _ = std::fs::remove_file(path);
+pub fn remove_pidfile(path: &std::path::Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("Failed removing daemon pidfile {}", path.display()))
+        }
+    }
 }
 
 /// True when `pid` refers to a live process. `kill(pid, 0)` returns EPERM
@@ -1218,6 +1283,27 @@ pub fn process_alive(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pidfd_signaling_rechecks_birth_and_boot_before_delivery() -> Result<()> {
+        let identity = ProcessIdentity::current()?;
+        // Signal zero exercises the actual pidfd syscall without installing
+        // a process-wide handler or disrupting other tests.
+        signal_identified_process(&identity, 0)?;
+        let mut reused = identity.clone();
+        reused.start_ticks = reused.start_ticks.saturating_add(1);
+        assert!(signal_identified_process(&reused, 0)
+            .unwrap_err()
+            .to_string()
+            .contains("identity changed"));
+        let mut previous_boot = identity.clone();
+        previous_boot.boot_id = "previous-boot".into();
+        assert!(signal_identified_process(&previous_boot, 0).is_err());
+        let mut invalid = identity;
+        invalid.pid = 0;
+        assert!(signal_identified_process(&invalid, 0).is_err());
+        Ok(())
+    }
 
     async fn live_fixture(config_path: &Path, port: u16) -> Result<LiveRuntimeSnapshot> {
         let runtime = RuntimeState::new(Some("live-observer".into()));
@@ -2119,8 +2205,19 @@ mod tests {
         write_pidfile(&path, 999).unwrap();
         assert_eq!(read_pidfile(&path), Some(999));
 
-        remove_pidfile(&path);
+        remove_pidfile(&path).unwrap();
         assert_eq!(read_pidfile(&path), None);
+    }
+
+    #[test]
+    fn pidfile_cleanup_distinguishes_absence_from_real_removal_failure() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        remove_pidfile(&work.join("absent.pid"))?;
+        let not_a_file = work.join("not-a-file.pid");
+        fs::create_dir(&not_a_file)?;
+        assert!(remove_pidfile(&not_a_file).is_err());
+        assert!(not_a_file.is_dir());
+        Ok(())
     }
 
     #[test]

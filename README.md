@@ -212,13 +212,17 @@ sudo rust_proxy deactivate --keep-rules
 ```
 
 ### `rust_proxy reload`
-Trigger a configuration reload of the running daemon (sends SIGHUP via the
-pidfile). Equivalent to `kill -HUP $(cat /run/rust_proxy.pid)` but with
-clear success/failure feedback.
+Request a configuration reload from the identified running daemon. The command
+checks a fresh runtime snapshot against the selected configuration, process birth,
+boot identity, and listener ownership, then sends SIGHUP through a stable Linux
+process handle. A stale pidfile cannot cause an unrelated process to be signaled.
 
 ```bash
 sudo rust_proxy reload
 ```
+
+The response confirms `signal_sent`; inspect `status` for the actual reload
+result. Explicit CLI reload requires Linux pidfd support (Linux 5.3 or newer).
 
 The daemon also watches the configuration file, including atomic replacement
 by an editor. Valid changes apply without restarting the process or dropping
@@ -243,8 +247,11 @@ still requires the daemon's socket marking safety check.
 
 ### `rust_proxy cleanup-stale`
 Clear firewall/pid state left by a crashed daemon (SIGKILL, OOM, panic).
-Refuses while a live daemon holds the pidfile. Invoked automatically by the
-systemd unit's `ExecStartPre`; safe to run manually.
+Holds the same exclusive ownership lock as daemon startup through inspection
+and removal, refusing while a daemon owns it. Orphaned primary and temporary
+ipsets are also removed, even if the chain is already absent. Removal failures
+are reported instead of claiming success. Invoked automatically by the systemd
+unit's `ExecStartPre`; safe to run manually.
 
 ```bash
 sudo rust_proxy cleanup-stale

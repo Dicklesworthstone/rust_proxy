@@ -264,6 +264,122 @@ fn reload_fields_generation(status: &serde_json::Value) -> Result<u64> {
         .context("live applied generation")
 }
 
+#[tokio::test]
+async fn reload_cli_uses_live_identity_and_rejects_stale_or_foreign_snapshots() -> Result<()> {
+    require_non_root();
+    let proxy = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let listen_port = free_listen_port();
+    let home = write_test_config(proxy.port, listen_port, "verified-reload")?;
+    let mut child = reload_fields_spawn(&home)?;
+    let address = ([127, 0, 0, 1], listen_port).into();
+    wait_for_listener(address, &home, &mut child).await?;
+    let state_dir = home.temp.path().join(".state/rust_proxy");
+    let run_reload = |config: &Path, state: &Path| -> Result<std::process::Output> {
+        Ok(Command::new(env!("CARGO_BIN_EXE_rust_proxy"))
+            .arg("reload")
+            .env("RUST_PROXY_CONFIG", config)
+            .env("RUST_PROXY_STATE_DIR", state)
+            .env_remove("RUST_PROXY_OUTPUT_FORMAT")
+            .env_remove("TOON_DEFAULT_FORMAT")
+            .output()?)
+    };
+
+    let mut status = reload_fields_wait(&home, &mut child, |_| true).await?;
+    for _ in 0..3 {
+        let generation = reload_fields_generation(&status)?;
+        let sent = run_reload(&home.config_path, &state_dir)?;
+        assert!(
+            sent.status.success(),
+            "{}",
+            String::from_utf8_lossy(&sent.stderr)
+        );
+        let payload: serde_json::Value = serde_json::from_slice(&sent.stdout)?;
+        assert_eq!(payload["signal_sent"], true);
+        assert_eq!(payload["pid"], child.0.id());
+        // A command success means the signal was sent. Observe its actual
+        // application separately, then require byte-exact traffic afterward.
+        status = reload_fields_wait(&home, &mut child, |status| {
+            reload_fields_generation(status).is_ok_and(|next| next > generation)
+        })
+        .await?;
+        tunnel_attempt(address).await?;
+    }
+
+    let log_path = home.temp.path().join("fields-daemon.stderr.log");
+    let signals_before = read_stderr(&log_path).matches("SIGHUP received").count();
+    assert!(signals_before >= 3);
+    let foreign_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    for (case, expected) in [
+        ("reused", "dead"),
+        ("boot", "dead"),
+        ("foreign", "foreign"),
+        ("stale", "stale"),
+        ("stopped", "stopped"),
+        ("listener", "listener_missing"),
+        ("absent", "absent"),
+    ] {
+        let isolated = home.temp.path().join(format!("reload-{case}"));
+        std::fs::create_dir(&isolated)?;
+        // Each negative starts fresh so an old timestamp cannot accidentally
+        // satisfy a different rejection case.
+        let mut snapshot: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state_dir.join("runtime.json"))?)?;
+        match case {
+            "reused" => {
+                let start = snapshot["identity"]["start_ticks"]
+                    .as_u64()
+                    .context("snapshot birth time")?;
+                snapshot["identity"]["start_ticks"] = (start + 1).into();
+            }
+            "boot" => snapshot["identity"]["boot_id"] = "different-boot".into(),
+            "foreign" => {
+                snapshot["config_path"] = home
+                    .temp
+                    .path()
+                    .join("other.toml")
+                    .to_string_lossy()
+                    .into_owned()
+                    .into();
+            }
+            "stale" => snapshot["captured_boot_nanos"] = 0_u64.into(),
+            "stopped" => snapshot["ready"] = false.into(),
+            "listener" => {
+                snapshot["applied"]["config"]["settings"]["listen_port"] =
+                    foreign_listener.local_addr()?.port().into()
+            }
+            "absent" => {}
+            _ => unreachable!(),
+        }
+        if case != "absent" {
+            std::fs::write(
+                isolated.join("runtime.json"),
+                serde_json::to_vec(&snapshot)?,
+            )?;
+        }
+        let refused = run_reload(&home.config_path, &isolated)?;
+        assert!(
+            !refused.status.success(),
+            "accepted {case} runtime identity"
+        );
+        let payload: serde_json::Value = serde_json::from_slice(&refused.stdout)?;
+        assert_eq!(payload["signal_sent"], false, "{case}: {payload}");
+        assert!(
+            payload["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains(&format!("runtime identity is {expected}"))),
+            "{case} failed for the wrong reason: {payload}"
+        );
+        assert_alive(&mut child.0, case);
+        tunnel_attempt(address).await?;
+    }
+    assert_eq!(
+        read_stderr(&log_path).matches("SIGHUP received").count(),
+        signals_before,
+        "a rejected runtime identity still delivered a signal"
+    );
+    Ok(())
+}
+
 fn reload_fields_health<'a>(
     status: &'a serde_json::Value,
     id: &str,

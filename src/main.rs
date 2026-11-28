@@ -1165,6 +1165,8 @@ enum CleanupAction {
     /// Crash leftovers present: clear rules and/or remove the stale pidfile.
     ClearStale {
         had_chain: bool,
+        had_ipset: bool,
+        had_temporary_ipset: bool,
         stale_pid: Option<u32>,
     },
 }
@@ -1173,6 +1175,8 @@ fn cleanup_action(
     pidfile_pid: Option<u32>,
     is_alive: impl Fn(u32) -> bool,
     chain_present: bool,
+    ipset_present: bool,
+    temporary_ipset_present: bool,
 ) -> CleanupAction {
     if let Some(pid) = pidfile_pid {
         if is_alive(pid) {
@@ -1180,9 +1184,11 @@ fn cleanup_action(
         }
     }
     let stale_pid = pidfile_pid.filter(|pid| !is_alive(*pid));
-    if chain_present || stale_pid.is_some() {
+    if chain_present || ipset_present || temporary_ipset_present || stale_pid.is_some() {
         CleanupAction::ClearStale {
             had_chain: chain_present,
+            had_ipset: ipset_present,
+            had_temporary_ipset: temporary_ipset_present,
             stale_pid,
         }
     } else {
@@ -1190,80 +1196,67 @@ fn cleanup_action(
     }
 }
 
-/// What `reload` should do given the pidfile contents. Pure for tests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReloadAction {
-    /// No pidfile: no daemon was started (or state was cleaned up).
-    NoDaemon,
-    /// Pidfile holds a dead pid: stale leftover, nothing to signal.
-    Stale(u32),
-    /// Pidfile holds a live pid: signal it.
-    Signal(u32),
-}
-
-fn reload_action(pidfile_pid: Option<u32>, is_alive: impl Fn(u32) -> bool) -> ReloadAction {
-    match pidfile_pid {
-        None => ReloadAction::NoDaemon,
-        Some(pid) if is_alive(pid) => ReloadAction::Signal(pid),
-        Some(pid) => ReloadAction::Stale(pid),
-    }
-}
-
 fn reload_cmd(output: &OutputDispatcher) -> Result<()> {
-    let pid_path = std::path::PathBuf::from(state::DEFAULT_PID_PATH);
-    let action = reload_action(state::read_pidfile(&pid_path), state::process_alive);
-    match action {
-        ReloadAction::NoDaemon => {
-            output.print_json(&serde_json::json!({"reloaded": false, "reason": "no daemon"}));
-            bail!(
-                "No running daemon found (no pidfile at {}). Start it with \
-                 `sudo rust_proxy daemon`.",
-                pid_path.display()
-            );
-        }
-        ReloadAction::Stale(pid) => {
+    match state::request_runtime_reload(&config::config_path()?) {
+        Ok(pid) => {
             output.print_json(&serde_json::json!({
-                "reloaded": false,
-                "reason": "stale pidfile",
-                "stale_pid": pid,
+                "signal_sent": true,
+                "pid": pid,
+                "message": "Reload signal sent; check status for the reload result",
             }));
-            bail!(
-                "Pidfile {} points at dead pid {pid}; run \
-                 `sudo rust_proxy cleanup-stale`.",
-                pid_path.display()
-            );
-        }
-        ReloadAction::Signal(pid) => {
-            // SAFETY: SIGHUP to a valid pid triggers the daemon's reload
-            // path; no data is mutated by the signal itself.
-            let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGHUP) };
-            if rc != 0 {
-                let err = std::io::Error::last_os_error();
-                output.print_json(&serde_json::json!({
-                    "reloaded": false,
-                    "reason": format!("signal failed: {err}"),
-                    "pid": pid,
-                }));
-                bail!("Failed to send SIGHUP to pid {pid}: {err}");
-            }
-            output.print_json(&serde_json::json!({"reloaded": true, "pid": pid}));
             Ok(())
+        }
+        Err(error) => {
+            output.print_json(&serde_json::json!({
+                "signal_sent": false,
+                "reason": error.to_string(),
+            }));
+            Err(error)
         }
     }
 }
 
 fn cleanup_stale_cmd(output: &OutputDispatcher) -> Result<()> {
+    iptables::require_root()?;
     let config = AppConfig::load()?;
-    let pid_path = std::path::PathBuf::from(state::DEFAULT_PID_PATH);
-    let pidfile_pid = state::read_pidfile(&pid_path);
-    let snapshot = iptables::chain_snapshot(&config.settings.chain_name)?;
+    cleanup_stale_owned(
+        &config,
+        std::path::Path::new(state::DEFAULT_PID_PATH),
+        std::path::Path::new(state::DEFAULT_LOCK_PATH),
+        output,
+    )
+}
 
-    match cleanup_action(pidfile_pid, state::process_alive, snapshot.present) {
+fn cleanup_stale_owned(
+    config: &AppConfig,
+    pid_path: &std::path::Path,
+    lock_path: &std::path::Path,
+    output: &OutputDispatcher,
+) -> Result<()> {
+    // Hold the same process-lifetime lock as daemon startup before inspecting
+    // any ownership or kernel state, through the final removal. A pidfile
+    // check alone races a new daemon between its lock acquisition and write.
+    let _ownership = state::DaemonOwnership::acquire(lock_path)?;
+    let pidfile_pid = state::read_pidfile(pid_path);
+    let snapshot = iptables::chain_snapshot(&config.settings.chain_name)?;
+    let had_ipset = iptables::ipset_present(&config.settings.ipset_name)?;
+    let had_temporary_ipset = config.settings.ipset_name.len() <= 27
+        && iptables::ipset_present(&format!("{}_tmp", config.settings.ipset_name))?;
+
+    match cleanup_action(
+        pidfile_pid,
+        state::process_alive,
+        snapshot.present,
+        had_ipset,
+        had_temporary_ipset,
+    ) {
         CleanupAction::RefuseLive(pid) => {
             output.print_json(&serde_json::json!({
                 "cleared": false,
                 "live_daemon_pid": pid,
                 "had_chain": snapshot.present,
+                "had_ipset": had_ipset,
+                "had_temporary_ipset": had_temporary_ipset,
                 "stale_pid_removed": null,
             }));
             bail!("Daemon is alive (pid {pid}); refusing to clear state it owns.");
@@ -1273,35 +1266,30 @@ fn cleanup_stale_cmd(output: &OutputDispatcher) -> Result<()> {
                 "cleared": false,
                 "live_daemon_pid": null,
                 "had_chain": false,
+                "had_ipset": false,
+                "had_temporary_ipset": false,
                 "stale_pid_removed": null,
             }));
             Ok(())
         }
         CleanupAction::ClearStale {
             had_chain,
+            had_ipset,
+            had_temporary_ipset,
             stale_pid,
         } => {
-            // Removal mutates firewall state; mirror deactivate's rule of
-            // only attempting as root.
-            if !iptables::require_root().is_ok() {
-                bail!(
-                    "Found stale state (chain: {had_chain}, stale pidfile: {}) \
-                     but root is required to remove it. Re-run with sudo.",
-                    stale_pid
-                        .map(|p| p.to_string())
-                        .unwrap_or_else(|| "none".to_string()),
-                );
-            }
-            if had_chain {
+            if had_chain || had_ipset || had_temporary_ipset {
                 iptables::clear_rules(&config.settings.chain_name, &config.settings.ipset_name)?;
             }
             if stale_pid.is_some() {
-                state::remove_pidfile(&pid_path);
+                state::remove_pidfile(pid_path)?;
             }
             output.print_json(&serde_json::json!({
                 "cleared": true,
                 "live_daemon_pid": null,
                 "had_chain": had_chain,
+                "had_ipset": had_ipset,
+                "had_temporary_ipset": had_temporary_ipset,
                 "stale_pid_removed": stale_pid,
             }));
             Ok(())
@@ -3963,14 +3951,18 @@ impl DaemonResources {
         } else {
             Ok(())
         };
-        if self.pid_written {
+        let pid_result = if self.pid_written {
             self.pid_written = false;
             let path = std::path::Path::new(state::DEFAULT_PID_PATH);
             if state::read_pidfile(path) == Some(std::process::id()) {
-                state::remove_pidfile(path);
+                state::remove_pidfile(path)
+            } else {
+                Ok(())
             }
-        }
-        result
+        } else {
+            Ok(())
+        };
+        result.and(pid_result)
     }
 }
 
@@ -5709,15 +5701,91 @@ mod tests {
     }
 
     #[test]
-    fn test_reload_action_all_cases() {
-        // No pidfile: nothing to signal.
-        assert_eq!(reload_action(None, |_| true), ReloadAction::NoDaemon);
-        // Live daemon: signal it.
+    fn cleanup_action_recognizes_orphaned_primary_and_temporary_sets() {
+        for (primary, temporary) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(
+                cleanup_action(None, |_| false, false, primary, temporary),
+                CleanupAction::ClearStale {
+                    had_chain: false,
+                    had_ipset: primary,
+                    had_temporary_ipset: temporary,
+                    stale_pid: None,
+                }
+            );
+        }
         assert_eq!(
-            reload_action(Some(7), |pid| pid == 7),
-            ReloadAction::Signal(7)
+            cleanup_action(None, |_| false, false, false, false),
+            CleanupAction::NothingStale
         );
-        // Dead pid: stale leftover, refuse to signal.
-        assert_eq!(reload_action(Some(7), |_| false), ReloadAction::Stale(7));
+        assert_eq!(
+            cleanup_action(Some(7), |_| true, false, true, true),
+            CleanupAction::RefuseLive(7)
+        );
+    }
+
+    thread_local! {
+        static CLEANUP_LOCK_PATH: std::cell::RefCell<PathBuf> = const { std::cell::RefCell::new(PathBuf::new()) };
+        static CLEANUP_COMMANDS: std::cell::RefCell<Vec<(String, Vec<String>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn cleanup_owned_backend(program: &str, args: &[&str], _: Option<&str>) -> Result<String> {
+        CLEANUP_LOCK_PATH.with(|path| {
+            assert!(
+                state::DaemonOwnership::acquire(&path.borrow()).is_err(),
+                "a competing daemon acquired ownership during cleanup"
+            );
+        });
+        CLEANUP_COMMANDS.with(|commands| {
+            commands.borrow_mut().push((
+                program.into(),
+                args.iter().map(|value| (*value).into()).collect(),
+            ));
+        });
+        if args.contains(&"-D") {
+            bail!("controlled OUTPUT removal failure");
+        }
+        // Empty chain listing, but successful ipset probes: this is the
+        // interrupted-startup case with orphaned sets and no chain/pidfile.
+        Ok(String::new())
+    }
+
+    #[test]
+    fn stale_cleanup_excludes_new_daemons_before_probing_and_through_failure() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let lock_path = work.join("daemon.lock");
+        let pid_path = work.join("daemon.pid");
+        let config = AppConfig::default();
+        let output = OutputDispatcher::from_flags(true, false, None);
+        CLEANUP_LOCK_PATH.with(|path| *path.borrow_mut() = lock_path.clone());
+        CLEANUP_COMMANDS.with(|commands| commands.borrow_mut().clear());
+
+        let starting_daemon = state::DaemonOwnership::acquire(&lock_path)?;
+        let refused = iptables::with_test_spawn(cleanup_owned_backend, || {
+            cleanup_stale_owned(&config, &pid_path, &lock_path, &output)
+        });
+        assert!(refused.is_err());
+        CLEANUP_COMMANDS.with(|commands| assert!(commands.borrow().is_empty()));
+        drop(starting_daemon);
+
+        let failed = iptables::with_test_spawn(cleanup_owned_backend, || {
+            cleanup_stale_owned(&config, &pid_path, &lock_path, &output)
+        });
+        assert!(failed
+            .unwrap_err()
+            .to_string()
+            .contains("controlled OUTPUT removal failure"));
+        CLEANUP_COMMANDS.with(|commands| {
+            let commands = commands.borrow();
+            for name in [
+                config.settings.ipset_name.clone(),
+                format!("{}_tmp", config.settings.ipset_name),
+            ] {
+                assert!(commands.contains(&("ipset".into(), vec!["list".into(), name.clone()])));
+                assert!(commands.contains(&("ipset".into(), vec!["destroy".into(), name])));
+            }
+        });
+        assert!(!pid_path.exists());
+        assert!(state::DaemonOwnership::acquire(&lock_path).is_ok());
+        Ok(())
     }
 }
