@@ -1233,9 +1233,10 @@ async fn daemon_load_balancing_routes_without_samples_and_with_boundary_weights(
         ("least_latency", 100, 100, (12, 0)),
         ("round_robin", 100, 100, (6, 6)),
         ("weighted", 3, 1, (9, 3)),
+        ("weighted", 3_000_000_000, 1_000_000_000, (9, 3)),
         ("weighted", 0, 7, (0, 12)),
         ("weighted", 0, 0, (12, 0)),
-        ("weighted", u32::MAX, u32::MAX, (12, 0)),
+        ("weighted", u32::MAX, u32::MAX, (6, 6)),
     ] {
         let alpha = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
         let beta = MockProxy::new(0, MockBehavior::TunnelEcho).await?;

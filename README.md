@@ -397,6 +397,20 @@ connect_initial_backoff_ms = 100
 connect_max_backoff_ms = 5000
 ```
 
+### Load balancing
+
+Set `settings.load_balance_strategy` to `single`, `round_robin`, `least_latency`,
+or `weighted`. Weighted routing uses each proxy's `weight` as a relative share:
+`3:1` and `3000000000:1000000000` produce the same smooth distribution. Equal
+weights alternate fairly even at the maximum `u32` value; requests are not
+grouped into weight-sized bursts. Eligible membership or weight changes start
+a new primary scheduling cycle.
+
+Zero-weight proxies are excluded when an eligible positive-weight proxy exists.
+If all eligible weights are zero, the first eligible proxy remains the fallback.
+Unhealthy proxies are excluded from normal selection; `least_latency` uses the
+first eligible proxy until usable latency samples exist.
+
 ## Running as a systemd Service
 
 For production deployments, run rust_proxy as a systemd service for automatic startup and restart on failure.
