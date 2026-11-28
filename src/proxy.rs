@@ -247,7 +247,7 @@ pub async fn run_proxy(
             if let Err(err) =
                 handle_connection(client, upstream_clone, state_clone, retry_config).await
             {
-                tracing::warn!("connection error: {err}");
+                tracing::warn!("connection error: {err:#}");
             }
         });
     }
@@ -347,7 +347,7 @@ pub async fn run_proxy_with_load_balancing(
             )
             .await
             {
-                tracing::warn!("connection error: {err}");
+                tracing::warn!("connection error: {err:#}");
             }
         });
     };
@@ -585,7 +585,9 @@ async fn connect_selected_with_failover(
                     try_proxy_connect(&upstream, target.0, target.1, retry_config),
                 )
                 .await
-                .context("Proxy CONNECT attempt exhausted its remaining budget")
+                .context(
+                    "Proxy CONNECT establishment timed out (candidate exhausted its remaining budget)",
+                )
                 .and_then(|result| result)
                 .map(|(socket, trailer)| (upstream, socket, trailer)),
                 Err(error) => Err(error),
@@ -635,7 +637,8 @@ async fn connect_selected_with_failover(
             if !attempt_error_recorded {
                 metrics::record_request_timeout(&selected_id);
             }
-            Err(error).context("Proxy failover establishment timed out (ten-second total budget)")
+            Err(error)
+                .context("Proxy CONNECT establishment timed out (ten-second total failover budget)")
         }
     }
 }

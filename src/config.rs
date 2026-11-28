@@ -36,7 +36,13 @@ impl ProxyAuth {
             if let Some(key) = env {
                 std::env::var(key)
                     .map(Some)
-                    .context("Proxy credential environment variable not set or not UTF-8")
+                    // VarError::NotUnicode owns the raw secret. Do not retain
+                    // it in an anyhow cause that diagnostic formatting can expose.
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "Proxy credential environment variable not set or not UTF-8"
+                        )
+                    })
             } else {
                 Ok(config.clone().or(url))
             }
@@ -2179,6 +2185,42 @@ pub(crate) mod tests {
             assert!(!format!("{error:#}").contains("sentinel"));
             assert!(!format!("{auth:?}").contains("sentinel"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proxy_environment_errors_redact_non_utf8_credentials_from_every_error_format() {
+        use std::os::unix::ffi::OsStringExt;
+        const KEY: &str = "RUST_PROXY_TEST_NON_UTF8_AUTH_SECRET";
+        struct RestoreEnv(Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var(KEY, value),
+                    None => std::env::remove_var(KEY),
+                }
+            }
+        }
+        let _restore = RestoreEnv(std::env::var_os(KEY));
+        std::env::set_var(
+            KEY,
+            std::ffi::OsString::from_vec(b"sentinel-private-password-\xff".to_vec()),
+        );
+        let auth = ProxyAuth {
+            username: Some("user".into()),
+            password_env: Some(KEY.into()),
+            ..ProxyAuth::default()
+        };
+        let error = auth.resolve(None, None).unwrap_err();
+        for rendered in [
+            format!("{error}"),
+            format!("{error:#}"),
+            format!("{error:?}"),
+        ] {
+            assert!(rendered.contains("Proxy credential environment variable"));
+            assert!(!rendered.contains("sentinel-private-password"));
+        }
+        assert_eq!(error.chain().count(), 1, "raw secret survived as a cause");
     }
 
     #[test]
