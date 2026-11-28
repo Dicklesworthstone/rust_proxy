@@ -411,6 +411,22 @@ If all eligible weights are zero, the first eligible proxy remains the fallback.
 Unhealthy proxies are excluded from normal selection; `least_latency` uses the
 first eligible proxy until usable latency samples exist.
 
+### Connection recovery
+
+With `settings.auto_failover = true`, a selected upstream that fails before
+establishing its CONNECT tunnel can be replaced by another eligible proxy for
+that connection. Attempts share one ten-second establishment budget, with time
+reserved for the remaining candidates so a silent primary cannot consume it all.
+Alternative selection follows the configured strategy, retains zero-weight
+exclusions, and uses separate bounded scheduling state from new connections.
+
+Recovery does not rewrite the configured preference or declare a proxy unhealthy
+because one destination failed. Health probes still drive global failover and
+failback. Setting `auto_failover = false` disables these connection-level
+alternatives. Once a tunnel is established, application data is never replayed
+through another endpoint. The existing degradation policy and explicit opt-in
+for direct fallback still govern connections with no eligible proxy.
+
 ## Running as a systemd Service
 
 For production deployments, run rust_proxy as a systemd service for automatic startup and restart on failure.

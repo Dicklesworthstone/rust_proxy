@@ -416,100 +416,84 @@ async fn handle_connection_with_load_balancing(
     };
 
     // If no healthy proxy, apply degradation policy
-    let (proxy_id, upstream, mut upstream_socket) =
-        match proxy_id {
-            Some(id) => {
-                // Find the proxy config
-                let proxy_cfg = config
-                    .proxies
-                    .iter()
-                    .find(|p| p.id == id)
-                    .ok_or_else(|| anyhow!("Selected proxy '{}' not found in config", id))?;
+    let (proxy_id, upstream, mut upstream_socket) = match proxy_id {
+        Some(id) => {
+            tracing::debug!(
+                proxy = %id,
+                strategy = ?config.settings.load_balance_strategy,
+                client = %client_addr,
+                "Selected proxy for connection"
+            );
 
-                // Create upstream proxy from config
-                let upstream = UpstreamProxy::from_config(proxy_cfg)?;
-
-                tracing::debug!(
-                    proxy = %id,
-                    strategy = ?config.settings.load_balance_strategy,
-                    client = %client_addr,
-                    "Selected proxy for connection"
-                );
-
-                let (socket, trailer) =
-                    match try_proxy_connect(&upstream, &target_host, target_port, &retry_config)
-                        .await
-                    {
-                        Ok(connected) => connected,
-                        Err(err) => {
-                            if is_timeout(&err) {
-                                metrics::record_request_timeout(&id);
-                            } else {
-                                metrics::record_request_error(&id);
-                            }
-                            return Err(err);
-                        }
-                    };
-                if !trailer.is_empty() {
-                    if let Err(e) = forward_trailer_to_client(&mut client, &trailer).await {
-                        metrics::record_request_error(&id);
-                        return Err(e);
-                    }
-                }
-
-                (id, upstream, socket)
-            }
-            None => {
-                // No healthy proxy - apply degradation policy
-                match handle_degradation(
-                    &config,
-                    &state,
-                    &runtime,
-                    &target_host,
-                    target_port,
-                    &retry_config,
-                    &mut client,
-                )
-                .await
-                {
-                    Ok(Some((socket, id, upstream))) => {
-                        tracing::info!(
-                            proxy = %id,
-                            client = %client_addr,
-                            policy = ?config.settings.degradation_policy,
-                            "Degradation policy succeeded"
-                        );
-                        (id, upstream, socket)
-                    }
-                    Ok(None) => {
-                        // Degradation delay not yet elapsed - use fail_closed behavior
-                        tracing::warn!(
-                            client = %client_addr,
-                            delay_secs = config.settings.degradation_delay_secs,
-                            "Rejecting connection: no healthy proxy (within degradation delay)"
-                        );
-                        if let Err(err) = send_degradation_error(&mut client).await {
-                            tracing::debug!(error = %err, "Failed to send degradation response");
-                        }
-                        return Err(anyhow!(
-                            "No healthy proxy available (within degradation delay)"
-                        ));
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            client = %client_addr,
-                            error = %e,
-                            policy = ?config.settings.degradation_policy,
-                            "Degradation policy failed"
-                        );
-                        if let Err(err) = send_degradation_error(&mut client).await {
-                            tracing::debug!(error = %err, "Failed to send degradation response");
-                        }
-                        return Err(e);
-                    }
+            let (id, upstream, socket, trailer) = connect_selected_with_failover(
+                id,
+                &config,
+                &state,
+                &load_balancer,
+                (&target_host, target_port),
+                &retry_config,
+            )
+            .await?;
+            if !trailer.is_empty() {
+                if let Err(e) = forward_trailer_to_client(&mut client, &trailer).await {
+                    metrics::record_request_error(&id);
+                    return Err(e);
                 }
             }
-        };
+
+            (id, upstream, socket)
+        }
+        None => {
+            // No healthy proxy - apply degradation policy
+            match handle_degradation(
+                &config,
+                &state,
+                &runtime,
+                &target_host,
+                target_port,
+                &retry_config,
+                &mut client,
+            )
+            .await
+            {
+                Ok(Some((socket, id, upstream))) => {
+                    tracing::info!(
+                        proxy = %id,
+                        client = %client_addr,
+                        policy = ?config.settings.degradation_policy,
+                        "Degradation policy succeeded"
+                    );
+                    (id, upstream, socket)
+                }
+                Ok(None) => {
+                    // Degradation delay not yet elapsed - use fail_closed behavior
+                    tracing::warn!(
+                        client = %client_addr,
+                        delay_secs = config.settings.degradation_delay_secs,
+                        "Rejecting connection: no healthy proxy (within degradation delay)"
+                    );
+                    if let Err(err) = send_degradation_error(&mut client).await {
+                        tracing::debug!(error = %err, "Failed to send degradation response");
+                    }
+                    return Err(anyhow!(
+                        "No healthy proxy available (within degradation delay)"
+                    ));
+                }
+                Err(e) => {
+                    tracing::error!(
+                        client = %client_addr,
+                        error = %e,
+                        policy = ?config.settings.degradation_policy,
+                        "Degradation policy failed"
+                    );
+                    if let Err(err) = send_degradation_error(&mut client).await {
+                        tracing::debug!(error = %err, "Failed to send degradation response");
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    };
 
     // Create connection guard to track metrics (RAII pattern)
     // This will automatically decrement active connections and record duration on drop
@@ -538,6 +522,122 @@ async fn handle_connection_with_load_balancing(
         .await;
 
     Ok(())
+}
+
+/// Establish a tunnel before consuming or relaying any application bytes.
+/// A selected endpoint can fail between health probes; retry only eligible
+/// alternatives from this connection's captured configuration/health generation.
+/// Target-specific CONNECT failures never change the daemon's global health or
+/// effective preference, and an established tunnel is never replayed elsewhere.
+async fn connect_selected_with_failover(
+    mut selected_id: String,
+    config: &AppConfig,
+    state: &StateStore,
+    load_balancer: &LoadBalancer,
+    target: (&str, u16),
+    retry_config: &RetryConfig,
+) -> Result<(String, UpstreamProxy, TcpStream, Vec<u8>)> {
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs(TRY_ALL_TIMEOUT_PER_PROXY_SECS);
+    let mut attempt_error_recorded = false;
+    let establishment = async {
+        let mut remaining = Vec::new();
+        if config.settings.auto_failover {
+            for proxy in &config.proxies {
+                if proxy.id != selected_id
+                    && state.get_health_status(&proxy.id).await
+                        != crate::state::HealthStatus::Unhealthy
+                {
+                    remaining.push(proxy.clone());
+                }
+            }
+            // Zero is an exclusion whenever the original weighted eligible
+            // set has a positive weight. Removing failed positive candidates
+            // must not turn an intentionally excluded endpoint into an
+            // all-zero fallback. Preserve the configured all-zero contract.
+            if config.settings.load_balance_strategy == crate::config::LoadBalanceStrategy::Weighted
+                && (config
+                    .proxies
+                    .iter()
+                    .any(|proxy| proxy.id == selected_id && proxy.weight > 0)
+                    || remaining.iter().any(|proxy| proxy.weight > 0))
+            {
+                remaining.retain(|proxy| proxy.weight > 0);
+            }
+        }
+
+        loop {
+            let proxy_cfg = config
+                .proxies
+                .iter()
+                .find(|proxy| proxy.id == selected_id)
+                .ok_or_else(|| anyhow!("Selected proxy '{}' not found in config", selected_id))?;
+            // Reserve a fair share of the remaining total budget for each
+            // eligible endpoint. A silent primary cannot consume the entire
+            // deadline while another endpoint could still carry this request.
+            let attempts_left =
+                u32::try_from(remaining.len().saturating_add(1)).unwrap_or(u32::MAX);
+            let attempt_budget =
+                deadline.saturating_duration_since(tokio::time::Instant::now()) / attempts_left;
+            let connected = match UpstreamProxy::from_config(proxy_cfg) {
+                Ok(upstream) => tokio::time::timeout(
+                    attempt_budget,
+                    try_proxy_connect(&upstream, target.0, target.1, retry_config),
+                )
+                .await
+                .context("Proxy CONNECT attempt exhausted its remaining budget")
+                .and_then(|result| result)
+                .map(|(socket, trailer)| (upstream, socket, trailer)),
+                Err(error) => Err(error),
+            };
+            match connected {
+                Ok((upstream, socket, trailer)) => {
+                    return Ok((selected_id.clone(), upstream, socket, trailer));
+                }
+                Err(error) => {
+                    if is_timeout(&error) {
+                        metrics::record_request_timeout(&selected_id);
+                    } else {
+                        metrics::record_request_error(&selected_id);
+                    }
+                    attempt_error_recorded = true;
+                    let next = load_balancer
+                        .select_fallback_proxy(
+                            config.settings.load_balance_strategy,
+                            &remaining,
+                            state,
+                        )
+                        .await;
+                    let Some(next) = next else {
+                        return Err(error).with_context(|| {
+                            format!("Proxy '{}' could not establish the tunnel", selected_id)
+                        });
+                    };
+                    tracing::warn!(
+                        from = %selected_id,
+                        to = %next,
+                        error = %error,
+                        "Selected proxy failed before tunnel establishment; trying an eligible alternative"
+                    );
+                    remaining.retain(|proxy| proxy.id != next);
+                    selected_id = next;
+                    attempt_error_recorded = false;
+                }
+            }
+        }
+    };
+
+    match tokio::time::timeout_at(deadline, establishment).await {
+        Ok(result) => result,
+        Err(error) => {
+            // Expiry while choosing an alternate must not count the previous
+            // attempt twice. Only an outstanding attempt owns a new timeout.
+            if !attempt_error_recorded {
+                metrics::record_request_timeout(&selected_id);
+            }
+            Err(error).context("Proxy failover establishment timed out (ten-second total budget)")
+        }
+    }
 }
 
 async fn send_degradation_error(stream: &mut TcpStream) -> Result<()> {
@@ -1355,6 +1455,182 @@ mod tests {
             }],
             ..AppConfig::default()
         }
+    }
+
+    #[tokio::test]
+    async fn selected_failover_excludes_unhealthy_and_preserves_early_tunnel_bytes() {
+        let failed = spawn_scripted_proxy(&[(0, b"HTTP/1.1 407 Rejected\r\n\r\n")], false).await;
+        let excluded = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let zero_weight = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let usable = spawn_scripted_proxy(
+            &[(0, b"HTTP/1.1 200 Established\r\n\r\nFALLBACK-EARLY")],
+            true,
+        )
+        .await;
+        let mut config = single_proxy_config(failed);
+        config.settings.load_balance_strategy = crate::config::LoadBalanceStrategy::Weighted;
+        config.proxies[0].id = "failed-selected-early".into();
+        let mut excluded_proxy =
+            single_proxy_config(excluded.local_addr().unwrap()).proxies[0].clone();
+        excluded_proxy.id = "excluded-selected-early".into();
+        excluded_proxy.priority = Some(0);
+        let mut usable_proxy = single_proxy_config(usable).proxies[0].clone();
+        usable_proxy.id = "usable-selected-early".into();
+        let mut zero_proxy =
+            single_proxy_config(zero_weight.local_addr().unwrap()).proxies[0].clone();
+        zero_proxy.id = "zero-selected-early".into();
+        zero_proxy.weight = 0;
+        config
+            .proxies
+            .extend([excluded_proxy, zero_proxy, usable_proxy]);
+        let state = StateStore::new_for_testing();
+        state
+            .record_health_check(
+                "excluded-selected-early",
+                false,
+                None,
+                Some("fixture exclusion".into()),
+                1,
+            )
+            .await;
+        let balancer = LoadBalancer::new();
+        let error_count = metrics::REQUESTS_TOTAL
+            .with_label_values(&["failed-selected-early", "error"])
+            .get();
+        let (id, _, mut socket, mut received) = connect_selected_with_failover(
+            "failed-selected-early".into(),
+            &config,
+            &state,
+            &balancer,
+            ("target.invalid", 443),
+            &RetryConfig {
+                max_retries: 0,
+                ..RetryConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(id, "usable-selected-early");
+        while received.len() < b"FALLBACK-EARLY".len() {
+            let mut bytes = [0; 64];
+            let count = tokio::time::timeout(Duration::from_secs(1), socket.read(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(count > 0);
+            received.extend_from_slice(&bytes[..count]);
+        }
+        assert_eq!(received, b"FALLBACK-EARLY");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), excluded.accept())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), zero_weight.accept())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            state.get_health_status("failed-selected-early").await,
+            crate::state::HealthStatus::Unknown,
+            "a target-specific failure must not mutate global health"
+        );
+        assert_eq!(
+            metrics::REQUESTS_TOTAL
+                .with_label_values(&["failed-selected-early", "error"])
+                .get(),
+            error_count + 1.0
+        );
+    }
+
+    #[tokio::test]
+    async fn selected_failover_silent_candidates_share_one_establishment_deadline() {
+        let mut config = AppConfig::default();
+        for id in [
+            "silent-selected-a",
+            "silent-selected-b",
+            "silent-selected-c",
+        ] {
+            let address = spawn_scripted_proxy(&[], true).await;
+            let mut proxy = single_proxy_config(address).proxies[0].clone();
+            proxy.id = id.into();
+            config.proxies.push(proxy);
+        }
+        let state = StateStore::new_for_testing();
+        let balancer = LoadBalancer::new();
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(12),
+            connect_selected_with_failover(
+                "silent-selected-a".into(),
+                &config,
+                &state,
+                &balancer,
+                ("target.invalid", 443),
+                &RetryConfig {
+                    max_retries: 0,
+                    ..RetryConfig::default()
+                },
+            ),
+        )
+        .await
+        .expect("three failed proxies must share the ten-second total budget");
+        assert!(is_timeout(&result.unwrap_err()));
+        assert!(started.elapsed() >= Duration::from_secs(9));
+        for proxy in &config.proxies {
+            assert_eq!(
+                metrics::REQUESTS_TOTAL
+                    .with_label_values(&[&proxy.id, "timeout"])
+                    .get(),
+                1.0,
+                "every eligible proxy must receive one bounded establishment attempt"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_failover_never_revives_zero_weight_after_positive_candidates_fail() {
+        let primary = spawn_scripted_proxy(&[(0, b"HTTP/1.1 502 Failed\r\n\r\n")], false).await;
+        let alternate = spawn_scripted_proxy(&[(0, b"HTTP/1.1 407 Failed\r\n\r\n")], false).await;
+        let zero = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = single_proxy_config(primary);
+        config.settings.load_balance_strategy = crate::config::LoadBalanceStrategy::Weighted;
+        config.proxies[0].id = "failed-positive-primary".into();
+        let mut second = single_proxy_config(alternate).proxies[0].clone();
+        second.id = "failed-positive-alternate".into();
+        let mut excluded = single_proxy_config(zero.local_addr().unwrap()).proxies[0].clone();
+        excluded.id = "excluded-zero-fallback".into();
+        excluded.weight = 0;
+        config.proxies.extend([second, excluded]);
+        let state = StateStore::new_for_testing();
+        let balancer = LoadBalancer::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            connect_selected_with_failover(
+                "failed-positive-primary".into(),
+                &config,
+                &state,
+                &balancer,
+                ("target.invalid", 443),
+                &RetryConfig {
+                    max_retries: 0,
+                    ..RetryConfig::default()
+                },
+            ),
+        )
+        .await
+        .expect("failure must not wait on the excluded zero-weight endpoint");
+        assert!(result.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), zero.accept())
+                .await
+                .is_err()
+        );
+        assert!(!balancer
+            .get_stats()
+            .selections
+            .contains_key("excluded-zero-fallback"));
     }
 
     /// Pins read_response_head's version/status/cap framing and

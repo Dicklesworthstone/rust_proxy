@@ -1223,6 +1223,208 @@ async fn activation_tracking_negative_alpha_companion() -> Result<()> {
     Ok(())
 }
 
+/// A failed selected endpoint must not discard the client's still-unconsumed
+/// payload while an eligible, authenticated alternate can carry it. Health is
+/// disabled so this proves recovery of this connection, before a health tick.
+#[tokio::test]
+async fn selected_connection_failure_recovers_through_authenticated_alternative() -> Result<()> {
+    use base64::Engine as _;
+    require_non_root();
+    for (case, error) in [
+        ("auth_rejected", MockError::AuthRequired),
+        ("gateway_rejected", MockError::BadGateway),
+        (
+            "malformed_status",
+            MockError::HttpStatus(2000, "Invalid".into()),
+        ),
+        ("reset", MockError::ConnectionReset),
+        ("refused", MockError::ConnectionRefused),
+        ("silent", MockError::Timeout),
+    ] {
+        let primary = MockProxy::new(0, MockBehavior::Failing { error }).await?;
+        // A bound socket without listen holds the port while the kernel
+        // refuses incoming SYNs; this is an actual TCP refusal, not mock EOF.
+        let refusal = if case == "refused" {
+            let socket = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::STREAM,
+                Some(socket2::Protocol::TCP),
+            )?;
+            socket.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())?;
+            Some(socket)
+        } else {
+            None
+        };
+        let primary_port = match &refusal {
+            Some(socket) => socket
+                .local_addr()?
+                .as_socket()
+                .context("refusal address")?
+                .port(),
+            None => primary.port,
+        };
+        let alternate = MockProxy::new(
+            0,
+            MockBehavior::AuthenticatedTunnelEcho {
+                token: base64::engine::general_purpose::STANDARD
+                    .encode("fallback-user:fallback-password"),
+            },
+        )
+        .await?;
+        let port = free_listen_port();
+        let home = activation_config("alpha", primary_port, alternate.port, port)?;
+        let path = runtime_config_path(&home);
+        let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
+        config["proxies"][1]["url"] = format!(
+            "http://fallback-user:fallback-password@127.0.0.1:{}",
+            alternate.port
+        )
+        .into();
+        let settings = config["settings"]
+            .as_table_mut()
+            .context("settings fixture")?;
+        settings.insert("auto_failover".into(), true.into());
+        settings.insert("connect_max_retries".into(), 0.into());
+        std::fs::write(&path, toml::to_string(&config)?)?;
+        let mut daemon = spawn_runtime_daemon(&home)?;
+        wait_runtime(&home, &mut daemon, |status| {
+            status["daemon_running"] == true
+        })
+        .await?;
+
+        let started = Instant::now();
+        assert!(
+            drive_tunnel(
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                Duration::from_secs(8)
+            )
+            .await?,
+            "case={case}: the same client connection must relay its exact payload"
+        );
+        assert_eq!(
+            client_connect_count(&primary),
+            usize::from(refusal.is_none()),
+            "case={case}"
+        );
+        assert_eq!(client_connect_count(&alternate), 1, "case={case}");
+        assert!(started.elapsed() < Duration::from_secs(8), "case={case}");
+        let status = runtime_cli(&home, &["status", "--json"])?;
+        assert_eq!(status["effective_proxy"], "alpha", "case={case}");
+        assert_eq!(
+            status["daemon"]["snapshot"]["runtime"]["is_failed_over"],
+            false
+        );
+        assert!(graceful_shutdown(&mut daemon.0)?.success());
+        let state: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+            home._temp.path().join(".state/rust_proxy/state.json"),
+        )?)?;
+        assert_eq!(state["proxies"]["beta"]["bytes_sent"], PAYLOAD.len());
+        assert_eq!(state["proxies"]["beta"]["bytes_received"], PAYLOAD.len());
+        assert_eq!(
+            state["proxies"]["alpha"]["bytes_sent"]
+                .as_u64()
+                .unwrap_or(0),
+            0
+        );
+        let log = read_stderr(&home._temp.path().join("runtime-daemon.stderr.log"));
+        assert!(!log.contains("fallback-user") && !log.contains("fallback-password"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn selected_connection_failure_respects_auto_failover_opt_out() -> Result<()> {
+    require_non_root();
+    let primary = MockProxy::new(
+        0,
+        MockBehavior::Failing {
+            error: MockError::BadGateway,
+        },
+    )
+    .await?;
+    let alternate = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    let home = activation_config("alpha", primary.port, alternate.port, port)?;
+    let path = runtime_config_path(&home);
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
+    config["settings"]
+        .as_table_mut()
+        .context("settings fixture")?
+        .insert("auto_failover".into(), false.into());
+    std::fs::write(&path, toml::to_string(&config)?)?;
+    let mut daemon = spawn_runtime_daemon(&home)?;
+    wait_runtime(&home, &mut daemon, |status| {
+        status["daemon_running"] == true
+    })
+    .await?;
+    let outcome = drive_tunnel(
+        SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_secs(3),
+    )
+    .await;
+    assert!(
+        !matches!(outcome, Ok(true)),
+        "opt-out must reject this connection"
+    );
+    assert_eq!(client_connect_count(&primary), 1);
+    assert_eq!(client_connect_count(&alternate), 0);
+    assert!(daemon.0.try_wait()?.is_none());
+    assert!(graceful_shutdown(&mut daemon.0)?.success());
+    Ok(())
+}
+
+/// Once CONNECT succeeds and application bytes reach the endpoint, retrying
+/// could duplicate a non-idempotent operation. EOF must end that tunnel.
+#[tokio::test]
+async fn established_tunnel_failure_never_replays_application_bytes() -> Result<()> {
+    require_non_root();
+    let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let primary_port = primary.local_addr()?.port();
+    let received = tokio::spawn(async move {
+        let (mut socket, _) = primary.accept().await?;
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await?);
+            anyhow::ensure!(request.len() <= 16 * 1024, "fixture request too large");
+        }
+        anyhow::ensure!(
+            request.starts_with(CLIENT_CONNECT_PREFIX.as_bytes()),
+            "unexpected CONNECT destination"
+        );
+        socket
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await?;
+        let mut payload = vec![0; PAYLOAD.len()];
+        socket.read_exact(&mut payload).await?;
+        // A complete application payload has arrived. Close without replying.
+        Ok::<_, anyhow::Error>(payload)
+    });
+    let alternate = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    let home = activation_config("alpha", primary_port, alternate.port, port)?;
+    let mut daemon = spawn_runtime_daemon(&home)?;
+    wait_runtime(&home, &mut daemon, |status| {
+        status["daemon_running"] == true
+    })
+    .await?;
+    let outcome = drive_tunnel(
+        SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_secs(3),
+    )
+    .await;
+    assert!(
+        !matches!(outcome, Ok(true)),
+        "a committed tunnel must not be replayed"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), received).await???,
+        PAYLOAD
+    );
+    assert_eq!(client_connect_count(&alternate), 0);
+    assert!(graceful_shutdown(&mut daemon.0)?.success());
+    Ok(())
+}
+
 /// Observe which real loopback CONNECT server receives each byte-exact
 /// daemon tunnel. No health or ping samples exist in these cases.
 #[tokio::test]
