@@ -762,6 +762,10 @@ struct RuntimeStateInner {
     recovery_detected_at: Option<DateTime<Utc>>,
     /// When all proxies first became unhealthy
     all_unhealthy_since: Option<DateTime<Utc>>,
+    /// Monotonic timing controls policy activation; UTC is display metadata.
+    degradation_started_at: Option<Instant>,
+    /// None also represents an unrepresentably distant (never due) deadline.
+    degradation_deadline: Option<Instant>,
     /// Whether degradation policy is currently active
     degradation_active: bool,
     /// True once the daemon has applied live ipset/iptables rules. Test-mode
@@ -778,6 +782,9 @@ struct RuntimeStateInner {
 pub struct RuntimeState {
     inner: Arc<RwLock<RuntimeStateInner>>,
     configuration_gate: Arc<RwLock<()>>,
+    /// Captured connection generations evaluate their deadline independently
+    /// without emitting duplicate daemon-wide transition events.
+    emit_degradation_events: bool,
 }
 
 impl RuntimeState {
@@ -785,6 +792,7 @@ impl RuntimeState {
     pub fn new(active_proxy: Option<String>) -> Self {
         Self {
             configuration_gate: Arc::new(RwLock::new(())),
+            emit_degradation_events: true,
             inner: Arc::new(RwLock::new(RuntimeStateInner {
                 applied: None,
                 ready: false,
@@ -795,6 +803,8 @@ impl RuntimeState {
                 last_switch_at: None,
                 recovery_detected_at: None,
                 all_unhealthy_since: None,
+                degradation_started_at: None,
+                degradation_deadline: None,
                 degradation_active: false,
                 firewall_active: false,
                 direct_bypass_mark: None,
@@ -896,6 +906,7 @@ impl RuntimeState {
         for stats in health.values_mut() {
             stats.last_failure_reason = None;
         }
+        reconcile_degradation_deadline(&mut inner, self.emit_degradation_events);
         inner.observation_sequence = inner.observation_sequence.saturating_add(1);
         Ok(LiveRuntimeSnapshot {
             schema_version: 1,
@@ -914,9 +925,12 @@ impl RuntimeState {
     }
 
     pub async fn routing_snapshot(&self) -> Self {
+        let mut inner = self.inner.write().await;
+        reconcile_degradation_deadline(&mut inner, self.emit_degradation_events);
         Self {
-            inner: Arc::new(RwLock::new(self.inner.read().await.clone())),
+            inner: Arc::new(RwLock::new(inner.clone())),
             configuration_gate: self.configuration_gate.clone(),
+            emit_degradation_events: false,
         }
     }
 
@@ -929,7 +943,12 @@ impl RuntimeState {
         inner.failover_at = None;
         inner.last_switch_at = Some(Utc::now());
         inner.recovery_detected_at = None;
+        if inner.degradation_active && self.emit_degradation_events {
+            tracing::info!("Degradation mode deactivated, configuration rebased");
+        }
         inner.all_unhealthy_since = None;
+        inner.degradation_started_at = None;
+        inner.degradation_deadline = None;
         inner.degradation_active = false;
     }
 
@@ -1038,27 +1057,30 @@ impl RuntimeState {
         delay_secs: u64,
     ) -> bool {
         let mut inner = self.inner.write().await;
-        let now = Utc::now();
         let previous = inner.degradation_active;
 
         if healthy_proxies.is_empty() {
-            if inner.all_unhealthy_since.is_none() {
-                inner.all_unhealthy_since = Some(now);
-                tracing::warn!("All proxies unhealthy, starting degradation delay");
-            }
-
-            if let Some(since) = inner.all_unhealthy_since {
-                let elapsed = now.signed_duration_since(since).num_seconds().max(0) as u64;
-                inner.degradation_active = elapsed >= delay_secs;
-                if inner.degradation_active && !previous {
-                    tracing::warn!(elapsed_secs = elapsed, "Degradation mode activated");
+            if inner.degradation_started_at.is_none() {
+                inner.all_unhealthy_since = Some(Utc::now());
+                inner.degradation_started_at = Some(Instant::now());
+                if self.emit_degradation_events {
+                    tracing::warn!("All proxies unhealthy, starting degradation delay");
                 }
             }
+            // Recompute from the original failure instant when a live reload
+            // changes the grace period. Overflow means the deadline cannot be
+            // reached, not that a huge delay should activate immediately.
+            inner.degradation_deadline = inner
+                .degradation_started_at
+                .and_then(|since| since.checked_add(Duration::from_secs(delay_secs)));
+            reconcile_degradation_deadline(&mut inner, self.emit_degradation_events);
         } else {
-            if inner.degradation_active {
+            if inner.degradation_active && self.emit_degradation_events {
                 tracing::info!("Degradation mode deactivated, healthy proxy available");
             }
             inner.all_unhealthy_since = None;
+            inner.degradation_started_at = None;
+            inner.degradation_deadline = None;
             inner.degradation_active = false;
         }
 
@@ -1068,14 +1090,16 @@ impl RuntimeState {
     /// Check if degradation policy is currently active.
     #[allow(dead_code)] // Will be used by status/diagnostics
     pub async fn is_degraded(&self) -> bool {
-        let inner = self.inner.read().await;
+        let mut inner = self.inner.write().await;
+        reconcile_degradation_deadline(&mut inner, self.emit_degradation_events);
         inner.degradation_active
     }
 
     /// Get degradation status for display.
     #[allow(dead_code)] // Will be used by status/diagnostics
     pub async fn get_degradation_status(&self) -> Option<DegradationStatus> {
-        let inner = self.inner.read().await;
+        let mut inner = self.inner.write().await;
+        reconcile_degradation_deadline(&mut inner, self.emit_degradation_events);
         inner.all_unhealthy_since.map(|since| DegradationStatus {
             unhealthy_since: since,
             active: inner.degradation_active,
@@ -1106,9 +1130,48 @@ impl RuntimeState {
     /// Get a snapshot of runtime state for status display
     #[allow(dead_code)] // Will be used by status command
     pub async fn get_status_snapshot(&self) -> RuntimeStateSnapshot {
-        let inner = self.inner.read().await;
+        let mut inner = self.inner.write().await;
+        reconcile_degradation_deadline(&mut inner, self.emit_degradation_events);
         runtime_status_snapshot(&inner)
     }
+}
+
+/// Policy readiness follows elapsed monotonic time, even between health rounds.
+/// Only the live owner emits events; connection snapshots retain their admitted
+/// generation and deadline without announcing a second global transition.
+fn reconcile_degradation_deadline(inner: &mut RuntimeStateInner, emit_events: bool) {
+    if inner
+        .applied
+        .as_ref()
+        .is_some_and(|applied| !applied.config.settings.health_check_enabled)
+    {
+        if inner.degradation_active && emit_events {
+            tracing::info!("Degradation mode deactivated, health checks disabled");
+        }
+        inner.all_unhealthy_since = None;
+        inner.degradation_started_at = None;
+        inner.degradation_deadline = None;
+        inner.degradation_active = false;
+        return;
+    }
+    let now = Instant::now();
+    let active = inner
+        .degradation_deadline
+        .is_some_and(|deadline| now >= deadline);
+    if active != inner.degradation_active && emit_events {
+        if active {
+            let elapsed = inner
+                .degradation_started_at
+                .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+            tracing::warn!(
+                elapsed_secs = elapsed.as_secs(),
+                "Degradation mode activated"
+            );
+        } else {
+            tracing::info!("Degradation mode deferred by configured delay");
+        }
+    }
+    inner.degradation_active = active;
 }
 
 fn runtime_status_snapshot(inner: &RuntimeStateInner) -> RuntimeStateSnapshot {
@@ -1580,6 +1643,129 @@ mod tests {
                 .await
         );
         assert!(!runtime.is_degraded().await);
+    }
+
+    #[tokio::test]
+    async fn degradation_deadline_expires_on_reads_without_another_health_round() -> Result<()> {
+        let runtime = RuntimeState::new(None);
+        runtime
+            .record_applied_config(
+                &crate::config::AppConfig::default(),
+                Vec::new(),
+                Vec::new(),
+                0,
+                false,
+            )
+            .await;
+        assert!(!runtime.update_degradation_state(&[], 1).await);
+        // A forward wall-clock jump must neither postpone nor trigger policy.
+        // The persisted UTC timestamp remains display metadata only.
+        runtime.inner.write().await.all_unhealthy_since =
+            Some(Utc::now() + chrono::Duration::days(1));
+        let connection = runtime.routing_snapshot().await;
+        assert!(!connection.is_degraded().await);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        assert!(connection.is_degraded().await);
+        assert!(connection.get_status_snapshot().await.degradation_active);
+        // A copied connection generation cannot mutate the live owner's
+        // transition state or emit its daemon-wide activation event.
+        assert!(!runtime.inner.read().await.degradation_active);
+        let published = runtime
+            .capture_live_snapshot(
+                ProcessIdentity::current()?,
+                PathBuf::from("/deadline-test-config.toml"),
+                &StateStore::new_for_testing(),
+                crate::load_balancer::LoadBalancer::new().get_stats(),
+                true,
+            )
+            .await?;
+        assert!(published.runtime.degradation_active);
+        assert_eq!(published.applied.config_generation, 1);
+        assert!(runtime.get_degradation_status().await.unwrap().active);
+        assert!(runtime.is_degraded().await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn degradation_delay_changes_keep_the_original_failure_instant() {
+        let runtime = RuntimeState::new(None);
+        assert!(!runtime.update_degradation_state(&[], 1).await);
+        let unhealthy_since = runtime
+            .get_degradation_status()
+            .await
+            .unwrap()
+            .unhealthy_since;
+        assert!(!runtime.update_degradation_state(&[], 60).await);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(!runtime.is_degraded().await);
+
+        // Shortening the pending delay uses the already elapsed unhealthy
+        // period; it must not start a fresh one-second grace on reload.
+        assert!(runtime.update_degradation_state(&[], 1).await);
+        assert!(runtime.is_degraded().await);
+        assert_eq!(
+            runtime
+                .get_degradation_status()
+                .await
+                .unwrap()
+                .unhealthy_since,
+            unhealthy_since
+        );
+        assert!(runtime.update_degradation_state(&[], 60).await);
+        assert!(!runtime.is_degraded().await);
+    }
+
+    #[tokio::test]
+    async fn recovery_and_rebase_cancel_pending_and_expired_degradation_deadlines() {
+        let pending = RuntimeState::new(None);
+        pending.update_degradation_state(&[], 1).await;
+        let admitted = pending.routing_snapshot().await;
+        pending
+            .update_degradation_state(&["recovered".into()], 1)
+            .await;
+
+        let expired = RuntimeState::new(None);
+        expired.update_degradation_state(&[], 0).await;
+        expired
+            .update_degradation_state(&["recovered".into()], 0)
+            .await;
+
+        let rebased = RuntimeState::new(None);
+        rebased.update_degradation_state(&[], 1).await;
+        rebased.rebase(Some("new-generation".into())).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        for runtime in [&pending, &expired, &rebased] {
+            assert!(!runtime.is_degraded().await);
+            assert!(runtime.get_degradation_status().await.is_none());
+            let snapshot = runtime.get_status_snapshot().await;
+            assert!(!snapshot.degradation_active);
+            assert!(snapshot.all_unhealthy_since.is_none());
+        }
+        // Work already admitted retains its own health/config generation.
+        assert!(admitted.is_degraded().await);
+    }
+
+    #[tokio::test]
+    async fn disabled_health_config_cannot_reactivate_a_degradation_deadline() {
+        let runtime = RuntimeState::new(None);
+        runtime.update_degradation_state(&[], 0).await;
+        let admitted = runtime.routing_snapshot().await;
+        let config = crate::config::AppConfig {
+            settings: crate::config::Settings {
+                health_check_enabled: false,
+                ..crate::config::Settings::default()
+            },
+            ..crate::config::AppConfig::default()
+        };
+        runtime
+            .record_applied_config(&config, Vec::new(), Vec::new(), 0, true)
+            .await;
+        assert!(!runtime.is_degraded().await);
+        assert!(runtime.get_degradation_status().await.is_none());
+        assert!(!runtime.update_degradation_state(&[], 0).await);
+        assert!(!runtime.routing_snapshot().await.is_degraded().await);
+        assert!(admitted.is_degraded().await);
     }
 
     #[tokio::test]

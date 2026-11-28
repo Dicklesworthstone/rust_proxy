@@ -191,6 +191,30 @@ fn failover_config(primary_port: u16, secondary_port: u16, listen_port: u16) -> 
     write_config(config)
 }
 
+fn degradation_config(
+    proxy_port: u16,
+    listen_port: u16,
+    interval_secs: i64,
+    grace_secs: i64,
+) -> Result<TestHome> {
+    let home = failover_config(proxy_port, proxy_port, listen_port)?;
+    let mut config: toml::Value =
+        toml::from_str(&std::fs::read_to_string(runtime_config_path(&home))?)?;
+    config["proxies"]
+        .as_array_mut()
+        .context("proxy fixture")?
+        .truncate(1);
+    let settings = config["settings"]
+        .as_table_mut()
+        .context("settings fixture")?;
+    settings.insert("health_check_interval_secs".into(), interval_secs.into());
+    settings.insert("consecutive_failures_threshold".into(), 1.into());
+    settings.insert("degradation_policy".into(), "try_all".into());
+    settings.insert("degradation_delay_secs".into(), grace_secs.into());
+    std::fs::write(runtime_config_path(&home), toml::to_string(&config)?)?;
+    Ok(home)
+}
+
 /// Spawn the real binary as `daemon` under the runtime test seam.
 fn spawn_daemon(home: &TestHome, stderr_file: &Path) -> Result<Child> {
     spawn_daemon_with_env(home, stderr_file, &[])
@@ -417,6 +441,177 @@ fn assert_runtime_not_ready(home: &TestHome, expected: &str) -> Result<()> {
             assert!(output["applied_proxy"].is_null());
         }
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn degradation_deadline_activates_try_all_before_the_next_health_probe() -> Result<()> {
+    require_non_root();
+    let upstream = MockProxy::new(
+        0,
+        MockBehavior::Failing {
+            error: MockError::AuthRequired,
+        },
+    )
+    .await?;
+    let port = free_listen_port();
+    let home = degradation_config(upstream.port, port, 30, 3)?;
+    let mut daemon = spawn_runtime_daemon(&home)?;
+    let pending = wait_runtime(&home, &mut daemon, |status| {
+        let snapshot = &status["daemon"]["snapshot"];
+        status["daemon_running"] == true
+            && snapshot["proxy_health"]["primary"]["health_status"] == "unhealthy"
+            && snapshot["runtime"]["degradation_active"] == false
+            && !snapshot["runtime"]["all_unhealthy_since"].is_null()
+    })
+    .await?;
+    let first_check =
+        pending["daemon"]["snapshot"]["proxy_health"]["primary"]["last_health_check"].clone();
+    assert_eq!(health_probe_count(&upstream), 1);
+    // The endpoint now accepts CONNECT, but remains explicitly unhealthy
+    // until the next health round thirty seconds away. Only try_all may use it.
+    upstream.set_behavior(MockBehavior::TunnelEcho);
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut client = TcpStream::connect(address).await?;
+    let mut rejection = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut rejection)).await??;
+    assert!(rejection.starts_with(b"HTTP/1.1 503 Service Unavailable\r\n"));
+    assert_eq!(client_connect_count(&upstream), 0);
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for _ in 0..2 {
+        assert!(drive_tunnel(address, Duration::from_secs(2)).await?);
+    }
+    let active = wait_runtime(&home, &mut daemon, |status| {
+        status["daemon"]["snapshot"]["runtime"]["degradation_active"] == true
+    })
+    .await?;
+    assert_eq!(
+        active["daemon"]["snapshot"]["proxy_health"]["primary"]["health_status"],
+        "unhealthy"
+    );
+    assert_eq!(
+        active["daemon"]["snapshot"]["proxy_health"]["primary"]["last_health_check"],
+        first_check
+    );
+    assert_eq!(health_probe_count(&upstream), 1);
+    assert_eq!(client_connect_count(&upstream), 2);
+    assert!(graceful_shutdown(&mut daemon.0)?.success());
+    let logs = read_stderr(&home._temp.path().join("runtime-daemon.stderr.log"));
+    assert_eq!(logs.matches("Degradation mode activated").count(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn degradation_deadline_is_cancelled_by_a_successful_health_probe() -> Result<()> {
+    require_non_root();
+    let upstream = MockProxy::new(
+        0,
+        MockBehavior::Failing {
+            error: MockError::AuthRequired,
+        },
+    )
+    .await?;
+    let port = free_listen_port();
+    let home = degradation_config(upstream.port, port, 1, 4)?;
+    let mut daemon = spawn_runtime_daemon(&home)?;
+    wait_runtime(&home, &mut daemon, |status| {
+        let snapshot = &status["daemon"]["snapshot"];
+        status["daemon_running"] == true
+            && snapshot["proxy_health"]["primary"]["health_status"] == "unhealthy"
+            && snapshot["runtime"]["degradation_active"] == false
+            && !snapshot["runtime"]["all_unhealthy_since"].is_null()
+    })
+    .await?;
+    upstream.set_behavior(MockBehavior::TunnelEcho);
+    wait_runtime(&home, &mut daemon, |status| {
+        let snapshot = &status["daemon"]["snapshot"];
+        snapshot["proxy_health"]["primary"]["health_status"] == "healthy"
+            && snapshot["runtime"]["degradation_active"] == false
+            && snapshot["runtime"]["all_unhealthy_since"].is_null()
+    })
+    .await?;
+    // Cross the old grace deadline after an actual 200 CONNECT health
+    // response; the cancelled pending transition must never fire later.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let recovered = runtime_cli(&home, &["status", "--json"])?;
+    assert_eq!(
+        recovered["daemon"]["snapshot"]["runtime"]["degradation_active"],
+        false
+    );
+    assert!(recovered["daemon"]["snapshot"]["runtime"]["all_unhealthy_since"].is_null());
+    assert!(health_probe_count(&upstream) >= 2);
+    assert!(
+        drive_tunnel(
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_secs(2),
+        )
+        .await?
+    );
+    assert!(graceful_shutdown(&mut daemon.0)?.success());
+    let logs = read_stderr(&home._temp.path().join("runtime-daemon.stderr.log"));
+    assert!(!logs.contains("Degradation mode activated"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn degradation_deadline_is_cancelled_when_reload_disables_health_checks() -> Result<()> {
+    require_non_root();
+    let upstream = MockProxy::new(
+        0,
+        MockBehavior::Failing {
+            error: MockError::AuthRequired,
+        },
+    )
+    .await?;
+    let port = free_listen_port();
+    let home = degradation_config(upstream.port, port, 30, 4)?;
+    let mut daemon = spawn_runtime_daemon(&home)?;
+    let pending = wait_runtime(&home, &mut daemon, |status| {
+        let snapshot = &status["daemon"]["snapshot"];
+        status["daemon_running"] == true
+            && snapshot["proxy_health"]["primary"]["health_status"] == "unhealthy"
+            && snapshot["runtime"]["degradation_active"] == false
+            && !snapshot["runtime"]["all_unhealthy_since"].is_null()
+    })
+    .await?;
+    let generation = pending["daemon"]["snapshot"]["applied"]["config_generation"]
+        .as_u64()
+        .context("config generation")?;
+    upstream.set_behavior(MockBehavior::TunnelEcho);
+    let path = runtime_config_path(&home);
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
+    config["settings"]["health_check_enabled"] = false.into();
+    std::fs::write(path, toml::to_string(&config)?)?;
+    runtime_signal(&daemon, "-HUP")?;
+    wait_runtime(&home, &mut daemon, |status| {
+        let snapshot = &status["daemon"]["snapshot"];
+        snapshot["applied"]["config_generation"]
+            .as_u64()
+            .is_some_and(|current| current > generation)
+            && snapshot["applied"]["config"]["settings"]["health_check_enabled"] == false
+            && snapshot["runtime"]["degradation_active"] == false
+            && snapshot["runtime"]["all_unhealthy_since"].is_null()
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let disabled = runtime_cli(&home, &["status", "--json"])?;
+    assert_eq!(
+        disabled["daemon"]["snapshot"]["runtime"]["degradation_active"],
+        false
+    );
+    assert!(disabled["daemon"]["snapshot"]["runtime"]["all_unhealthy_since"].is_null());
+    assert_eq!(health_probe_count(&upstream), 1);
+    assert!(
+        drive_tunnel(
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_secs(2),
+        )
+        .await?
+    );
+    assert!(graceful_shutdown(&mut daemon.0)?.success());
+    let logs = read_stderr(&home._temp.path().join("runtime-daemon.stderr.log"));
+    assert!(!logs.contains("Degradation mode activated"));
     Ok(())
 }
 
@@ -1048,8 +1243,9 @@ async fn wait_for_listener(addr: SocketAddr) -> Result<()> {
 }
 
 /// Drive one client connection through the daemon: connect, send the payload,
-/// and require the byte-exact echo back. Returns false when the attempt fails
-/// or exceeds `budget` (e.g. routed to the failing proxy pre-failover).
+/// require the byte-exact echo, and finish both halves of the tunnel. Returns
+/// false when the attempt fails or exceeds `budget` (e.g. routed to the failing
+/// proxy pre-failover).
 async fn drive_tunnel(addr: SocketAddr, budget: Duration) -> Result<bool> {
     let io = async {
         let mut client = TcpStream::connect(addr).await?;
@@ -1057,7 +1253,13 @@ async fn drive_tunnel(addr: SocketAddr, budget: Duration) -> Result<bool> {
         client.flush().await?;
         let mut echoed = vec![0u8; PAYLOAD.len()];
         client.read_exact(&mut echoed).await?;
-        Ok::<bool, std::io::Error>(echoed == PAYLOAD)
+        // Let the peer observe EOF before synchronous CLI/shutdown helpers
+        // pause this test's mock runtime. The daemon can then finish the copy
+        // and record durable byte counters instead of aborting at drain expiry.
+        client.shutdown().await?;
+        let mut tail = Vec::new();
+        client.read_to_end(&mut tail).await?;
+        Ok::<bool, std::io::Error>(echoed == PAYLOAD && tail.is_empty())
     };
     match tokio::time::timeout(budget, io).await {
         Ok(res) => Ok(res.context("tunnel io error")?),
@@ -1071,6 +1273,14 @@ fn client_connect_count(mock: &MockProxy) -> usize {
     mock.get_requests()
         .iter()
         .filter(|r| r.request_line.starts_with(CLIENT_CONNECT_PREFIX))
+        .count()
+}
+
+fn health_probe_count(mock: &MockProxy) -> usize {
+    let prefix = format!("CONNECT {PROBE_TARGET} ");
+    mock.get_requests()
+        .iter()
+        .filter(|request| request.request_line.starts_with(&prefix))
         .count()
 }
 

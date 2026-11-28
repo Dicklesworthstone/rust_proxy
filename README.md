@@ -434,6 +434,17 @@ alternatives. Once a tunnel is established, application data is never replayed
 through another endpoint. The existing degradation policy and explicit opt-in
 for direct fallback still govern connections with no eligible proxy.
 
+### Degradation timing
+
+When health checks find no eligible proxy, `settings.degradation_delay_secs`
+starts a grace period. Connections fail closed during that period; after it
+expires, new connections use the configured degradation policy even if the next
+health round is still far away. Routing decisions and status use the same
+monotonic deadline, so wall-clock corrections cannot change the grace period.
+Healthy recovery or disabling health checks clears the pending transition.
+Changing the delay on reload measures the new delay from the original failure
+time; already admitted connections retain their captured configuration.
+
 ## Running as a systemd Service
 
 For production deployments, run rust_proxy as a systemd service for automatic startup and restart on failure.
