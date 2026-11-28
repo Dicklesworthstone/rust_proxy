@@ -3,12 +3,52 @@ use crate::metrics;
 use crate::proxy::{read_response_head, try_proxy_connect, RetryConfig, UpstreamProxy};
 use crate::state::{HealthStatus, RuntimeState, StateStore};
 use anyhow::{Context, Result};
-use std::sync::Arc;
+use futures::{stream, FutureExt, StreamExt};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::{timeout, Instant};
+
+/// Bound simultaneous sockets without letting a silent proxy delay its peers.
+const MAX_CONCURRENT_HEALTH_CHECKS: usize = 32;
+
+type HealthTlsConfig = futures::future::Shared<
+    futures::future::BoxFuture<
+        'static,
+        std::result::Result<Arc<tokio_rustls::rustls::ClientConfig>, String>,
+    >,
+>;
+static HEALTH_TLS_CONFIG: LazyLock<HealthTlsConfig> = LazyLock::new(|| {
+    // One owned constructor survives canceled/timed-out probes. Later checks
+    // adopt its result instead of spawning more potentially stalled filesystem
+    // readers. Native trust changes (including repair after a load error) take
+    // effect on daemon restart, as with the provider-feed HTTP client.
+    let task = tokio::task::spawn_blocking(|| {
+        let native = rustls_native_certs::load_native_certs();
+        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+        for cert in native.certs {
+            roots
+                .add(cert)
+                .map_err(|error| format!("Invalid native TLS root certificate: {error}"))?;
+        }
+        if roots.is_empty() {
+            return Err("No native TLS certificates available for health GET".to_owned());
+        }
+        Ok(Arc::new(
+            tokio_rustls::rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        ))
+    });
+    async move {
+        task.await
+            .map_err(|error| format!("Native health TLS trust loader failed: {error}"))?
+    }
+    .boxed()
+    .shared()
+});
 
 /// Result of a health check
 pub struct HealthCheckResult {
@@ -178,22 +218,11 @@ async fn check_proxy_get(upstream: &UpstreamProxy, url: &str) -> Result<()> {
         if !early.is_empty() {
             anyhow::bail!("Unexpected bytes before health-check TLS ClientHello");
         }
-        // Native trust loading performs filesystem I/O. Keep the async probe's
-        // deadline and the daemon's signal supervisor runnable even if it stalls.
-        // The executable also bounds blocking-pool shutdown to three seconds.
-        let native = tokio::task::spawn_blocking(rustls_native_certs::load_native_certs)
+        let tls_config = HEALTH_TLS_CONFIG
+            .clone()
             .await
-            .context("Native health TLS trust loader failed")?;
-        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
-        for cert in native.certs {
-            roots
-                .add(cert)
-                .context("Invalid native TLS root certificate")?;
-        }
-        if roots.is_empty() {
-            anyhow::bail!("No native TLS certificates available for health GET");
-        }
-        return check_https_get(stream, &parsed_url, roots).await;
+            .map_err(anyhow::Error::msg)?;
+        return check_https_get(stream, &parsed_url, tls_config).await;
     }
     let mut stream = crate::proxy::connect_daemon_tcp(&upstream.host, upstream.port).await?;
     send_get(&mut stream, &parsed_url, true, &upstream.auth_header()).await
@@ -202,17 +231,14 @@ async fn check_proxy_get(upstream: &UpstreamProxy, url: &str) -> Result<()> {
 async fn check_https_get(
     stream: TcpStream,
     url: &url::Url,
-    roots: tokio_rustls::rustls::RootCertStore,
+    config: Arc<tokio_rustls::rustls::ClientConfig>,
 ) -> Result<()> {
     let host = url.host_str().context("Missing health GET host")?;
     let name = tokio_rustls::rustls::pki_types::ServerName::try_from(
         host.trim_matches(['[', ']']).to_string(),
     )
     .context("Invalid health GET TLS server name")?;
-    let config = tokio_rustls::rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+    let mut tls = tokio_rustls::TlsConnector::from(config)
         .connect(name, stream)
         .await
         .context("Health GET TLS validation failed")?;
@@ -457,7 +483,12 @@ pub async fn health_check_loop(
     tracing::info!("Health check loop shutting down");
 }
 
-/// Run health checks on all configured proxies
+/// Run a bounded round, publishing observations as each probe completes.
+///
+/// These futures are owned by the round rather than spawned: dropping it on a
+/// reload or shutdown closes all outstanding network probes. Failover/failback
+/// stays at the round boundary so proxy priority is not decided by response
+/// order or stale observations from peers still awaiting a result.
 async fn run_health_checks(
     config: &Arc<AppConfig>,
     observed: &watch::Receiver<Arc<AppConfig>>,
@@ -468,8 +499,15 @@ async fn run_health_checks(
     let threshold = config.settings.consecutive_failures_threshold;
     let target = &config.settings.health_check_target;
 
-    for proxy in &config.proxies {
-        let result = check_proxy_health(proxy, timeout_ms, target).await;
+    let mut checks = stream::iter(0..config.proxies.len())
+        .map(|index| async move {
+            let proxy = &config.proxies[index];
+            let result = check_proxy_health(proxy, timeout_ms, target).await;
+            (proxy, result)
+        })
+        .buffer_unordered(MAX_CONCURRENT_HEALTH_CHECKS);
+
+    while let Some((proxy, result)) = checks.next().await {
         let generation = runtime.configuration_gate().read_owned().await;
         if !Arc::ptr_eq(config, &observed.borrow()) {
             return false;
@@ -566,6 +604,237 @@ mod tests {
             Ok(request)
         });
         Ok((proxy, task))
+    }
+
+    /// Hold real probe sockets until the test supplies a response or cancellation.
+    async fn pending_probe_server(
+        count: usize,
+    ) -> Result<(
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<TcpStream>,
+        tokio::task::JoinHandle<Result<()>>,
+    )> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            for _ in 0..count {
+                let (mut stream, _) = listener.accept().await?;
+                let request = read_request(&mut stream).await?;
+                anyhow::ensure!(request.starts_with("CONNECT "));
+                tx.send(stream).context("probe receiver closed")?;
+            }
+            Ok(())
+        });
+        Ok((url, rx, server))
+    }
+
+    fn concurrent_probe_config(url: &str, count: usize) -> AppConfig {
+        let mut config = AppConfig {
+            proxies: (0..count)
+                .map(|index| ProxyConfig {
+                    id: format!("concurrent-probe-{index}"),
+                    url: url.to_owned(),
+                    auth: ProxyAuth::default(),
+                    priority: None,
+                    health_check_url: None,
+                    weight: 100,
+                })
+                .collect(),
+            ..AppConfig::default()
+        };
+        config.settings.health_check_timeout_ms = 5000;
+        config.settings.health_check_interval_secs = 3600;
+        config.settings.consecutive_failures_threshold = 1;
+        config
+    }
+
+    #[tokio::test]
+    async fn health_round_publishes_fast_peer_before_silent_peer_finishes() -> Result<()> {
+        let (url, mut pending, slow_server) = pending_probe_server(1).await?;
+        let (fast, fast_server) =
+            response_server(b"HTTP/1.1 200 Established\r\n\r\n".to_vec()).await?;
+        let mut config = concurrent_probe_config(&url, 2);
+        config.proxies[1].url = fast.url;
+        let config = Arc::new(config);
+        let (_config_tx, config_rx) = watch::channel(config.clone());
+        let state = Arc::new(StateStore::new_for_testing());
+        let state_task = state.clone();
+        let round = tokio::spawn(async move {
+            run_health_checks(&config, &config_rx, &state_task, &RuntimeState::new(None)).await
+        });
+
+        let mut slow = timeout(Duration::from_secs(2), pending.recv())
+            .await?
+            .context("silent proxy did not receive its probe")?;
+        timeout(Duration::from_secs(2), async {
+            while state.get_health_status("concurrent-probe-1").await != HealthStatus::Healthy {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("healthy peer was blocked behind a silent first proxy")?;
+        assert_eq!(
+            state.get_health_status("concurrent-probe-0").await,
+            HealthStatus::Unknown
+        );
+        assert!(!round.is_finished(), "silent probe should still be pending");
+        slow.write_all(b"HTTP/1.1 200 Established\r\n\r\n").await?;
+        assert!(timeout(Duration::from_secs(2), round).await??);
+        assert_eq!(
+            state.get_health_status("concurrent-probe-0").await,
+            HealthStatus::Healthy
+        );
+        slow_server.await??;
+        fast_server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn health_round_caps_open_probes_and_refills_completed_slots() -> Result<()> {
+        let count = MAX_CONCURRENT_HEALTH_CHECKS + 2;
+        let (url, mut pending, server) = pending_probe_server(count).await?;
+        let config = Arc::new(concurrent_probe_config(&url, count));
+        let (_config_tx, config_rx) = watch::channel(config.clone());
+        let state = Arc::new(StateStore::new_for_testing());
+        let state_task = state.clone();
+        let round = tokio::spawn(async move {
+            run_health_checks(&config, &config_rx, &state_task, &RuntimeState::new(None)).await
+        });
+
+        let mut open = Vec::new();
+        for _ in 0..MAX_CONCURRENT_HEALTH_CHECKS {
+            open.push(
+                timeout(Duration::from_secs(2), pending.recv())
+                    .await?
+                    .context("concurrent probe was never admitted")?,
+            );
+        }
+        assert!(
+            timeout(Duration::from_millis(100), pending.recv())
+                .await
+                .is_err(),
+            "probe admission exceeded the socket cap"
+        );
+        for _ in 0..2 {
+            let mut completed = open.pop().context("no pending probe to release")?;
+            completed
+                .write_all(b"HTTP/1.1 200 Established\r\n\r\n")
+                .await?;
+            open.push(
+                timeout(Duration::from_secs(2), pending.recv())
+                    .await?
+                    .context("completion did not admit a queued probe")?,
+            );
+        }
+        for mut stream in open {
+            stream
+                .write_all(b"HTTP/1.1 200 Established\r\n\r\n")
+                .await?;
+        }
+        assert!(timeout(Duration::from_secs(2), round).await??);
+        server.await??;
+        assert_eq!(state.get_healthy_proxies().await.len(), count);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn health_loop_reload_and_shutdown_close_every_pending_probe() -> Result<()> {
+        let count = 4;
+        let (url, mut pending, server) = pending_probe_server(count * 2).await?;
+        let mut config = concurrent_probe_config(&url, count);
+        let (config_tx, config_rx) = watch::channel(Arc::new(config.clone()));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let state = Arc::new(StateStore::new_for_testing());
+        let runtime = RuntimeState::new(None);
+        let task = tokio::spawn(health_check_loop(
+            config_rx,
+            state.clone(),
+            runtime.clone(),
+            stop_rx,
+        ));
+
+        for shutdown in [false, true] {
+            let mut open = Vec::new();
+            for _ in 0..count {
+                open.push(
+                    timeout(Duration::from_secs(2), pending.recv())
+                        .await?
+                        .context("expected all probes to start together")?,
+                );
+            }
+            if shutdown {
+                stop_tx.send(true)?;
+            } else {
+                let generation = runtime.configuration_gate().write_owned().await;
+                config.settings.health_check_enabled = false;
+                state
+                    .invalidate_observations(
+                        &config
+                            .proxies
+                            .iter()
+                            .map(|proxy| proxy.id.clone())
+                            .collect::<Vec<_>>(),
+                    )
+                    .await;
+                config_tx.send_replace(Arc::new(config.clone()));
+                drop(generation);
+            }
+            for mut stream in open {
+                let mut byte = [0];
+                assert_eq!(
+                    timeout(Duration::from_secs(1), stream.read(&mut byte)).await??,
+                    0,
+                    "cancellation left a probe socket open"
+                );
+            }
+            assert!(
+                state.get_all_stats().await.is_empty(),
+                "canceled observations must not publish health or failures"
+            );
+            if !shutdown {
+                config.settings.health_check_enabled = true;
+                config_tx.send_replace(Arc::new(config.clone()));
+            }
+        }
+        timeout(Duration::from_secs(1), task).await??;
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn health_round_rejects_completed_results_after_generation_changes() -> Result<()> {
+        let (url, mut pending, server) = pending_probe_server(2).await?;
+        let config = Arc::new(concurrent_probe_config(&url, 2));
+        let (config_tx, config_rx) = watch::channel(config.clone());
+        let state = Arc::new(StateStore::new_for_testing());
+        let state_task = state.clone();
+        let runtime = RuntimeState::new(None);
+        let runtime_task = runtime.clone();
+        let old_config = config.clone();
+        let round = tokio::spawn(async move {
+            run_health_checks(&old_config, &config_rx, &state_task, &runtime_task).await
+        });
+        let mut open = Vec::new();
+        for _ in 0..2 {
+            open.push(
+                timeout(Duration::from_secs(2), pending.recv())
+                    .await?
+                    .context("probe did not reach upstream")?,
+            );
+        }
+        let generation = runtime.configuration_gate().write_owned().await;
+        for stream in &mut open {
+            stream
+                .write_all(b"HTTP/1.1 200 Established\r\n\r\n")
+                .await?;
+        }
+        config_tx.send_replace(Arc::new(config.as_ref().clone()));
+        drop(generation);
+        assert!(!timeout(Duration::from_secs(2), round).await??);
+        assert!(state.get_all_stats().await.is_empty());
+        server.await??;
+        Ok(())
     }
 
     #[tokio::test]
@@ -895,11 +1164,15 @@ mod tests {
                 check_https_get(
                     stream,
                     &url,
-                    if trust {
-                        roots.clone()
-                    } else {
-                        RootCertStore::empty()
-                    },
+                    Arc::new(
+                        tokio_rustls::rustls::ClientConfig::builder()
+                            .with_root_certificates(if trust {
+                                roots.clone()
+                            } else {
+                                RootCertStore::empty()
+                            })
+                            .with_no_client_auth(),
+                    ),
                 ),
             )
             .await?;

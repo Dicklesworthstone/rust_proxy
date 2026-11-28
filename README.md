@@ -620,6 +620,14 @@ Each proxy's optional `health_check_url` overrides the global target with a GET.
 Health deadlines are the configured timeout capped at ten seconds, covering the
 entire probe; established forwarding tunnels do not have this idle timeout.
 
+Each health round checks up to 32 proxies concurrently and publishes each result
+as it arrives, so a silent endpoint does not block observations from responsive
+peers. Failover and failback use the completed round to preserve configured
+priority. Reload and shutdown cancel outstanding probes, and observations from
+an obsolete configuration cannot overwrite current health. Native TLS trust is
+loaded once per daemon process; restart after changing or repairing the system
+certificate store.
+
 ### How do I reset all rules?
 
 ```bash

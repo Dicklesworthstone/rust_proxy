@@ -1495,7 +1495,7 @@ mod tests {
             .await;
         let balancer = LoadBalancer::new();
         let error_count = metrics::REQUESTS_TOTAL
-            .with_label_values(&["failed-selected-early", "error"])
+            .with_label_values(&["failed-selected-early", "failure"])
             .get();
         let (id, _, mut socket, mut received) = connect_selected_with_failover(
             "failed-selected-early".into(),
@@ -1538,7 +1538,7 @@ mod tests {
         );
         assert_eq!(
             metrics::REQUESTS_TOTAL
-                .with_label_values(&["failed-selected-early", "error"])
+                .with_label_values(&["failed-selected-early", "failure"])
                 .get(),
             error_count + 1.0
         );
