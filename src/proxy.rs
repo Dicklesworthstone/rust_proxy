@@ -16,7 +16,7 @@ use crate::load_balancer::LoadBalancer;
 use crate::metrics;
 use crate::state::{RuntimeState, StateStore};
 
-/// Timeout for each proxy attempt when using try_all degradation policy
+/// Total CONNECT establishment budget, shared across degraded/failover candidates.
 const TRY_ALL_TIMEOUT_PER_PROXY_SECS: u64 = 10;
 const CONNECT_HEADER_LIMIT: usize = 16 * 1024;
 const MAX_CONNECTIONS: usize = 256;
@@ -416,7 +416,7 @@ async fn handle_connection_with_load_balancing(
     };
 
     // If no healthy proxy, apply degradation policy
-    let (proxy_id, upstream, mut upstream_socket) = match proxy_id {
+    let (proxy_id, upstream, mut upstream_socket, trailer) = match proxy_id {
         Some(id) => {
             tracing::debug!(
                 proxy = %id,
@@ -434,14 +434,7 @@ async fn handle_connection_with_load_balancing(
                 &retry_config,
             )
             .await?;
-            if !trailer.is_empty() {
-                if let Err(e) = forward_trailer_to_client(&mut client, &trailer).await {
-                    metrics::record_request_error(&id);
-                    return Err(e);
-                }
-            }
-
-            (id, upstream, socket)
+            (id, upstream, socket, trailer)
         }
         None => {
             // No healthy proxy - apply degradation policy
@@ -452,18 +445,17 @@ async fn handle_connection_with_load_balancing(
                 &target_host,
                 target_port,
                 &retry_config,
-                &mut client,
             )
             .await
             {
-                Ok(Some((socket, id, upstream))) => {
+                Ok(Some((socket, id, upstream, trailer))) => {
                     tracing::info!(
                         proxy = %id,
                         client = %client_addr,
                         policy = ?config.settings.degradation_policy,
                         "Degradation policy succeeded"
                     );
-                    (id, upstream, socket)
+                    (id, upstream, socket, trailer)
                 }
                 Ok(None) => {
                     // Degradation delay not yet elapsed - use fail_closed behavior
@@ -494,6 +486,13 @@ async fn handle_connection_with_load_balancing(
             }
         }
     };
+
+    // Establishment committed to this upstream. Client delivery failures are
+    // terminal and must never restart candidate selection or replay early bytes.
+    if let Err(error) = forward_trailer_to_client(&mut client, &trailer).await {
+        metrics::record_request_error(&proxy_id);
+        return Err(error);
+    }
 
     // Create connection guard to track metrics (RAII pattern)
     // This will automatically decrement active connections and record duration on drop
@@ -658,16 +657,9 @@ async fn send_degradation_error(stream: &mut TcpStream) -> Result<()> {
 
 /// Apply the configured degradation policy when no healthy proxy is available.
 ///
-/// This unified function handles all degradation policies:
-/// - FailClosed: Immediately reject the connection
-/// - TryAll: Try each proxy in priority order until one works
-/// - UseLast: Try the most recently healthy proxy, fall back to try_all
-/// - Direct: Connect directly to the target (if allowed)
-///
-/// Returns Ok(None) if degradation delay hasn't elapsed yet (within grace period),
-/// signaling the caller should use fail_closed behavior.
-/// Returns Ok(Some(...)) with the connection details if degradation succeeded.
-/// Returns Err if degradation policy could not establish a connection.
+/// Proxy policies share one establishment deadline across distinct candidates.
+/// A successful CONNECT commits to that upstream: early bytes are returned to
+/// the caller for delivery, outside the candidate retry loop.
 async fn handle_degradation(
     config: &AppConfig,
     state: &StateStore,
@@ -675,16 +667,14 @@ async fn handle_degradation(
     target_host: &str,
     target_port: u16,
     retry_config: &RetryConfig,
-    client: &mut TcpStream,
-) -> Result<Option<(TcpStream, String, UpstreamProxy)>> {
-    // Check if degradation mode is active (delay period has elapsed)
+) -> Result<Option<(TcpStream, String, UpstreamProxy, Vec<u8>)>> {
     if !runtime.is_degraded().await {
         tracing::debug!(
             policy = ?config.settings.degradation_policy,
             delay_secs = config.settings.degradation_delay_secs,
             "Degradation delay not yet elapsed, using fail_closed behavior"
         );
-        return Ok(None); // Not yet degraded, caller should use fail_closed
+        return Ok(None);
     }
 
     tracing::debug!(
@@ -694,225 +684,154 @@ async fn handle_degradation(
 
     match config.settings.degradation_policy {
         DegradationPolicy::FailClosed => {
-            // fail_closed always rejects - return error
             Err(anyhow!("No healthy proxy available (fail_closed policy)"))
         }
-
         DegradationPolicy::TryAll => {
-            let (stream, proxy_id, upstream) =
-                try_all_proxies(config, target_host, target_port, retry_config, client).await?;
-            Ok(Some((stream, proxy_id, upstream)))
+            try_all_proxies(config, target_host, target_port, retry_config)
+                .await
+                .map(Some)
         }
-
         DegradationPolicy::UseLast => {
-            let (stream, proxy_id, upstream) = use_last_proxy(
-                config,
-                state,
-                target_host,
-                target_port,
-                retry_config,
-                client,
-            )
-            .await?;
-            Ok(Some((stream, proxy_id, upstream)))
+            use_last_proxy(config, state, target_host, target_port, retry_config)
+                .await
+                .map(Some)
         }
-
         DegradationPolicy::Direct => {
             let (stream, proxy_id, upstream) =
                 direct_connect(config, runtime, target_host, target_port).await?;
-            Ok(Some((stream, proxy_id, upstream)))
+            Ok(Some((stream, proxy_id, upstream, Vec::new())))
         }
     }
 }
 
-/// Attempt to connect through each proxy in priority order (try_all degradation policy).
-///
-/// Returns (upstream_socket, proxy_id) on first successful connection, or an error
-/// if all proxies fail.
+/// Try every configured proxy in priority order, even if health probes failed.
 async fn try_all_proxies(
     config: &AppConfig,
     target_host: &str,
     target_port: u16,
     retry_config: &RetryConfig,
-    client: &mut TcpStream,
-) -> Result<(TcpStream, String, UpstreamProxy)> {
+) -> Result<(TcpStream, String, UpstreamProxy, Vec<u8>)> {
     tracing::warn!("All proxies unhealthy, trying each sequentially (try_all policy)");
-
-    // Sort proxies by priority (lower = higher priority)
-    let mut proxies: Vec<_> = config.proxies.iter().collect();
-    proxies.sort_by_key(|p| p.priority.unwrap_or(100));
-
-    let mut last_error: Option<anyhow::Error> = None;
-
-    for (idx, proxy_cfg) in proxies.iter().enumerate() {
-        tracing::debug!(
-            proxy = %proxy_cfg.id,
-            attempt = idx + 1,
-            total = proxies.len(),
-            "Attempting connection (try_all policy)"
-        );
-
-        // Convert to UpstreamProxy
-        let upstream = match UpstreamProxy::from_config(proxy_cfg) {
-            Ok(u) => u,
-            Err(e) => {
-                tracing::debug!(
-                    proxy = %proxy_cfg.id,
-                    error = %e,
-                    "Failed to parse proxy config, skipping"
-                );
-                last_error = Some(e);
-                continue;
-            }
-        };
-
-        // Try to connect with timeout
-        let connect_result = tokio::time::timeout(
-            Duration::from_secs(TRY_ALL_TIMEOUT_PER_PROXY_SECS),
-            try_proxy_connect(&upstream, target_host, target_port, retry_config),
-        )
-        .await;
-
-        match connect_result {
-            Ok(Ok((stream, trailer))) => {
-                // Relay any early data the proxy pipelined after the 2xx CONNECT
-                // response before handing the stream to the tunnel copy phase.
-                if let Err(e) = forward_trailer_to_client(client, &trailer).await {
-                    tracing::debug!(
-                        proxy = %proxy_cfg.id,
-                        error = %e,
-                        "Failed to forward post-CONNECT early data"
-                    );
-                    last_error = Some(e);
-                    continue;
-                }
-                tracing::info!(
-                    proxy = %proxy_cfg.id,
-                    "Connection succeeded despite unhealthy status (try_all policy)"
-                );
-                return Ok((stream, proxy_cfg.id.clone(), upstream));
-            }
-            Ok(Err(e)) => {
-                tracing::debug!(
-                    proxy = %proxy_cfg.id,
-                    error = %e,
-                    "Connection attempt failed"
-                );
-                last_error = Some(e);
-            }
-            Err(_) => {
-                tracing::debug!(
-                    proxy = %proxy_cfg.id,
-                    timeout_secs = TRY_ALL_TIMEOUT_PER_PROXY_SECS,
-                    "Connection attempt timed out"
-                );
-                last_error = Some(anyhow!(
-                    "Connection timeout after {}s",
-                    TRY_ALL_TIMEOUT_PER_PROXY_SECS
-                ));
-            }
-        }
-    }
-
-    Err(last_error.unwrap_or_else(|| anyhow!("No proxies configured")))
+    connect_degraded_candidates(config, None, target_host, target_port, retry_config).await
 }
 
-/// Attempt to connect through the most recently healthy proxy (use_last degradation policy).
-///
-/// Returns (upstream_socket, proxy_id, upstream) on success, or falls back to try_all
-/// if the last healthy proxy fails.
+/// Prefer the most recently healthy configured proxy, then try the remaining
+/// proxies in priority order. The preferred endpoint is never attempted twice.
 async fn use_last_proxy(
     config: &AppConfig,
     state: &StateStore,
     target_host: &str,
     target_port: u16,
     retry_config: &RetryConfig,
-    client: &mut TcpStream,
-) -> Result<(TcpStream, String, UpstreamProxy)> {
-    // Get the most recently healthy proxy
+) -> Result<(TcpStream, String, UpstreamProxy, Vec<u8>)> {
     let last_healthy_id = state.get_last_healthy_proxy().await;
+    let preferred = last_healthy_id
+        .as_deref()
+        .filter(|id| config.proxies.iter().any(|proxy| proxy.id == *id));
+    if let Some(id) = preferred {
+        tracing::info!(proxy = %id, "Trying last healthy proxy first (use_last policy)");
+    } else {
+        tracing::warn!(
+            "No last healthy proxy remains configured, trying all proxies in priority order"
+        );
+    }
+    connect_degraded_candidates(config, preferred, target_host, target_port, retry_config).await
+}
 
-    let last_healthy_id = match last_healthy_id {
-        Some(id) => id,
-        None => {
-            tracing::warn!(
-                "No proxy has ever been healthy, falling back to try_all (use_last policy)"
+/// Establish one tunnel under a shared ten-second deadline. Each candidate gets
+/// a fair share of the remaining budget so a silent endpoint cannot starve a
+/// usable fallback. No application bytes are read from or written to the client
+/// until this function has returned the committed tunnel.
+async fn connect_degraded_candidates(
+    config: &AppConfig,
+    preferred: Option<&str>,
+    target_host: &str,
+    target_port: u16,
+    retry_config: &RetryConfig,
+) -> Result<(TcpStream, String, UpstreamProxy, Vec<u8>)> {
+    let mut proxies: Vec<_> = config.proxies.iter().collect();
+    proxies.sort_by_key(|proxy| {
+        (
+            preferred != Some(proxy.id.as_str()),
+            proxy.priority.unwrap_or(100),
+        )
+    });
+    if proxies.is_empty() {
+        return Err(anyhow!("No proxies configured"));
+    }
+
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs(TRY_ALL_TIMEOUT_PER_PROXY_SECS);
+    let mut pending_proxy = None;
+    let establishment = async {
+        let mut last_error = None;
+        for (index, proxy_cfg) in proxies.iter().enumerate() {
+            pending_proxy = Some(proxy_cfg.id.as_str());
+            let attempts_left =
+                u32::try_from(proxies.len() - index).unwrap_or(u32::MAX);
+            let attempt_budget =
+                deadline.saturating_duration_since(tokio::time::Instant::now()) / attempts_left;
+            tracing::debug!(
+                proxy = %proxy_cfg.id,
+                attempt = index + 1,
+                total = proxies.len(),
+                "Attempting degraded connection within shared deadline"
             );
-            return try_all_proxies(config, target_host, target_port, retry_config, client).await;
-        }
-    };
 
-    tracing::info!(
-        proxy = %last_healthy_id,
-        "Attempting last healthy proxy (use_last policy)"
-    );
-
-    // Find the proxy config
-    let proxy_cfg = match config.proxies.iter().find(|p| p.id == last_healthy_id) {
-        Some(cfg) => cfg,
-        None => {
-            tracing::warn!(
-                proxy = %last_healthy_id,
-                "Last healthy proxy no longer in config, falling back to try_all (use_last policy)"
-            );
-            return try_all_proxies(config, target_host, target_port, retry_config, client).await;
-        }
-    };
-
-    // Convert to UpstreamProxy
-    let upstream = match UpstreamProxy::from_config(proxy_cfg) {
-        Ok(u) => u,
-        Err(e) => {
-            tracing::warn!(
-                proxy = %last_healthy_id,
-                error = %e,
-                "Failed to parse last healthy proxy config, falling back to try_all (use_last policy)"
-            );
-            return try_all_proxies(config, target_host, target_port, retry_config, client).await;
-        }
-    };
-
-    // Try to connect with timeout
-    let connect_result = tokio::time::timeout(
-        Duration::from_secs(TRY_ALL_TIMEOUT_PER_PROXY_SECS),
-        try_proxy_connect(&upstream, target_host, target_port, retry_config),
-    )
-    .await;
-
-    match connect_result {
-        Ok(Ok((stream, trailer))) => {
-            // Relay any early data the proxy pipelined after the 2xx CONNECT
-            // response before handing the stream to the tunnel copy phase.
-            if let Err(e) = forward_trailer_to_client(client, &trailer).await {
-                tracing::warn!(
-                    proxy = %last_healthy_id,
-                    error = %e,
-                    "Failed to forward post-CONNECT early data, falling back to try_all (use_last policy)"
-                );
-                return try_all_proxies(config, target_host, target_port, retry_config, client)
-                    .await;
+            let connected = match UpstreamProxy::from_config(proxy_cfg) {
+                Ok(upstream) => tokio::time::timeout(
+                    attempt_budget,
+                    try_proxy_connect(&upstream, target_host, target_port, retry_config),
+                )
+                .await
+                .context(
+                    "Proxy CONNECT establishment timed out (degradation candidate exhausted its budget)",
+                )
+                .and_then(|result| result)
+                .map(|(socket, trailer)| (upstream, socket, trailer)),
+                Err(error) => Err(error),
+            };
+            match connected {
+                Ok((upstream, socket, trailer)) => {
+                    tracing::info!(
+                        proxy = %proxy_cfg.id,
+                        "Degraded connection established"
+                    );
+                    return Ok((socket, proxy_cfg.id.clone(), upstream, trailer));
+                }
+                Err(error) => {
+                    if is_timeout(&error) {
+                        metrics::record_request_timeout(&proxy_cfg.id);
+                    } else {
+                        metrics::record_request_error(&proxy_cfg.id);
+                    }
+                    pending_proxy = None;
+                    tracing::debug!(
+                        proxy = %proxy_cfg.id,
+                        error = %error,
+                        "Degraded connection attempt failed"
+                    );
+                    last_error = Some(error.context(format!(
+                        "Proxy '{}' could not establish the degraded tunnel",
+                        proxy_cfg.id
+                    )));
+                }
             }
-            tracing::info!(
-                proxy = %last_healthy_id,
-                "Connection to last healthy proxy succeeded (use_last policy)"
-            );
-            Ok((stream, last_healthy_id, upstream))
         }
-        Ok(Err(e)) => {
-            tracing::warn!(
-                proxy = %last_healthy_id,
-                error = %e,
-                "Last healthy proxy failed, falling back to try_all (use_last policy)"
-            );
-            try_all_proxies(config, target_host, target_port, retry_config, client).await
-        }
-        Err(_) => {
-            tracing::warn!(
-                proxy = %last_healthy_id,
-                timeout_secs = TRY_ALL_TIMEOUT_PER_PROXY_SECS,
-                "Last healthy proxy timed out, falling back to try_all (use_last policy)"
-            );
-            try_all_proxies(config, target_host, target_port, retry_config, client).await
+        Err(last_error.unwrap_or_else(|| anyhow!("No proxies configured")))
+    };
+
+    match tokio::time::timeout_at(deadline, establishment).await {
+        Ok(result) => result,
+        Err(error) => {
+            // The outer deadline can win the race with the final candidate's
+            // deadline. Count that outstanding attempt exactly once.
+            if let Some(id) = pending_proxy {
+                metrics::record_request_timeout(id);
+            }
+            Err(error).context(
+                "Proxy CONNECT establishment timed out (ten-second total degradation budget)",
+            )
         }
     }
 }
@@ -1366,16 +1285,6 @@ mod tests {
         assert!(!is_timeout(&anyhow!("non-timeout establishment error")));
     }
 
-    /// Open a loopback client TcpStream for tests that need a sink argument but
-    /// never assert on what is written to it. Hermetic: 127.0.0.1 only.
-    async fn throwaway_client_stream() -> TcpStream {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind listener");
-        let addr = listener.local_addr().expect("local addr");
-        TcpStream::connect(addr).await.expect("connect loopback")
-    }
-
     /// A connected (client, peer) loopback socket pair for asserting bytes.
     async fn loopback_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -1634,6 +1543,306 @@ mod tests {
             .get_stats()
             .selections
             .contains_key("excluded-zero-fallback"));
+    }
+
+    struct DegradationTestProxy {
+        address: SocketAddr,
+        requests: Arc<AtomicU32>,
+        disconnected: Arc<AtomicU32>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for DegradationTestProxy {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// A real CONNECT peer that either remains silent until the caller closes
+    /// it or sends the supplied response. The listener stays up so duplicate
+    /// attempts cannot hide behind connection-refused errors.
+    async fn spawn_degradation_test_proxy(response: &'static [u8]) -> DegradationTestProxy {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicU32::new(0));
+        let disconnected = Arc::new(AtomicU32::new(0));
+        let request_count = requests.clone();
+        let disconnect_count = disconnected.clone();
+        let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let Ok((mut socket, _)) = accepted else {
+                            break;
+                        };
+                        let request_count = request_count.clone();
+                        let disconnect_count = disconnect_count.clone();
+                        connections.spawn(async move {
+                            let mut request = Vec::new();
+                            let mut buffer = [0; 512];
+                            while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                                match socket.read(&mut buffer).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(count) => request.extend_from_slice(&buffer[..count]),
+                                }
+                                assert!(request.len() <= 4096, "fixture CONNECT head is bounded");
+                            }
+                            request_count.fetch_add(1, Ordering::Relaxed);
+                            if response.is_empty() {
+                                while matches!(socket.read(&mut buffer).await, Ok(count) if count > 0) {}
+                                disconnect_count.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                let _ = socket.write_all(response).await;
+                            }
+                        });
+                    }
+                    _ = connections.join_next(), if !connections.is_empty() => {}
+                }
+            }
+        });
+        DegradationTestProxy {
+            address,
+            requests,
+            disconnected,
+            task,
+        }
+    }
+
+    async fn assert_degradation_shared_deadline(policy: DegradationPolicy) {
+        let mut config = AppConfig::default();
+        config.settings.degradation_policy = policy;
+        config.settings.degradation_delay_secs = 0;
+        let mut peers = Vec::new();
+        for index in 0..3 {
+            let peer = spawn_degradation_test_proxy(b"").await;
+            let mut proxy = single_proxy_config(peer.address).proxies[0].clone();
+            proxy.id = format!("degraded-deadline-{policy:?}-{index}");
+            proxy.priority = Some(index);
+            config.proxies.push(proxy);
+            peers.push(peer);
+        }
+        let state = StateStore::new_for_testing();
+        state
+            .record_health_check(&config.proxies[2].id, true, None, None, 1)
+            .await;
+        for proxy in &config.proxies {
+            state
+                .record_health_check(&proxy.id, false, None, Some("fixture outage".into()), 1)
+                .await;
+        }
+        let runtime = RuntimeState::new(Some(config.proxies[2].id.clone()));
+        runtime.update_degradation_state(&[], 0).await;
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(12),
+            handle_degradation(
+                &config,
+                &state,
+                &runtime,
+                "deadline.invalid",
+                443,
+                &RetryConfig {
+                    max_retries: 0,
+                    ..RetryConfig::default()
+                },
+            ),
+        )
+        .await
+        .expect("all degraded candidates must share one ten-second deadline");
+        assert!(is_timeout(&result.unwrap_err()));
+        assert!(started.elapsed() >= Duration::from_secs(9));
+        for (peer, proxy) in peers.iter().zip(&config.proxies) {
+            assert_eq!(
+                peer.requests.load(Ordering::Relaxed),
+                1,
+                "each endpoint must receive one distinct CONNECT attempt"
+            );
+            assert_eq!(
+                metrics::REQUESTS_TOTAL
+                    .with_label_values(&[&proxy.id, "timeout"])
+                    .get(),
+                1.0
+            );
+            assert_eq!(
+                metrics::REQUESTS_TOTAL
+                    .with_label_values(&[&proxy.id, "failure"])
+                    .get(),
+                0.0
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while peers
+                .iter()
+                .any(|peer| peer.disconnected.load(Ordering::Relaxed) != 1)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("deadline cancellation must close every upstream socket");
+    }
+
+    #[tokio::test]
+    async fn degraded_try_all_silent_candidates_share_one_establishment_deadline() {
+        assert_degradation_shared_deadline(DegradationPolicy::TryAll).await;
+    }
+
+    #[tokio::test]
+    async fn degraded_use_last_silent_candidates_share_one_establishment_deadline() {
+        assert_degradation_shared_deadline(DegradationPolicy::UseLast).await;
+    }
+
+    #[tokio::test]
+    async fn degraded_silent_candidates_leave_time_for_usable_fallback() {
+        let silent_a = spawn_degradation_test_proxy(b"").await;
+        let silent_b = spawn_degradation_test_proxy(b"").await;
+        let usable = spawn_degradation_test_proxy(
+            b"HTTP/1.1 200 Established\r\n\r\nDEGRADED-FALLBACK",
+        )
+        .await;
+        let mut config = AppConfig::default();
+        for (index, peer) in [&silent_a, &silent_b, &usable].iter().enumerate() {
+            let mut proxy = single_proxy_config(peer.address).proxies[0].clone();
+            proxy.id = format!("degraded-fallback-{index}");
+            proxy.priority = Some(u32::try_from(index).unwrap());
+            config.proxies.push(proxy);
+        }
+        let (mut socket, id, _, mut received) = tokio::time::timeout(
+            Duration::from_secs(12),
+            try_all_proxies(
+                &config,
+                "fallback.invalid",
+                443,
+                &RetryConfig {
+                    max_retries: 0,
+                    ..RetryConfig::default()
+                },
+            ),
+        )
+        .await
+        .expect("silent predecessors must leave a usable candidate time to connect")
+        .expect("last degraded candidate is usable");
+        assert_eq!(id, "degraded-fallback-2");
+        tokio::time::timeout(Duration::from_secs(1), socket.read_to_end(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, b"DEGRADED-FALLBACK");
+        for peer in [&silent_a, &silent_b, &usable] {
+            assert_eq!(peer.requests.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn degraded_use_last_attempts_preferred_once_before_priority_fallback() {
+        // Preferred first in priority order catches a repeated try_all attempt;
+        // preferred last in priority order proves history still takes precedence.
+        for preferred_priority in [0, 99] {
+            let rejected =
+                spawn_degradation_test_proxy(b"HTTP/1.1 502 Unavailable\r\n\r\n").await;
+            let usable =
+                spawn_degradation_test_proxy(b"HTTP/1.1 200 Established\r\n\r\nBACKUP").await;
+            let mut config = single_proxy_config(rejected.address);
+            let preferred_id = format!("degraded-preferred-{preferred_priority}");
+            config.proxies[0].id.clone_from(&preferred_id);
+            config.proxies[0].priority = Some(preferred_priority);
+            let mut backup = single_proxy_config(usable.address).proxies[0].clone();
+            backup.id = format!("degraded-backup-{preferred_priority}");
+            backup.priority = Some(1);
+            config.proxies.push(backup);
+            let state = StateStore::new_for_testing();
+            state
+                .record_health_check(&preferred_id, true, None, None, 1)
+                .await;
+            let (mut socket, id, _, mut received) = tokio::time::timeout(
+                Duration::from_secs(2),
+                use_last_proxy(
+                    &config,
+                    &state,
+                    "preferred.invalid",
+                    443,
+                    &RetryConfig {
+                        max_retries: 0,
+                        ..RetryConfig::default()
+                    },
+                ),
+            )
+            .await
+            .expect("local rejection must fall back promptly")
+            .expect("backup is usable");
+            assert_eq!(id, config.proxies[1].id);
+            tokio::time::timeout(Duration::from_secs(1), socket.read_to_end(&mut received))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(received, b"BACKUP");
+            assert_eq!(
+                rejected.requests.load(Ordering::Relaxed),
+                1,
+                "the failed last-healthy endpoint must not be retried by try_all"
+            );
+            assert_eq!(usable.requests.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                metrics::REQUESTS_TOTAL
+                    .with_label_values(&[&preferred_id, "failure"])
+                    .get(),
+                1.0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn degraded_tunnel_commits_before_broken_client_delivery() {
+        for policy in [DegradationPolicy::TryAll, DegradationPolicy::UseLast] {
+            let committed =
+                spawn_degradation_test_proxy(b"HTTP/1.1 200 Established\r\n\r\nCOMMITTED").await;
+            let unused =
+                spawn_degradation_test_proxy(b"HTTP/1.1 200 Established\r\n\r\nUNUSED").await;
+            let mut config = single_proxy_config(committed.address);
+            config.settings.degradation_policy = policy;
+            let mut backup = single_proxy_config(unused.address).proxies[0].clone();
+            backup.id = "must-remain-unused".into();
+            backup.priority = Some(2);
+            config.proxies.push(backup);
+            let state = StateStore::new_for_testing();
+            state
+                .record_health_check("fake-proxy", true, None, None, 1)
+                .await;
+            let runtime = RuntimeState::new(Some("fake-proxy".into()));
+            runtime.update_degradation_state(&[], 0).await;
+            let (mut client, _peer) = loopback_pair().await;
+            client.shutdown().await.unwrap();
+            let (mut socket, id, _, mut received) = handle_degradation(
+                &config,
+                &state,
+                &runtime,
+                "committed.invalid",
+                443,
+                &RetryConfig::default(),
+            )
+            .await
+            .unwrap()
+            .expect("degradation is active");
+            assert_eq!(id, "fake-proxy");
+            tokio::time::timeout(Duration::from_secs(1), socket.read_to_end(&mut received))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(received, b"COMMITTED");
+            assert!(
+                forward_trailer_to_client(&mut client, &received)
+                    .await
+                    .is_err(),
+                "the locally shut down client must reject delivery"
+            );
+            assert_eq!(committed.requests.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                unused.requests.load(Ordering::Relaxed),
+                0,
+                "successful CONNECT commits before client delivery can fail"
+            );
+        }
     }
 
     /// Pins read_response_head's version/status/cap framing and
@@ -1919,7 +2128,6 @@ mod tests {
 
         let retry_config = RetryConfig::default();
 
-        let mut client = throwaway_client_stream().await;
         let result = handle_degradation(
             &config,
             &state,
@@ -1927,7 +2135,6 @@ mod tests {
             "example.com",
             443,
             &retry_config,
-            &mut client,
         )
         .await;
 
@@ -1961,7 +2168,6 @@ mod tests {
 
         let retry_config = RetryConfig::default();
 
-        let mut client = throwaway_client_stream().await;
         let result = handle_degradation(
             &config,
             &state,
@@ -1969,7 +2175,6 @@ mod tests {
             "example.com",
             443,
             &retry_config,
-            &mut client,
         )
         .await;
 
@@ -2002,7 +2207,6 @@ mod tests {
 
         let retry_config = RetryConfig::default();
 
-        let mut client = throwaway_client_stream().await;
         let result = handle_degradation(
             &config,
             &state,
@@ -2010,7 +2214,6 @@ mod tests {
             "example.com",
             443,
             &retry_config,
-            &mut client,
         )
         .await;
 
@@ -2044,7 +2247,6 @@ mod tests {
         runtime.update_degradation_state(&empty, 0).await;
 
         let retry_config = RetryConfig::default();
-        let mut client = throwaway_client_stream().await;
         let result = handle_degradation(
             &config,
             &state,
@@ -2052,7 +2254,6 @@ mod tests {
             "example.com",
             443,
             &retry_config,
-            &mut client,
         )
         .await;
 
@@ -2145,7 +2346,6 @@ mod tests {
 
         let retry_config = RetryConfig::default();
 
-        let mut client = throwaway_client_stream().await;
         let result = handle_degradation(
             &config,
             &state,
@@ -2153,7 +2353,6 @@ mod tests {
             "example.com",
             443,
             &retry_config,
-            &mut client,
         )
         .await;
 
@@ -2204,7 +2403,6 @@ mod tests {
         let retry_config = RetryConfig::default();
 
         // Call handle_degradation - use_last should fail since no proxy was ever healthy
-        let mut client = throwaway_client_stream().await;
         let result = handle_degradation(
             &config,
             &state,
@@ -2212,7 +2410,6 @@ mod tests {
             "example.com",
             443,
             &retry_config,
-            &mut client,
         )
         .await;
 
@@ -2247,7 +2444,6 @@ mod tests {
 
         let retry_config = RetryConfig::default();
 
-        let mut client = throwaway_client_stream().await;
         let result = handle_degradation(
             &config,
             &state,
@@ -2255,7 +2451,6 @@ mod tests {
             "example.com",
             443,
             &retry_config,
-            &mut client,
         )
         .await;
 
@@ -2322,13 +2517,15 @@ mod tests {
             "example.com",
             443,
             &retry_config,
-            &mut client,
         )
         .await;
 
-        let (_upstream_socket, proxy_id, _upstream) =
+        let (_upstream_socket, proxy_id, _upstream, trailer) =
             result.expect("use_last_proxy should succeed");
         assert_eq!(proxy_id, "fake-proxy");
+        forward_trailer_to_client(&mut client, &trailer)
+            .await
+            .expect("deliver committed tunnel bytes");
 
         let mut buf = [0u8; b"EARLY42".len()];
         tokio::time::timeout(Duration::from_secs(5), client_peer.read_exact(&mut buf))
@@ -2370,15 +2567,18 @@ mod tests {
                     "example.com",
                     443,
                     &retry_config,
-                    &mut client,
                 )
                 .await
             } else {
-                try_all_proxies(&config, "example.com", 443, &retry_config, &mut client).await
+                try_all_proxies(&config, "example.com", 443, &retry_config).await
             };
-            let (_socket, id, _) =
+            let (_socket, id, _, trailer) =
                 result.expect("ordinary CONNECT without early data must succeed");
             assert_eq!(id, "fake-proxy");
+            assert!(trailer.is_empty());
+            forward_trailer_to_client(&mut client, &trailer)
+                .await
+                .expect("empty committed trailer");
             let mut bytes = [0; 1];
             assert!(
                 tokio::time::timeout(Duration::from_millis(50), client_peer.read(&mut bytes),)
@@ -2416,10 +2616,14 @@ mod tests {
             "example.com",
             443,
             &retry_config,
-            &mut client,
         )
         .await;
 
+        if let Ok((_, _, _, trailer)) = &result {
+            forward_trailer_to_client(&mut client, trailer)
+                .await
+                .expect("deliver any incorrectly accepted tunnel bytes");
+        }
         assert!(
             result.is_err(),
             "407 CONNECT response must fail the attempt"
@@ -2455,11 +2659,14 @@ mod tests {
         let retry_config = RetryConfig::default();
         let (mut client, mut client_peer) = loopback_pair().await;
 
-        let result = try_all_proxies(&config, "example.com", 443, &retry_config, &mut client).await;
+        let result = try_all_proxies(&config, "example.com", 443, &retry_config).await;
 
-        let (_upstream_socket, proxy_id, _upstream) =
+        let (_upstream_socket, proxy_id, _upstream, trailer) =
             result.expect("try_all_proxies should succeed");
         assert_eq!(proxy_id, "fake-proxy");
+        forward_trailer_to_client(&mut client, &trailer)
+            .await
+            .expect("deliver committed tunnel bytes");
 
         let mut buf = [0u8; b"EARLY77".len()];
         tokio::time::timeout(Duration::from_secs(5), client_peer.read_exact(&mut buf))
@@ -2496,7 +2703,6 @@ mod tests {
 
         let retry_config = RetryConfig::default();
 
-        let mut client = throwaway_client_stream().await;
         let result = handle_degradation(
             &config,
             &state,
@@ -2504,7 +2710,6 @@ mod tests {
             "example.com",
             443,
             &retry_config,
-            &mut client,
         )
         .await;
 
