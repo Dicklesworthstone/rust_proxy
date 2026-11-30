@@ -36,6 +36,38 @@ impl DnsResolutionReport {
         ips
     }
 
+    /// Require usable IPv4 coverage after an attempted lookup batch.
+    ///
+    /// Partial success remains useful, but an empty result must not hide
+    /// resolver failures or IPv6-only answers from routing diagnostics.
+    pub fn ipv4_result(&self) -> Result<HashSet<String>> {
+        let addresses = self.ipv4_addresses();
+        if !addresses.is_empty() || self.total_domains == 0 {
+            return Ok(addresses);
+        }
+
+        let mut reasons: Vec<_> = self
+            .failed
+            .iter()
+            .map(|(domain, error)| format!("{}: {error}", crate::util::redact_target_input(domain)))
+            .collect();
+        reasons.extend(self.resolved.iter().map(|(domain, addresses)| {
+            let reason = if addresses.is_empty() {
+                "lookup returned no addresses"
+            } else {
+                "IPv6-only answers; IPv4 is required for transparent routing"
+            };
+            format!("{}: {reason}", crate::util::redact_target_input(domain))
+        }));
+        reasons.sort();
+        let details = if reasons.is_empty() {
+            "no resolution outcomes available".to_string()
+        } else {
+            reasons.join("; ")
+        };
+        anyhow::bail!("DNS resolution produced no usable IPv4 addresses: {details}");
+    }
+
     /// Fraction of attempted domains that produced at least one address.
     ///
     /// Returns 0.0 when no domains were attempted (nothing can succeed).
@@ -182,11 +214,11 @@ pub async fn resolve_parallel_with_options(
 
 /// Resolve domains to IPv4 addresses (parallel implementation)
 ///
-/// This is the main entry point for DNS resolution. It resolves all domains
-/// in parallel and returns only IPv4 addresses as strings.
+/// Resolves all domains in parallel, retaining partial IPv4 success. A
+/// nonempty batch without usable IPv4 addresses returns the per-domain causes
+/// instead of reporting an empty success. Empty input remains an empty success.
 pub async fn resolve_ipv4(domains: &[String]) -> Result<HashSet<String>> {
-    let report = resolve_parallel(domains).await;
-    Ok(report.ipv4_addresses())
+    resolve_parallel(domains).await.ipv4_result()
 }
 
 #[cfg(test)]
@@ -292,12 +324,88 @@ mod tests {
         assert!(!full.total_failure());
     }
 
+    #[test]
+    fn ipv4_report_preserves_each_failure_and_distinguishes_empty_answers() {
+        let report = DnsResolutionReport {
+            resolved: vec![
+                ("ipv6.example".into(), vec!["::1".parse().unwrap()]),
+                ("empty.example".into(), Vec::new()),
+            ],
+            failed: vec![
+                ("missing.example".into(), "NXDOMAIN".into()),
+                ("offline.example".into(), "DNS timeout".into()),
+            ],
+            total_domains: 4,
+            elapsed: Duration::from_millis(1),
+        };
+        let error = report.ipv4_result().unwrap_err().to_string();
+        for cause in [
+            "missing.example: NXDOMAIN",
+            "offline.example: DNS timeout",
+            "ipv6.example: IPv6-only answers",
+            "empty.example: lookup returned no addresses",
+        ] {
+            assert!(error.contains(cause), "{error}");
+        }
+    }
+
+    #[test]
+    fn ipv4_report_redacts_credentials_from_domain_context() {
+        let report = DnsResolutionReport {
+            resolved: Vec::new(),
+            failed: vec![(
+                "http://dns-private-user:dns-private-password@missing.example/path".into(),
+                "Name or service not known".into(),
+            )],
+            total_domains: 1,
+            elapsed: Duration::from_millis(1),
+        };
+        let error = report.ipv4_result().unwrap_err().to_string();
+        assert!(error.contains("missing.example"));
+        assert!(error.contains("Name or service not known"));
+        assert!(!error.contains("dns-private-user"));
+        assert!(!error.contains("dns-private-password"));
+    }
+
+    #[tokio::test]
+    async fn ipv4_lookup_returns_real_local_resolver_failures() {
+        // An embedded NUL is rejected by the system resolver before any
+        // network query, so this exercises a real failure without public DNS.
+        let domains = vec!["invalid\0hostname".to_string()];
+        let report = resolve_parallel(&domains).await;
+        assert!(report.resolved.is_empty());
+        assert_eq!(report.failed.len(), 1);
+        let error = report.ipv4_result().unwrap_err().to_string();
+        assert!(error.contains("no usable IPv4 addresses"), "{error}");
+        assert!(error.contains(&report.failed[0].1), "{error}");
+        assert!(resolve_ipv4(&domains).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn ipv4_lookup_rejects_ipv6_only_but_preserves_partial_success() {
+        // Literal addresses resolve locally, independently of nameservers or
+        // IPv6 socket availability.
+        let error = resolve_ipv4(&["::1".into()]).await.unwrap_err().to_string();
+        assert!(error.contains("::1: IPv6-only answers"), "{error}");
+
+        let addresses = resolve_ipv4(&[
+            "::1".into(),
+            "invalid\0hostname".into(),
+            "127.0.0.1".into(),
+            "127.0.0.1".into(),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(addresses, HashSet::from(["127.0.0.1".to_string()]));
+    }
+
     #[tokio::test]
     async fn test_empty_domains() {
         let report = resolve_parallel(&[]).await;
         assert_eq!(report.total_domains, 0);
         assert!(report.resolved.is_empty());
         assert!(report.failed.is_empty());
+        assert!(resolve_ipv4(&[]).await.unwrap().is_empty());
     }
 
     #[tokio::test]

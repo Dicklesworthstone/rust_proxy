@@ -2503,7 +2503,7 @@ fn parse_trace_target(input: &str) -> Result<TraceTarget> {
     } else {
         url::Url::parse(&format!("https://{}", trimmed))
     }
-    .with_context(|| format!("Invalid target: {trimmed}"))?;
+    .with_context(|| format!("Invalid target: {}", util::redact_target_input(trimmed)))?;
 
     let host = url
         .host_str()
@@ -2513,7 +2513,7 @@ fn parse_trace_target(input: &str) -> Result<TraceTarget> {
         .ok_or_else(|| anyhow::anyhow!("Target missing port"))?;
 
     Ok(TraceTarget {
-        input: input.to_string(),
+        input: util::redact_target_input(input),
         host: host.to_string(),
         port,
         scheme: Some(url.scheme().to_string()),
@@ -3021,7 +3021,15 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
 
     // Step 1: DNS resolution
     let dns_start = Instant::now();
-    let dns_result = dns::resolve_ipv4(std::slice::from_ref(&target.host)).await;
+    // URL hosts keep IPv6 brackets for the CONNECT authority. The resolver
+    // needs the literal without those brackets to report IPv6-only coverage.
+    let dns_host = target
+        .host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(&target.host)
+        .to_string();
+    let dns_result = dns::resolve_ipv4(std::slice::from_ref(&dns_host)).await;
     let dns_duration = dns_start.elapsed();
     let (resolved_ips, dns_error) = match dns_result {
         Ok(ips) => {
@@ -3033,13 +3041,9 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
                 TraceStatus::Ok,
                 Some(dns_duration),
                 Some(format!(
-                    "Resolved {} IP(s): {}",
+                    "Resolved {} IPv4 address(es): {}",
                     list.len(),
-                    if list.is_empty() {
-                        "none".to_string()
-                    } else {
-                        list.join(", ")
-                    }
+                    list.join(", ")
                 )),
             );
             (list, None)
