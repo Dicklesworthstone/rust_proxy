@@ -408,24 +408,13 @@ pub fn validate_settings(settings: &Settings) -> Vec<ValidationResult> {
         );
     }
 
-    // metrics_path
-    if settings.metrics_path.trim().is_empty() {
+    // Share the actual HTTP endpoint contract so check and hot reload reject
+    // paths that would panic the router or could never be scraped literally.
+    if let Err(error) = crate::metrics_server::validate_metrics_path(&settings.metrics_path) {
         results.push(
-            ValidationResult::error("settings", "metrics_path cannot be empty")
+            ValidationResult::error("settings", error.to_string())
                 .with_id("metrics_path")
-                .with_suggestion("Use a path like /metrics"),
-        );
-    } else if !settings.metrics_path.starts_with('/') {
-        results.push(
-            ValidationResult::error(
-                "settings",
-                format!(
-                    "metrics_path must start with '/': {}",
-                    settings.metrics_path
-                ),
-            )
-            .with_id("metrics_path")
-            .with_suggestion("Prefix the path with '/', e.g. /metrics"),
+                .with_suggestion("Use a static HTTP path such as /metrics; /health is reserved"),
         );
     }
 
@@ -1045,6 +1034,68 @@ mod tests {
         assert!(results.iter().any(|r| {
             r.severity == ValidationSeverity::Error && r.message.contains("metrics_path")
         }));
+    }
+
+    #[test]
+    fn test_validate_metrics_path_rejects_reserved_and_nonliteral_paths() {
+        for path in [
+            "/health",
+            "/{endpoint}",
+            "/metrics/{*tail}",
+            "/*legacy",
+            "/:legacy",
+            "/metrics/:name",
+            "/metrics?token=never-print-this-token",
+            "/metrics#fragment",
+            "/metrics\\nested",
+            "/metrics with spaces",
+            "/metrics\t",
+            "/metrics\n",
+            "/metrics\u{007f}",
+            "/metrics\0",
+        ] {
+            let settings = Settings {
+                metrics_path: path.into(),
+                ..Default::default()
+            };
+            let results = validate_settings(&settings);
+            let errors: Vec<_> = results
+                .iter()
+                .filter(|result| {
+                    result.severity == ValidationSeverity::Error
+                        && result.id.as_deref() == Some("metrics_path")
+                })
+                .collect();
+            assert_eq!(errors.len(), 1, "path {path:?}: {results:?}");
+            assert!(
+                !errors[0].message.contains("never-print-this-token"),
+                "a rejected endpoint must not echo query secrets"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_metrics_path_accepts_static_custom_endpoints() {
+        for path in [
+            "/",
+            "/metrics",
+            "/metrics/",
+            "/health/metrics",
+            "/v1.2/prometheus-metrics",
+            "/literal%20path",
+            "/metrics:node",
+        ] {
+            let settings = Settings {
+                metrics_path: path.into(),
+                ..Default::default()
+            };
+            assert!(
+                !validate_settings(&settings)
+                    .iter()
+                    .any(|result| result.id.as_deref() == Some("metrics_path")),
+                "valid literal path rejected: {path}"
+            );
+        }
     }
 
     #[test]

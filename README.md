@@ -455,6 +455,20 @@ connect_initial_backoff_ms = 100
 connect_max_backoff_ms = 5000
 ```
 
+### Metrics endpoint
+
+Prometheus metrics are enabled by default at `http://127.0.0.1:9090/metrics`.
+The same server exposes `/health` as a liveness endpoint. Configure
+`settings.metrics_enabled`, `metrics_bind`, `metrics_port`, and `metrics_path`
+to change the endpoint; these settings take effect after a daemon restart.
+
+An enabled endpoint is validated and bound before the proxy listener opens or
+firewall routing is installed. An occupied metrics port therefore causes a
+startup error without admitting proxy traffic. `metrics_path` must be a literal
+absolute HTTP path: `/health` is reserved, and captures, wildcards, query strings,
+fragments, whitespace, and control characters are rejected by both `check` and
+daemon validation. For example, `/observability/metrics` is a valid custom path.
+
 ### Load balancing
 
 Set `settings.load_balance_strategy` to `single`, `round_robin`, `least_latency`,

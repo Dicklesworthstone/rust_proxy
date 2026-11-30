@@ -1,15 +1,50 @@
 //! HTTP server for Prometheus metrics endpoint.
 //!
-//! This module provides a lightweight HTTP server that exposes the
-//! `/metrics` endpoint for Prometheus scraping.
+//! Endpoint configuration and socket binding are completed before the daemon
+//! admits proxy traffic or installs firewall rules.
 
+use anyhow::{Context, Result};
 use axum::{routing::get, Router};
 use std::net::SocketAddr;
+use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::metrics;
 
-/// Handler for the /metrics endpoint - returns Prometheus text format.
+/// Validate the literal HTTP path accepted by both configuration checks and
+/// server preparation. Router patterns are not metrics endpoint paths.
+pub(crate) fn validate_metrics_path(path: &str) -> Result<()> {
+    anyhow::ensure!(!path.trim().is_empty(), "metrics_path cannot be empty");
+    anyhow::ensure!(path.starts_with('/'), "metrics_path must start with '/'");
+    anyhow::ensure!(
+        path != "/health",
+        "metrics_path '/health' is reserved for the liveness endpoint"
+    );
+    anyhow::ensure!(
+        !path
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control()),
+        "metrics_path must not contain whitespace or control characters"
+    );
+    anyhow::ensure!(
+        !path.contains(['?', '#', '\\']),
+        "metrics_path must be an HTTP path without a query, fragment, or backslash"
+    );
+    anyhow::ensure!(
+        !path.contains(['{', '}', '*']) && !path.split('/').any(|segment| segment.starts_with(':')),
+        "metrics_path must be a static path without captures or wildcards"
+    );
+    let parsed = path
+        .parse::<axum::http::uri::PathAndQuery>()
+        .map_err(|_| anyhow::anyhow!("metrics_path must be a valid absolute HTTP path"))?;
+    anyhow::ensure!(
+        parsed.path() == path && parsed.query().is_none(),
+        "metrics_path must be a literal absolute HTTP path"
+    );
+    Ok(())
+}
+
+/// Handler for the metrics endpoint - returns Prometheus text format.
 async fn metrics_handler() -> String {
     metrics::encode_metrics()
 }
@@ -19,56 +54,56 @@ async fn health_handler() -> &'static str {
     "OK"
 }
 
-/// Run the metrics HTTP server.
+/// A validated router and the socket it already owns. Dropping a prepared
+/// server after another startup failure releases its socket without a task.
+#[derive(Debug)]
+pub struct PreparedMetricsServer {
+    listener: TcpListener,
+    router: Router,
+}
+
+/// Prepare the complete endpoint before any proxy/firewall admission.
 ///
-/// This function blocks until shutdown is signaled via the watch channel.
-///
-/// # Arguments
-///
-/// * `bind` - Socket address to bind to (e.g., 0.0.0.0:9090)
-/// * `path` - Path for metrics endpoint (e.g., "/metrics")
-/// * `shutdown` - Watch receiver for graceful shutdown signal
-///
-/// # Errors
-///
-/// Logs errors rather than returning them to avoid crashing the daemon.
-/// Metrics server failure should not bring down the proxy.
-pub async fn run_metrics_server(
-    bind: SocketAddr,
-    path: String,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    let app = Router::new()
-        .route(&path, get(metrics_handler))
+/// Invalid paths and bind failures return their original error context to
+/// daemon startup instead of panicking or failing in a detached worker.
+pub async fn prepare_metrics_server(bind: SocketAddr, path: &str) -> Result<PreparedMetricsServer> {
+    validate_metrics_path(path)?;
+    let router = Router::new()
+        .route(path, get(metrics_handler))
         .route("/health", get(health_handler));
+    let listener = TcpListener::bind(bind)
+        .await
+        .with_context(|| format!("Failed to bind metrics endpoint to {bind}"))?;
+    let bound = listener
+        .local_addr()
+        .context("Failed to read metrics listener address")?;
+    tracing::info!(bind = %bound, path, "Metrics endpoint bound");
+    Ok(PreparedMetricsServer { listener, router })
+}
 
-    tracing::info!(
-        bind = %bind,
-        path = %path,
-        "Starting metrics server"
-    );
-
-    let listener = match tokio::net::TcpListener::bind(bind).await {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::warn!(
-                bind = %bind,
-                error = %e,
-                "Failed to start metrics server (continuing without metrics)"
-            );
-            return;
-        }
-    };
-
-    if let Err(e) = axum::serve(listener, app)
+/// Serve a prepared endpoint until shutdown is true or its sender closes.
+///
+/// Errors propagate to the daemon's task supervisor. Unexpected completion
+/// remains fatal there, just as for the other supervised workers.
+pub async fn run_metrics_server(
+    server: PreparedMetricsServer,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    tracing::info!("Starting metrics server");
+    axum::serve(server.listener, server.router)
         .with_graceful_shutdown(async move {
-            let _ = shutdown.changed().await;
+            loop {
+                if *shutdown.borrow_and_update() {
+                    break;
+                }
+                if shutdown.changed().await.is_err() {
+                    break;
+                }
+            }
             tracing::info!("Metrics server shutting down");
         })
         .await
-    {
-        tracing::warn!(error = %e, "Metrics server error");
-    }
+        .context("Metrics HTTP server failed")
 }
 
 #[cfg(test)]
@@ -78,42 +113,92 @@ mod tests {
 
     #[tokio::test]
     async fn test_metrics_handler_returns_string() {
-        // Just verify the handler doesn't panic
         let result = metrics_handler().await;
-        // Result may be empty if metrics aren't registered, but should be a valid string
         assert!(result.is_empty() || result.contains("rust_proxy"));
     }
 
     #[tokio::test]
     async fn test_health_handler_returns_ok() {
-        let result = health_handler().await;
-        assert_eq!(result, "OK");
+        assert_eq!(health_handler().await, "OK");
     }
 
     #[tokio::test]
-    async fn test_server_handles_port_in_use_gracefully() {
-        // First, bind to a port
-        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-        let bound_addr = listener.local_addr().unwrap();
+    async fn preparation_reports_occupied_port_and_preserves_io_cause() -> Result<()> {
+        let occupied = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = occupied.local_addr()?;
+        let error = prepare_metrics_server(addr, "/metrics")
+            .await
+            .expect_err("an occupied metrics port must fail preparation");
+        assert!(error.to_string().contains(&addr.to_string()), "{error:#}");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::AddrInUse)
+        );
+        // The occupied socket belongs to someone else and remains untouched.
+        assert!(tokio::net::TcpStream::connect(addr).await.is_ok());
+        Ok(())
+    }
 
-        // Create shutdown channel
-        let (tx, rx) = watch::channel(false);
+    #[tokio::test]
+    async fn preparation_rejects_reserved_path_without_binding() -> Result<()> {
+        let occupied = TcpListener::bind("127.0.0.1:0").await?;
+        let error = prepare_metrics_server(occupied.local_addr()?, "/health")
+            .await
+            .expect_err("reserved metrics path must be rejected before bind");
+        assert!(error.to_string().contains("reserved"), "{error:#}");
+        assert!(error.downcast_ref::<std::io::Error>().is_none());
+        Ok(())
+    }
 
-        // Try to start metrics server on the same port - should fail gracefully
-        let server_handle =
-            tokio::spawn(run_metrics_server(bound_addr, "/metrics".to_string(), rx));
+    #[tokio::test]
+    async fn prepared_endpoint_serves_custom_path_and_shuts_down() -> Result<()> {
+        metrics::init_metrics()?;
+        let server =
+            prepare_metrics_server("127.0.0.1:0".parse()?, "/observability/custom-metrics").await?;
+        let addr = server.listener.local_addr()?;
+        let (shutdown, receiver) = watch::channel(false);
+        let task = tokio::spawn(run_metrics_server(server, receiver));
+        let requests = async {
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(2))
+                .build()?;
+            let response = client
+                .get(format!("http://{addr}/observability/custom-metrics"))
+                .send()
+                .await?;
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let body = response.text().await?;
+            assert!(body.contains("# HELP rust_proxy_"), "{body}");
+            assert!(body.contains("# TYPE rust_proxy_"), "{body}");
+            let health = client.get(format!("http://{addr}/health")).send().await?;
+            assert_eq!(health.status(), reqwest::StatusCode::OK);
+            assert_eq!(health.text().await?, "OK");
+            let missing = client.get(format!("http://{addr}/metrics")).send().await?;
+            assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        let _ = shutdown.send(true);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .context("metrics server did not shut down")???;
+        requests?;
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+        Ok(())
+    }
 
-        // Give it a moment to try and fail
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        // Signal shutdown (server should already have exited due to bind failure)
-        let _ = tx.send(true);
-
-        // Server should complete without panic
-        let _ = tokio::time::timeout(Duration::from_secs(1), server_handle).await;
-
-        // Cleanup
-        drop(listener);
+    #[tokio::test]
+    async fn metrics_shutdown_already_signalled_is_observed() -> Result<()> {
+        let server = prepare_metrics_server("127.0.0.1:0".parse()?, "/metrics").await?;
+        let addr = server.listener.local_addr()?;
+        let (_shutdown, receiver) = watch::channel(true);
+        tokio::time::timeout(Duration::from_secs(1), run_metrics_server(server, receiver))
+            .await
+            .context("initial shutdown value was ignored")??;
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+        Ok(())
     }
 }

@@ -22,3 +22,6 @@ mod routing_and_failover;
 
 #[path = "e2e/config_reload.rs"]
 mod config_reload;
+
+#[path = "e2e/metrics.rs"]
+mod metrics;

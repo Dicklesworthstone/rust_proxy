@@ -4356,15 +4356,14 @@ async fn run_daemon() -> Result<()> {
     for proxy_cfg in &config.proxies {
         proxy::UpstreamProxy::from_config(proxy_cfg)?;
     }
-    // Binding is an awaited startup step: a live REDIRECT can never precede a
-    // successfully bound local listener. OUTPUT interception needs loopback only.
-    let listen_addr = std::net::SocketAddr::from(([127, 0, 0, 1], config.settings.listen_port));
-    let listener = tokio::net::TcpListener::bind(listen_addr)
-        .await
-        .with_context(|| format!("Failed to bind to {listen_addr}"))?;
-    let metrics_addr = if config.settings.metrics_enabled && !test_mode {
-        Some(
-            tokio::time::timeout(
+    // Prepare enabled metrics before the proxy listener or firewall admission.
+    // The rootless seam keeps metrics disabled unless a test explicitly opts
+    // in; that opt-in never bypasses the production root/firewall checks.
+    let prepared_metrics = if config.settings.metrics_enabled
+        && (!test_mode || std::env::var("RUST_PROXY_TEST_METRICS").as_deref() == Ok("1"))
+    {
+        let prepare = async {
+            let addr = tokio::time::timeout(
                 Duration::from_secs(5),
                 tokio::net::lookup_host((
                     config.settings.metrics_bind.as_str(),
@@ -4374,11 +4373,23 @@ async fn run_daemon() -> Result<()> {
             .await
             .context("Metrics bind resolution timed out")??
             .next()
-            .context("Metrics bind resolved to no addresses")?,
-        )
+            .context("Metrics bind resolved to no addresses")?;
+            metrics_server::prepare_metrics_server(addr, &config.settings.metrics_path).await
+        };
+        tokio::select! {
+            result = prepare => Some(result?),
+            _ = sigint.recv() => return Ok(()),
+            _ = sigterm.recv() => return Ok(()),
+        }
     } else {
         None
     };
+    // Binding is an awaited startup step: a live REDIRECT can never precede a
+    // successfully bound local listener. OUTPUT interception needs loopback only.
+    let listen_addr = std::net::SocketAddr::from(([127, 0, 0, 1], config.settings.listen_port));
+    let listener = tokio::net::TcpListener::bind(listen_addr)
+        .await
+        .with_context(|| format!("Failed to bind to {listen_addr}"))?;
     let mut target_inventory = RouteInventory::default();
     let mut routing_self_exempt = None;
     if test_mode {
@@ -4569,16 +4580,11 @@ async fn run_daemon() -> Result<()> {
         proxy_shutdown_rx,
     ));
 
-    // Metrics server task (only if enabled)
-    let mut metrics_task = if let Some(metrics_addr) = metrics_addr {
-        let metrics_path = config.settings.metrics_path.clone();
+    // The metrics task takes ownership of the endpoint prepared at startup.
+    let mut metrics_task = if let Some(server) = prepared_metrics {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         Some((
-            tokio::spawn(metrics_server::run_metrics_server(
-                metrics_addr,
-                metrics_path,
-                shutdown_rx,
-            )),
+            tokio::spawn(metrics_server::run_metrics_server(server, shutdown_rx)),
             shutdown_tx,
         ))
     } else {
@@ -4668,7 +4674,11 @@ async fn run_daemon() -> Result<()> {
                 else { std::future::pending().await }
             } => {
                 metrics_finished = true;
-                break Err(anyhow::anyhow!("Metrics task stopped unexpectedly: {result:?}"));
+                break match result {
+                    Ok(Ok(())) => Err(anyhow::anyhow!("Metrics server stopped unexpectedly")),
+                    Ok(Err(error)) => Err(error.context("Metrics server failed")),
+                    Err(error) => Err(anyhow::anyhow!("Metrics task failed: {error}")),
+                };
             }
         }
     };
