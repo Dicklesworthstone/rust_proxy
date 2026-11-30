@@ -2484,12 +2484,8 @@ mod tests {
         let expected_auth = upstream.auth_header();
         let retries = metrics::CONNECTION_RETRIES.with_label_values(&["tcp-timeout-recovery"]);
         let retry_config = RetryConfig::default();
-        let establishment = try_proxy_connect(
-            &upstream,
-            "timeout-recovery.invalid",
-            443,
-            &retry_config,
-        );
+        let establishment =
+            try_proxy_connect(&upstream, "timeout-recovery.invalid", 443, &retry_config);
         tokio::pin!(establishment);
         let started = Instant::now();
         // Keep the kernel's accept queue full until the product reports its

@@ -319,6 +319,9 @@ enum ServiceAction {
         /// Config used by the installed daemon (defaults to the standard config path)
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Back up and replace a differing installed unit after validation
+        #[arg(long)]
+        replace: bool,
         /// Show the unit and installation steps without changing the system
         #[arg(long)]
         dry_run: bool,
@@ -3979,19 +3982,36 @@ fn completions_cmd(shell: Shell) {
 
 fn service_cmd(action: ServiceAction, output: &OutputDispatcher) -> Result<()> {
     match action {
-        ServiceAction::Install { config, dry_run } => {
+        ServiceAction::Install {
+            config,
+            replace,
+            dry_run,
+        } => {
             let unit_dir = std::path::Path::new("/etc/systemd/system");
             let unit = render_service(config, "root", "root", true)?;
             if dry_run {
                 println!("{unit}");
-                println!("Would verify and install {}/rust_proxy.service, then run systemctl daemon-reload.", unit_dir.display());
+                if replace {
+                    println!("Would verify {}/rust_proxy.service, preserve a backup of any differing regular unit, atomically replace it, then run systemctl daemon-reload.", unit_dir.display());
+                } else {
+                    println!("Would verify and install {}/rust_proxy.service, preserving any differing existing unit, then run systemctl daemon-reload.", unit_dir.display());
+                }
                 return Ok(());
             }
             iptables::require_root().context("Service installation requires root (use sudo)")?;
-            util::install_service_unit(&unit, unit_dir)?;
-            output.print_plain(
-                "Installed /etc/systemd/system/rust_proxy.service and reloaded systemd.",
-            );
+            let installed = util::install_service_unit(&unit, unit_dir, replace)?;
+            output.print_plain(&format!(
+                "{} {} and reloaded systemd.",
+                if installed.changed {
+                    "Installed"
+                } else {
+                    "Verified existing"
+                },
+                installed.unit_path.display(),
+            ));
+            if let Some(backup) = installed.backup_path {
+                output.print_plain(&format!("Previous unit preserved at {}", backup.display()));
+            }
             output.print_plain("To enable and start it: sudo systemctl enable --now rust_proxy");
             Ok(())
         }
@@ -6746,7 +6766,9 @@ mod tests {
         fixture.prepare_backend(true);
 
         let error = fixture.cleanup(None).unwrap_err();
-        assert!(error.to_string().contains("controlled ipset destruction failure"));
+        assert!(error
+            .to_string()
+            .contains("controlled ipset destruction failure"));
         assert_eq!(std::fs::read(&fixture.receipt_path)?, original_receipt);
         assert_eq!(
             state::read_pidfile(&fixture.pid_path),

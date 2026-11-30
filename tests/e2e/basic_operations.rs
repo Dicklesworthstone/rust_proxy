@@ -2028,3 +2028,60 @@ async fn provider_ranges_reject_invalid_intent_before_writing_and_view_never_cre
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn service_install_replacement_dry_run_never_executes_systemd_or_changes_config(
+) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let harness = TestHarness::new().await?;
+    let original_config = std::fs::read(&harness.config_path)?;
+    let fake_tools = harness.temp_dir.path().join("service-tools");
+    std::fs::create_dir(&fake_tools)?;
+    let invocation_log = harness.temp_dir.path().join("systemd-invocations");
+    for name in ["systemctl", "systemd-analyze"] {
+        let path = fake_tools.join(name);
+        std::fs::write(
+            &path,
+            "#!/bin/sh\nprintf '%s\\n' \"$0 $*\" >> \"$SERVICE_TEST_LOG\"\nexit 1\n",
+        )?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    for replace in [false, true] {
+        let mut args = vec![
+            "service",
+            "install",
+            "--config",
+            harness.config_path.to_str().unwrap(),
+            "--dry-run",
+        ];
+        if replace {
+            args.push("--replace");
+        }
+        let result = cli_8bnf_run(
+            &harness,
+            &args,
+            &[
+                ("PATH", fake_tools.to_str().unwrap()),
+                ("SERVICE_TEST_LOG", invocation_log.to_str().unwrap()),
+            ],
+        )?;
+        assert!(result.status.success());
+        let stdout = String::from_utf8(result.stdout)?;
+        assert!(stdout.contains("[Service]"));
+        assert!(stdout.contains("Restart=on-failure"));
+        assert!(stdout.contains("systemctl daemon-reload"));
+        if replace {
+            assert!(stdout.contains("preserve a backup"));
+            assert!(stdout.contains("atomically replace"));
+        } else {
+            assert!(stdout.contains("preserving any differing existing unit"));
+        }
+        assert_eq!(std::fs::read(&harness.config_path)?, original_config);
+        assert!(
+            !invocation_log.exists(),
+            "dry-run executed a systemd command"
+        );
+    }
+    Ok(())
+}

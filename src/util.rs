@@ -710,13 +710,17 @@ pub struct PersistenceLock {
 
 impl PersistenceLock {
     pub fn acquire(path: &Path) -> Result<Self> {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
         let path = publication_path(path)?;
         let parent = nonempty_parent(&path);
         std::fs::create_dir_all(parent).with_context(|| {
             format!("Failed creating persistence directory {}", parent.display())
         })?;
+        Self::acquire_directory(parent)
+    }
+
+    fn acquire_directory(parent: &Path) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
         let directory = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
@@ -1045,27 +1049,62 @@ WantedBy=multi-user.target
     Ok(service)
 }
 
-/// Publish only the bytes checked by systemd-analyze. A hard link installs the
-/// complete unit atomically and cannot replace an existing unit or symlink.
-pub(crate) fn install_service_unit(unit: &str, unit_dir: &Path) -> Result<()> {
-    let dest = publish_verified_unit(unit, unit_dir)?;
-    let reload = std::process::Command::new("systemctl")
-        .arg("daemon-reload")
-        .output()
-        .with_context(|| {
-            format!(
-                "Unit installed at {}, but systemctl daemon-reload could not run",
-                dest.display()
-            )
-        })?;
-    if !reload.status.success() {
-        bail!("Unit installed at {}, but systemctl daemon-reload failed ({}): {}. Rerun the install command to retry.",
-            dest.display(), reload.status, String::from_utf8_lossy(&reload.stderr).trim());
-    }
-    Ok(())
+#[derive(Debug)]
+pub(crate) struct ServiceInstallResult {
+    pub unit_path: PathBuf,
+    pub backup_path: Option<PathBuf>,
+    pub changed: bool,
 }
 
-fn publish_verified_unit(unit: &str, unit_dir: &Path) -> Result<PathBuf> {
+/// Publish only the bytes checked by systemd-analyze, then reload systemd.
+/// Replacing a different regular unit requires an explicit opt-in and retains
+/// an independent backup. A reload failure leaves both files available for
+/// inspection or retry; rollback must not overwrite a subsequent operator edit.
+pub(crate) fn install_service_unit(
+    unit: &str,
+    unit_dir: &Path,
+    replace: bool,
+) -> Result<ServiceInstallResult> {
+    install_service_unit_with_reload(unit, unit_dir, replace, || {
+        std::process::Command::new("systemctl")
+            .arg("daemon-reload")
+            .output()
+    })
+}
+
+fn install_service_unit_with_reload(
+    unit: &str,
+    unit_dir: &Path,
+    replace: bool,
+    reload: impl FnOnce() -> std::io::Result<std::process::Output>,
+) -> Result<ServiceInstallResult> {
+    // The directory inode survives publication. Serialize concurrent installs
+    // through the reload, without creating or following a lock-file symlink.
+    let _lock = PersistenceLock::acquire_directory(unit_dir)?;
+    let installed = publish_verified_unit(unit, unit_dir, replace)?;
+    let location = match &installed.backup_path {
+        Some(backup) => format!(
+            "Unit installed at {} (previous unit backed up at {})",
+            installed.unit_path.display(),
+            backup.display()
+        ),
+        None => format!("Unit installed at {}", installed.unit_path.display()),
+    };
+    let reload = reload().with_context(|| {
+        format!("{location}, but systemctl daemon-reload could not run; retry the install command")
+    })?;
+    if !reload.status.success() {
+        bail!("{location}, but systemctl daemon-reload failed ({}): {}. Rerun the install command to retry.",
+            reload.status, String::from_utf8_lossy(&reload.stderr).trim());
+    }
+    Ok(installed)
+}
+
+fn publish_verified_unit(
+    unit: &str,
+    unit_dir: &Path,
+    replace: bool,
+) -> Result<ServiceInstallResult> {
     use std::os::unix::fs::PermissionsExt;
     let staging = tempfile::Builder::new()
         .prefix(".rust_proxy-")
@@ -1087,17 +1126,138 @@ fn publish_verified_unit(unit: &str, unit_dir: &Path) -> Result<PathBuf> {
             String::from_utf8_lossy(&verification.stderr).trim()
         );
     }
+    std::fs::File::open(&staged)?
+        .sync_all()
+        .context("Failed syncing the verified systemd unit")?;
     let dest = unit_dir.join("rust_proxy.service");
+    let mut installed = ServiceInstallResult {
+        unit_path: dest.clone(),
+        backup_path: None,
+        changed: true,
+    };
     match std::fs::hard_link(&staged, &dest) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if !dest.symlink_metadata()?.is_file() || std::fs::read(&dest)? != unit.as_bytes() {
-                bail!("{} already contains another unit. Review it with 'systemctl cat rust_proxy' before replacing it.", dest.display());
+            let previous = read_service_unit(&dest)?;
+            if previous.contents == unit.as_bytes() {
+                installed.changed = false;
+                return Ok(installed);
             }
+            if !replace {
+                bail!("{} already contains another unit. Review it with 'systemctl cat rust_proxy', then use 'service install --replace' to preserve a backup and replace it.", dest.display());
+            }
+            installed.backup_path = Some(replace_verified_unit(&staged, &dest, &previous)?);
         }
         Err(error) => return Err(error).context("Failed to install the verified systemd unit"),
     }
-    Ok(dest)
+    // Publication is already committed. A durability warning must not hide the
+    // installed state or prevent the required daemon-reload from running.
+    if let Err(error) = std::fs::File::open(unit_dir).and_then(|directory| directory.sync_all()) {
+        tracing::warn!(path = %dest.display(), %error, "Service unit installed but directory durability sync failed");
+    }
+    Ok(installed)
+}
+
+struct ServiceUnitSnapshot {
+    metadata: std::fs::Metadata,
+    contents: Vec<u8>,
+}
+
+impl ServiceUnitSnapshot {
+    fn matches(&self, other: &Self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        self.metadata.dev() == other.metadata.dev()
+            && self.metadata.ino() == other.metadata.ino()
+            && self.metadata.mode() == other.metadata.mode()
+            && self.metadata.uid() == other.metadata.uid()
+            && self.metadata.gid() == other.metadata.gid()
+            && self.metadata.mtime() == other.metadata.mtime()
+            && self.metadata.mtime_nsec() == other.metadata.mtime_nsec()
+            && self.metadata.ctime() == other.metadata.ctime()
+            && self.metadata.ctime_nsec() == other.metadata.ctime_nsec()
+            && self.contents == other.contents
+    }
+}
+
+fn read_service_unit(path: &Path) -> Result<ServiceUnitSnapshot> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    // Do not follow a symlink or block opening a FIFO, including when an
+    // external editor changes the directory entry after the existence check.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .with_context(|| {
+            format!(
+                "Refusing to replace unreadable or linked unit {}",
+                path.display()
+            )
+        })?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        bail!("Refusing to replace non-regular unit {}", path.display());
+    }
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)?;
+    Ok(ServiceUnitSnapshot { metadata, contents })
+}
+
+fn replace_verified_unit(
+    staged: &Path,
+    dest: &Path,
+    previous: &ServiceUnitSnapshot,
+) -> Result<PathBuf> {
+    let backup = backup_service_unit(dest, previous)?;
+    let current = read_service_unit(dest).with_context(|| {
+        format!(
+            "Existing unit changed during installation; backup retained at {}",
+            backup.display()
+        )
+    })?;
+    if !previous.matches(&current) {
+        bail!(
+            "Existing unit changed during installation; refusing to overwrite it. Backup retained at {}. Retry after reviewing the current unit.",
+            backup.display()
+        );
+    }
+    std::fs::rename(staged, dest).with_context(|| {
+        format!(
+            "Failed replacing the systemd unit; previous unit backed up at {}",
+            backup.display()
+        )
+    })?;
+    Ok(backup)
+}
+
+fn backup_service_unit(path: &Path, previous: &ServiceUnitSnapshot) -> Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    for _ in 0..128 {
+        let backup = unique_sibling(path, "backup");
+        let created = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&backup);
+        let mut file = match created {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).context("Failed creating a backup of the existing unit")
+            }
+        };
+        // Copy the captured bytes, not a hard link: later in-place edits to the
+        // old inode must never alter the retained recovery copy.
+        file.write_all(&previous.contents)?;
+        file.set_permissions(previous.metadata.permissions())?;
+        file.sync_all().context("Failed syncing the unit backup")?;
+        std::fs::File::open(nonempty_parent(path))?
+            .sync_all()
+            .context("Failed syncing the unit backup directory")?;
+        return Ok(backup);
+    }
+    bail!("No unused service backup filename available")
 }
 
 fn validate_service_account(account: &str, label: &str) -> Result<()> {
@@ -1601,20 +1761,170 @@ mod tests {
             "root",
             true,
         )?;
-        assert!(publish_verified_unit("[Service]\nExecStart=\n", directory.path()).is_err());
+        assert!(publish_verified_unit("[Service]\nExecStart=\n", directory.path(), false).is_err());
         assert!(!dest.exists());
-        assert_eq!(publish_verified_unit(&unit, directory.path())?, dest);
+        let installed = publish_verified_unit(&unit, directory.path(), false)?;
+        assert_eq!(installed.unit_path, dest);
+        assert!(installed.changed);
+        assert!(installed.backup_path.is_none());
         let inode = dest.metadata()?.ino();
-        publish_verified_unit(&unit, directory.path())?;
+        let identical = publish_verified_unit(&unit, directory.path(), false)?;
+        assert!(!identical.changed);
+        assert!(identical.backup_path.is_none());
         assert_eq!(dest.metadata()?.ino(), inode);
         assert_eq!(std::fs::read_to_string(&dest)?, unit);
         let edited = unit.replace("RestartSec=5", "RestartSec=20");
         std::fs::write(&dest, &edited)?;
-        assert!(publish_verified_unit(&unit, directory.path()).is_err());
+        assert!(publish_verified_unit(&unit, directory.path(), false).is_err());
         assert_eq!(std::fs::read_to_string(&dest)?, edited);
         let linked = tempfile::tempdir()?;
         symlink(&dest, linked.path().join("rust_proxy.service"))?;
-        assert!(publish_verified_unit(&edited, linked.path()).is_err());
+        assert!(publish_verified_unit(&edited, linked.path(), false).is_err());
+        assert!(publish_verified_unit(&edited, linked.path(), true).is_err());
+        assert_eq!(std::fs::read_to_string(&dest)?, edited);
+        let nonregular = tempfile::tempdir()?;
+        std::fs::create_dir(nonregular.path().join("rust_proxy.service"))?;
+        assert!(publish_verified_unit(&unit, nonregular.path(), true).is_err());
+        assert!(nonregular.path().join("rust_proxy.service").is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn service_replacement_preserves_independent_backups_and_identical_retries() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if matches!(
+            std::process::Command::new("systemd-analyze").arg("--version").output(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ) {
+            return Ok(());
+        }
+        let directory = tempfile::tempdir()?;
+        let dest = directory.path().join("rust_proxy.service");
+        let original = "[Service]\nExecStart=/bin/true\nRestartSec=5\n";
+        let replacement = "[Service]\nExecStart=/bin/true\nRestartSec=20\n";
+        std::fs::write(&dest, original)?;
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o640))?;
+        let old_inode = dest.metadata()?.ino();
+        let old_handle = std::fs::OpenOptions::new().write(true).open(&dest)?;
+
+        // Invalid replacement never modifies the old unit or creates a backup.
+        assert!(publish_verified_unit("[Service]\nExecStart=\n", directory.path(), true).is_err());
+        assert_eq!(std::fs::read_to_string(&dest)?, original);
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 1);
+
+        let installed = publish_verified_unit(replacement, directory.path(), true)?;
+        assert!(installed.changed);
+        assert_eq!(installed.unit_path, dest);
+        let backup = installed
+            .backup_path
+            .context("replacement must retain a backup")?;
+        assert_ne!(dest.metadata()?.ino(), old_inode);
+        assert_ne!(backup.metadata()?.ino(), old_inode);
+        assert_eq!(backup.metadata()?.mode() & 0o777, 0o640);
+        assert_eq!(std::fs::read_to_string(&backup)?, original);
+        assert_eq!(std::fs::read_to_string(&dest)?, replacement);
+
+        // A writer holding the old inode cannot alter the recovery copy.
+        old_handle.set_len(0)?;
+        assert_eq!(std::fs::read_to_string(&backup)?, original);
+        let retry = publish_verified_unit(replacement, directory.path(), true)?;
+        assert!(!retry.changed);
+        assert!(retry.backup_path.is_none());
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 2);
+
+        let second = publish_verified_unit(original, directory.path(), true)?;
+        let second_backup = second
+            .backup_path
+            .context("second replacement backup missing")?;
+        assert_ne!(backup, second_backup);
+        assert_eq!(std::fs::read_to_string(&second_backup)?, replacement);
+        assert_eq!(std::fs::read_to_string(&backup)?, original);
+        assert_eq!(std::fs::read_to_string(&dest)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn service_reload_failure_keeps_installed_unit_and_backup_for_retry() -> Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+        if matches!(
+            std::process::Command::new("systemd-analyze").arg("--version").output(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ) {
+            return Ok(());
+        }
+        let directory = tempfile::tempdir()?;
+        let dest = directory.path().join("rust_proxy.service");
+        let original = "[Service]\nExecStart=/bin/true\nRestartSec=5\n";
+        let replacement = "[Service]\nExecStart=/bin/true\nRestartSec=20\n";
+        std::fs::write(&dest, original)?;
+        let error = install_service_unit_with_reload(replacement, directory.path(), true, || {
+            assert_eq!(std::fs::read_to_string(&dest).unwrap(), replacement);
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr: b"controlled manager rejection".to_vec(),
+            })
+        })
+        .unwrap_err();
+        let backups: Vec<_> = std::fs::read_dir(directory.path())?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path != &dest)
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read_to_string(&backups[0])?, original);
+        let message = error.to_string();
+        assert!(message.contains("Unit installed at"));
+        assert!(message.contains(&dest.display().to_string()));
+        assert!(message.contains(&backups[0].display().to_string()));
+        assert!(message.contains("controlled manager rejection"));
+        assert_eq!(std::fs::read_to_string(&dest)?, replacement);
+
+        // The retry needs no --replace and must not destroy the original backup.
+        let retried =
+            install_service_unit_with_reload(replacement, directory.path(), false, || {
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            })?;
+        assert!(!retried.changed);
+        assert!(retried.backup_path.is_none());
+        assert_eq!(std::fs::read_to_string(&backups[0])?, original);
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn service_replacement_refuses_concurrent_edits_and_retains_backup() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let dest = directory.path().join("rust_proxy.service");
+        let staged = directory.path().join("staged.service");
+        std::fs::write(&staged, "new verified unit")?;
+        std::fs::write(&dest, "original")?;
+        let previous = read_service_unit(&dest)?;
+        let replacement = directory.path().join("replacement");
+        std::fs::write(&replacement, "original")?;
+        std::fs::rename(&replacement, &dest)?;
+        let error = replace_verified_unit(&staged, &dest, &previous).unwrap_err();
+        assert!(error.to_string().contains("changed during installation"));
+        assert_eq!(std::fs::read_to_string(&dest)?, "original");
+        assert_eq!(std::fs::read_to_string(&staged)?, "new verified unit");
+        let previous = read_service_unit(&dest)?;
+        std::fs::write(&dest, "modified")?;
+        let error = replace_verified_unit(&staged, &dest, &previous).unwrap_err();
+        assert!(error.to_string().contains("changed during installation"));
+        assert_eq!(std::fs::read_to_string(&dest)?, "modified");
+        assert_eq!(std::fs::read_to_string(&staged)?, "new verified unit");
+        let mut backups = 0;
+        for entry in std::fs::read_dir(directory.path())? {
+            let path = entry?.path();
+            if path != dest && path != staged {
+                backups += 1;
+                assert_eq!(std::fs::read_to_string(path)?, "original");
+            }
+        }
+        assert_eq!(backups, 2);
         Ok(())
     }
 

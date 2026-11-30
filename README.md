@@ -577,7 +577,22 @@ Add `--dry-run` to preview the unit and installation steps. Installation verifie
 the hardened unit with `systemd-analyze verify`, publishes it at
 `/etc/systemd/system/rust_proxy.service`, and runs `systemctl daemon-reload`.
 Repeating the command accepts an identical unit and preserves any differing
-unit for manual review. To customize the file before installing it, use
+unit for manual review. To update an installed unit after changing the binary,
+config path, or state path, add `--replace`:
+
+```bash
+sudo env RUST_PROXY_STATE_DIR=/var/lib/rust_proxy \
+  rust_proxy service install --config /etc/rust_proxy/config.toml --replace
+```
+
+Replacement validates the generated unit first, preserves an independent backup
+of the previous regular file, and publishes the verified unit atomically. The
+command prints the backup path; identical retries do not create extra backups.
+Symlinks and other nonregular files are refused even with `--replace`.
+Use `--replace --dry-run` to preview this workflow without writing files or
+running systemd commands. Installation reloads systemd's unit definitions; use
+`sudo systemctl restart rust_proxy` when you are ready to apply a changed unit
+to a running daemon. To customize a unit manually, use
 `service generate --hardened --output rust_proxy.service`.
 
 ```bash

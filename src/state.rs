@@ -1477,8 +1477,7 @@ impl FirewallReceipt {
     /// kernel objects. /run normally disappears on reboot, but copied records
     /// must not authorize deletion of unrelated rules with the same names.
     pub fn is_current_boot(&self) -> Result<bool> {
-        Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim()
-            == self.identity.boot_id)
+        Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim() == self.identity.boot_id)
     }
 
     pub fn load(path: &Path) -> Result<Option<Self>> {
