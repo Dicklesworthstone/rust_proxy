@@ -1109,6 +1109,255 @@ async fn busy_config_transaction_fails_without_changing_last_good_bytes() -> any
     Ok(())
 }
 
+async fn health_target_cli(
+    harness: &TestHarness,
+    args: &[&str],
+) -> anyhow::Result<std::process::Output> {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rust_proxy"));
+    command
+        .args(args)
+        .env("RUST_PROXY_CONFIG", &harness.config_path)
+        .env("RUST_PROXY_STATE_DIR", &harness.state_dir)
+        .env("RUST_LOG", "")
+        .env_remove("RUST_PROXY_OUTPUT_FORMAT")
+        .env_remove("TOON_DEFAULT_FORMAT")
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), command.output())
+        .await
+        .context("health-target CLI exceeded its test deadline")??;
+    eprintln!(
+        "Health target {args:?}: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    cli_8bnf_clean_output(&output);
+    Ok(output)
+}
+
+#[tokio::test]
+async fn health_target_validation_uses_authenticated_proxy_paths_and_overrides(
+) -> anyhow::Result<()> {
+    use base64::Engine as _;
+    let harness = TestHarness::new().await?;
+    // Reserve a local port without listening: it cannot accidentally become a
+    // reachable direct endpoint while the proxy supplies its independent path.
+    let unavailable = tokio::net::TcpSocket::new_v4()?;
+    unavailable.bind("127.0.0.1:0".parse()?)?;
+    let direct_target = unavailable.local_addr()?;
+    assert!(tokio::net::TcpStream::connect(direct_target).await.is_err());
+    let token = base64::engine::general_purpose::STANDARD.encode("health-user:health-secret");
+    let connect = MockProxy::new(
+        0,
+        MockBehavior::AuthenticatedTunnelEcho {
+            token: token.clone(),
+        },
+    )
+    .await?;
+    let get = MockProxy::new(0, MockBehavior::AuthenticatedTunnelEcho { token }).await?;
+    let override_url = "http://proxy-only.invalid/health?check=private-health-token";
+    let mut config = cli_8bnf_config(&harness)?;
+    config["proxies"][0]["url"] =
+        format!("http://health-user:health-secret@{}", connect.addr).into();
+    let mut override_proxy = config["proxies"][0].clone();
+    override_proxy["id"] = "override-proxy".into();
+    override_proxy["url"] = format!("http://health-user:health-secret@{}", get.addr).into();
+    override_proxy["health_check_url"] = override_url.into();
+    config["proxies"]
+        .as_array_mut()
+        .unwrap()
+        .push(override_proxy);
+    config["settings"]["health_check_target"] = format!("CONNECT {direct_target}").into();
+    config["settings"]["health_check_timeout_ms"] = 500.into();
+    std::fs::write(&harness.config_path, toml::to_string(&config)?)?;
+
+    // Both flags must share one real request per proxy, including the override.
+    let json = health_target_cli(
+        &harness,
+        &[
+            "check",
+            "--validate-health-target",
+            "--test-connectivity",
+            "--strict",
+            "--json",
+        ],
+    )
+    .await?;
+    assert_eq!(json.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&json.stdout)?;
+    assert_eq!(report["warnings"], serde_json::json!([]));
+    assert_eq!(report["health_target"]["directly_reachable"], false);
+    assert_eq!(report["health_target"]["reachable_through_proxy"], true);
+    assert_eq!(report["health_target"]["tested_proxies"], 2);
+    assert_eq!(report["health_target"]["successful_proxies"], 2);
+    assert_eq!(report["health_target"]["results"], report["connectivity"]);
+    assert_eq!(report["connectivity"][0]["proxy_id"], "test-proxy");
+    assert_eq!(report["connectivity"][1]["proxy_id"], "override-proxy");
+    assert_eq!(connect.request_count(), 1);
+    assert_eq!(get.request_count(), 1);
+
+    // Captured stdout is a pipe, so the existing implicit machine-output
+    // contract must produce JSON even without an explicit --json flag.
+    let piped =
+        health_target_cli(&harness, &["check", "--validate-health-target", "--strict"]).await?;
+    assert_eq!(piped.status.code(), Some(0));
+    let piped_report: serde_json::Value = serde_json::from_slice(&piped.stdout)?;
+    assert_eq!(piped_report["health_target"]["directly_reachable"], false);
+    assert_eq!(
+        piped_report["health_target"]["reachable_through_proxy"],
+        true
+    );
+    assert_eq!(piped_report["health_target"]["tested_proxies"], 2);
+    assert_eq!(piped_report["health_target"]["successful_proxies"], 2);
+    let quiet = health_target_cli(
+        &harness,
+        &["check", "--validate-health-target", "--strict", "--quiet"],
+    )
+    .await?;
+    assert_eq!(quiet.status.code(), Some(0));
+    assert!(quiet.stdout.is_empty());
+    assert!(quiet.stderr.is_empty());
+    for output in [&json, &piped, &quiet] {
+        for bytes in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            for secret in ["health-user", "health-secret", "private-health-token"] {
+                assert!(!text.contains(secret), "health validation exposed {secret}");
+            }
+        }
+    }
+    assert_eq!(connect.request_count(), 3);
+    assert_eq!(get.request_count(), 3);
+    for (proxy, line) in [
+        (&connect, format!("CONNECT {direct_target} HTTP/1.1")),
+        (&get, format!("GET {override_url} HTTP/1.1")),
+    ] {
+        for request in proxy.get_requests() {
+            assert_eq!(request.request_line, line);
+            assert!(request.headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("Proxy-Authorization") && value == "[redacted]"
+            }));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn health_target_validation_reports_proxy_rejection_despite_open_direct_port(
+) -> anyhow::Result<()> {
+    use crate::common::mock_proxy::MockError;
+    let harness = TestHarness::new().await?;
+    let direct = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let proxy = MockProxy::new(
+        0,
+        MockBehavior::Failing {
+            error: MockError::BadGateway,
+        },
+    )
+    .await?;
+    let mut config = cli_8bnf_config(&harness)?;
+    config["proxies"][0]["url"] = proxy.url().into();
+    config["settings"]["health_check_target"] = format!("CONNECT {}", direct.local_addr()?).into();
+    config["settings"]["health_check_timeout_ms"] = 200.into();
+    std::fs::write(&harness.config_path, toml::to_string(&config)?)?;
+
+    for (error, status, format) in [
+        (MockError::BadGateway, "connect_failure", "json"),
+        (MockError::AuthRequired, "auth_required", "toon"),
+        (MockError::Timeout, "timeout", "json"),
+    ] {
+        proxy.set_behavior(MockBehavior::Failing { error });
+        let output = health_target_cli(
+            &harness,
+            &[
+                "check",
+                "--validate-health-target",
+                "--strict",
+                "--format",
+                format,
+            ],
+        )
+        .await?;
+        assert_eq!(output.status.code(), Some(2));
+        let report = if format == "toon" {
+            serde_json::Value::from(toon_rust::try_decode(
+                std::str::from_utf8(&output.stdout)?,
+                None,
+            )?)
+        } else {
+            serde_json::from_slice(&output.stdout)?
+        };
+        assert_eq!(report["valid"], true);
+        assert_eq!(report["health_target"]["directly_reachable"], true);
+        assert_eq!(report["health_target"]["reachable_through_proxy"], false);
+        assert_eq!(report["health_target"]["tested_proxies"], 1);
+        assert_eq!(report["health_target"]["successful_proxies"], 0);
+        assert_eq!(report["health_target"]["results"][0]["status"], status);
+        assert_eq!(report["summary"]["warning_count"], 1);
+        assert_eq!(report["warnings"][0]["category"], "health_target");
+        assert_eq!(report["warnings"][0]["id"], "test-proxy");
+        assert!(report["connectivity"].is_null());
+    }
+    proxy.set_behavior(MockBehavior::Failing {
+        error: MockError::BadGateway,
+    });
+    for strict in [false, true] {
+        let mut args = vec!["check", "--validate-health-target", "--quiet"];
+        if strict {
+            args.push("--strict");
+        }
+        let output = health_target_cli(&harness, &args).await?;
+        assert_eq!(output.status.code(), Some(if strict { 2 } else { 0 }));
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("health_target [test-proxy]"));
+        assert!(text.contains("502"));
+        assert!(!text.contains("directly reachable"));
+    }
+    assert_eq!(proxy.request_count(), 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn health_target_validation_does_not_certify_missing_or_invalid_proxy_configuration(
+) -> anyhow::Result<()> {
+    let harness = TestHarness::new().await?;
+    let proxy = MockProxy::new(0, MockBehavior::Healthy { latency_ms: 0 }).await?;
+    let mut config = cli_8bnf_config(&harness)?;
+    config["proxies"][0]["url"] = proxy.url().into();
+    config["settings"]["listen_port"] = 0.into();
+    std::fs::write(&harness.config_path, toml::to_string(&config)?)?;
+    let invalid =
+        health_target_cli(&harness, &["check", "--validate-health-target", "--json"]).await?;
+    assert_eq!(invalid.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&invalid.stdout)?;
+    assert_eq!(report["health_target"]["tested_proxies"], 0);
+    assert!(report["health_target"]["reachable_through_proxy"].is_null());
+    assert_eq!(proxy.request_count(), 0);
+
+    let unavailable = tokio::net::TcpSocket::new_v4()?;
+    unavailable.bind("127.0.0.1:0".parse()?)?;
+    config["settings"]["listen_port"] = harness.listen_port().into();
+    config["settings"]["health_check_target"] =
+        format!("CONNECT {}", unavailable.local_addr()?).into();
+    config["proxies"] = Vec::<toml::Value>::new().into();
+    config.as_table_mut().unwrap().remove("active_proxy");
+    std::fs::write(&harness.config_path, toml::to_string(&config)?)?;
+    let empty = health_target_cli(
+        &harness,
+        &["check", "--validate-health-target", "--strict", "--json"],
+    )
+    .await?;
+    assert_eq!(empty.status.code(), Some(2));
+    let report: serde_json::Value = serde_json::from_slice(&empty.stdout)?;
+    assert_eq!(report["health_target"]["tested_proxies"], 0);
+    assert!(report["health_target"]["reachable_through_proxy"].is_null());
+    assert!(report["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|warning| warning["category"] == "health_target"));
+    Ok(())
+}
+
 /// Child-only trust environment: never affect concurrent feed-client tests.
 /// The trust FIFO has no writer or fixture timeout. Only the product's probe
 /// deadline and bounded runtime shutdown can produce the asserted result.

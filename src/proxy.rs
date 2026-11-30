@@ -767,8 +767,7 @@ async fn connect_degraded_candidates(
         let mut last_error = None;
         for (index, proxy_cfg) in proxies.iter().enumerate() {
             pending_proxy = Some(proxy_cfg.id.as_str());
-            let attempts_left =
-                u32::try_from(proxies.len() - index).unwrap_or(u32::MAX);
+            let attempts_left = u32::try_from(proxies.len() - index).unwrap_or(u32::MAX);
             let attempt_budget =
                 deadline.saturating_duration_since(tokio::time::Instant::now()) / attempts_left;
             tracing::debug!(
@@ -1697,10 +1696,9 @@ mod tests {
     async fn degraded_silent_candidates_leave_time_for_usable_fallback() {
         let silent_a = spawn_degradation_test_proxy(b"").await;
         let silent_b = spawn_degradation_test_proxy(b"").await;
-        let usable = spawn_degradation_test_proxy(
-            b"HTTP/1.1 200 Established\r\n\r\nDEGRADED-FALLBACK",
-        )
-        .await;
+        let usable =
+            spawn_degradation_test_proxy(b"HTTP/1.1 200 Established\r\n\r\nDEGRADED-FALLBACK")
+                .await;
         let mut config = AppConfig::default();
         for (index, peer) in [&silent_a, &silent_b, &usable].iter().enumerate() {
             let mut proxy = single_proxy_config(peer.address).proxies[0].clone();
@@ -1739,8 +1737,7 @@ mod tests {
         // Preferred first in priority order catches a repeated try_all attempt;
         // preferred last in priority order proves history still takes precedence.
         for preferred_priority in [0, 99] {
-            let rejected =
-                spawn_degradation_test_proxy(b"HTTP/1.1 502 Unavailable\r\n\r\n").await;
+            let rejected = spawn_degradation_test_proxy(b"HTTP/1.1 502 Unavailable\r\n\r\n").await;
             let usable =
                 spawn_degradation_test_proxy(b"HTTP/1.1 200 Established\r\n\r\nBACKUP").await;
             let mut config = single_proxy_config(rejected.address);
@@ -2128,15 +2125,8 @@ mod tests {
 
         let retry_config = RetryConfig::default();
 
-        let result = handle_degradation(
-            &config,
-            &state,
-            &runtime,
-            "example.com",
-            443,
-            &retry_config,
-        )
-        .await;
+        let result =
+            handle_degradation(&config, &state, &runtime, "example.com", 443, &retry_config).await;
 
         assert!(result.is_ok());
         assert!(result.unwrap().is_none()); // None means "within delay period"
@@ -2168,15 +2158,8 @@ mod tests {
 
         let retry_config = RetryConfig::default();
 
-        let result = handle_degradation(
-            &config,
-            &state,
-            &runtime,
-            "example.com",
-            443,
-            &retry_config,
-        )
-        .await;
+        let result =
+            handle_degradation(&config, &state, &runtime, "example.com", 443, &retry_config).await;
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("fail_closed"));
@@ -2207,15 +2190,8 @@ mod tests {
 
         let retry_config = RetryConfig::default();
 
-        let result = handle_degradation(
-            &config,
-            &state,
-            &runtime,
-            "example.com",
-            443,
-            &retry_config,
-        )
-        .await;
+        let result =
+            handle_degradation(&config, &state, &runtime, "example.com", 443, &retry_config).await;
 
         assert!(result.is_err());
         assert!(result
@@ -2247,15 +2223,8 @@ mod tests {
         runtime.update_degradation_state(&empty, 0).await;
 
         let retry_config = RetryConfig::default();
-        let result = handle_degradation(
-            &config,
-            &state,
-            &runtime,
-            "example.com",
-            443,
-            &retry_config,
-        )
-        .await;
+        let result =
+            handle_degradation(&config, &state, &runtime, "example.com", 443, &retry_config).await;
 
         let err = result.expect_err("direct fallback must be refused without self-exemption");
         assert!(
@@ -2346,15 +2315,8 @@ mod tests {
 
         let retry_config = RetryConfig::default();
 
-        let result = handle_degradation(
-            &config,
-            &state,
-            &runtime,
-            "example.com",
-            443,
-            &retry_config,
-        )
-        .await;
+        let result =
+            handle_degradation(&config, &state, &runtime, "example.com", 443, &retry_config).await;
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("No proxies"));
@@ -2403,15 +2365,8 @@ mod tests {
         let retry_config = RetryConfig::default();
 
         // Call handle_degradation - use_last should fail since no proxy was ever healthy
-        let result = handle_degradation(
-            &config,
-            &state,
-            &runtime,
-            "example.com",
-            443,
-            &retry_config,
-        )
-        .await;
+        let result =
+            handle_degradation(&config, &state, &runtime, "example.com", 443, &retry_config).await;
 
         // Should fail because we can't connect to the invalid proxies
         assert!(result.is_err());
@@ -2444,15 +2399,8 @@ mod tests {
 
         let retry_config = RetryConfig::default();
 
-        let result = handle_degradation(
-            &config,
-            &state,
-            &runtime,
-            "example.com",
-            443,
-            &retry_config,
-        )
-        .await;
+        let result =
+            handle_degradation(&config, &state, &runtime, "example.com", 443, &retry_config).await;
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("fail_closed"));
@@ -2511,14 +2459,7 @@ mod tests {
         let retry_config = RetryConfig::default();
         let (mut client, mut client_peer) = loopback_pair().await;
 
-        let result = use_last_proxy(
-            &config,
-            &state,
-            "example.com",
-            443,
-            &retry_config,
-        )
-        .await;
+        let result = use_last_proxy(&config, &state, "example.com", 443, &retry_config).await;
 
         let (_upstream_socket, proxy_id, _upstream, trailer) =
             result.expect("use_last_proxy should succeed");
@@ -2561,14 +2502,7 @@ mod tests {
             let retry_config = RetryConfig::default();
             let (mut client, mut client_peer) = loopback_pair().await;
             let result = if use_last {
-                use_last_proxy(
-                    &config,
-                    &state,
-                    "example.com",
-                    443,
-                    &retry_config,
-                )
-                .await
+                use_last_proxy(&config, &state, "example.com", 443, &retry_config).await
             } else {
                 try_all_proxies(&config, "example.com", 443, &retry_config).await
             };
@@ -2610,14 +2544,7 @@ mod tests {
         let retry_config = RetryConfig::default();
         let (mut client, mut client_peer) = loopback_pair().await;
 
-        let result = use_last_proxy(
-            &config,
-            &state,
-            "example.com",
-            443,
-            &retry_config,
-        )
-        .await;
+        let result = use_last_proxy(&config, &state, "example.com", 443, &retry_config).await;
 
         if let Ok((_, _, _, trailer)) = &result {
             forward_trailer_to_client(&mut client, trailer)
@@ -2703,15 +2630,8 @@ mod tests {
 
         let retry_config = RetryConfig::default();
 
-        let result = handle_degradation(
-            &config,
-            &state,
-            &runtime,
-            "example.com",
-            443,
-            &retry_config,
-        )
-        .await;
+        let result =
+            handle_degradation(&config, &state, &runtime, "example.com", 443, &retry_config).await;
 
         assert!(result.is_ok());
         assert!(result.unwrap().is_none()); // None = within delay period

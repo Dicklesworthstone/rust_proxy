@@ -201,6 +201,8 @@ fn reload_fields_spawn(home: &ReloadHome) -> Result<ChildGuard> {
         .env("RUST_PROXY_TEST_MODE", "1")
         .env("RUST_PROXY_TEST_ORIGINAL_DST", ORIGINAL_DST)
         .env("RUST_LOG", "debug")
+        // Redirected daemon logs must be plain without relying on NO_COLOR.
+        .env_remove("NO_COLOR")
         .stdout(std::fs::File::create(
             home.temp.path().join("fields-daemon.stdout.log"),
         )?)
@@ -854,6 +856,10 @@ async fn reload_fields_health_target_cadence_timeout_threshold_disable_and_recov
     .await?;
     assert_eq!(tolerated["effective_proxy"], "alpha");
     let log = read_stderr(&log_path);
+    assert!(
+        !log.as_bytes().contains(&0x1b),
+        "redirected daemon logs must remain plain without NO_COLOR"
+    );
     let failed = log[before..]
         .lines()
         .find(|line| line.contains("Health check completed proxy_id=alpha success=false"))

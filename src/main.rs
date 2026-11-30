@@ -5,6 +5,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
 use owo_colors::OwoColorize;
 use std::collections::{HashMap, HashSet};
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -337,6 +338,7 @@ async fn async_main() -> Result<()> {
     // journald (the daemon's normal log sink) captures both streams.
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_ansi(std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none())
         .with_writer(std::io::stderr)
         .init();
 
@@ -1874,7 +1876,8 @@ async fn check_cmd(
     validate_health_target: bool,
     output: &OutputDispatcher,
 ) -> Result<()> {
-    use validation::{validate_config, ValidationSeverity};
+    use futures::StreamExt;
+    use validation::{validate_config, ValidationResult, ValidationSeverity};
 
     let config_path = config::config_path()?;
 
@@ -1902,37 +1905,84 @@ async fn check_cmd(
         }
     };
 
-    let report = validate_config(&config, &config_path);
+    let mut report = validate_config(&config, &config_path);
+    let probe_proxies = (test_connectivity || validate_health_target) && !report.has_errors();
+    let probe_direct = validate_health_target && !report.has_errors();
 
-    // Run connectivity tests if requested (in parallel)
-    let connectivity_results: Vec<ConnectivityResult> =
-        if test_connectivity && !config.proxies.is_empty() {
-            let timeout_ms = config.settings.health_check_timeout_ms;
-            let target = &config.settings.health_check_target;
-            let futures: Vec<_> = config
-                .proxies
-                .iter()
-                .map(|proxy| test_proxy_connectivity(proxy, timeout_ms, target))
-                .collect();
-            futures::future::join_all(futures).await
-        } else {
-            Vec::new()
-        };
-
-    // --validate-health-target: probe the configured target directly so we
-    // can tell "target down" apart from "proxies broken". If this probe
-    // fails, every proxy health check against it fails for that reason alone.
-    let target_probe = if validate_health_target {
-        Some(
-            health::check_target_reachable(
-                config.settings.health_check_timeout_ms,
-                &config.settings.health_check_target,
-            )
-            .await,
-        )
-    } else {
-        None
+    // Both flags exercise the daemon's authenticated, finite health probe,
+    // including each proxy's target override. Share a single bounded round
+    // when both flags are present and restore config order for stable output.
+    let proxy_checks = async {
+        if !probe_proxies {
+            return Vec::new();
+        }
+        let timeout_ms = config.settings.health_check_timeout_ms;
+        let target = &config.settings.health_check_target;
+        let mut results = futures::stream::iter(config.proxies.iter().enumerate())
+            .map(|(index, proxy)| async move {
+                (
+                    index,
+                    test_proxy_connectivity(proxy, timeout_ms, target).await,
+                )
+            })
+            .buffer_unordered(health::MAX_CONCURRENT_HEALTH_CHECKS)
+            .collect::<Vec<_>>()
+            .await;
+        results.sort_unstable_by_key(|(index, _)| *index);
+        results
+            .into_iter()
+            .map(|(_, result)| result)
+            .collect::<Vec<_>>()
     };
+    // This is separate, TCP-only evidence about the default target from this
+    // machine. A proxy may reach a target that is inaccessible directly, and
+    // an open direct port does not prove a usable authenticated proxy path.
+    let direct_check = async {
+        if probe_direct {
+            Some(
+                health::check_target_reachable(
+                    config.settings.health_check_timeout_ms.min(10_000),
+                    &config.settings.health_check_target,
+                )
+                .await,
+            )
+        } else {
+            None
+        }
+    };
+    let (connectivity_results, target_probe) = tokio::join!(proxy_checks, direct_check);
+    let successful_proxies = connectivity_results
+        .iter()
+        .filter(|result| result.status == "success")
+        .count();
+    if validate_health_target && !report.has_errors() {
+        if config.proxies.is_empty() {
+            report.results.push(
+                ValidationResult::warning(
+                    "health_target",
+                    "No configured proxy is available to validate health check targets",
+                )
+                .with_suggestion("Add a proxy, then run check --validate-health-target again"),
+            );
+        }
+        for result in &connectivity_results {
+            if result.status != "success" {
+                report.results.push(
+                    ValidationResult::warning(
+                        "health_target",
+                        format!(
+                            "Configured health check failed through proxy: {}",
+                            result.error.as_deref().unwrap_or("probe failed")
+                        ),
+                    )
+                    .with_id(&result.proxy_id)
+                    .with_suggestion(
+                        "Check proxy credentials and choose a health target this proxy can reach",
+                    ),
+                );
+            }
+        }
+    }
 
     if output.mode().is_json() {
         let errors: Vec<serde_json::Value> = report
@@ -1989,20 +2039,29 @@ async fn check_cmd(
             json_output["connectivity"] = serde_json::json!(connectivity_results);
         }
 
-        // Add direct-target probe results when requested
-        if let Some(probe) = &target_probe {
-            json_output["health_target"] = serde_json::json!({
-                "directly_reachable": probe.success,
-                "latency_ms": probe.latency_ms,
-                "error": probe.failure_reason,
+        if validate_health_target {
+            let reachable = (!connectivity_results.is_empty()).then_some(successful_proxies > 0);
+            let mut target_report = serde_json::json!({
+                "reachable_through_proxy": reachable,
+                "tested_proxies": connectivity_results.len(),
+                "successful_proxies": successful_proxies,
+                "results": connectivity_results,
+                "direct_probe_kind": "tcp_only_default_target",
             });
+            if let Some(probe) = &target_probe {
+                target_report["directly_reachable"] = serde_json::json!(probe.success);
+                target_report["latency_ms"] = serde_json::json!(probe.latency_ms);
+                target_report["error"] = serde_json::json!(probe.failure_reason);
+            }
+            json_output["health_target"] = target_report;
         }
 
         output.print_json(&json_output);
     } else if output.mode().is_quiet() {
         for result in &report.results {
             if result.severity == ValidationSeverity::Error
-                || strict && result.severity == ValidationSeverity::Warning
+                || result.severity == ValidationSeverity::Warning
+                    && (strict || result.category == "health_target")
             {
                 let id = result
                     .id
@@ -2016,20 +2075,12 @@ async fn check_cmd(
             }
         }
         for result in &connectivity_results {
-            if result.status != "success" {
+            if test_connectivity && !validate_health_target && result.status != "success" {
                 println!(
                     "proxy [{}]: {} ({})",
                     result.proxy_id,
                     result.status,
                     result.error.as_deref().unwrap_or("probe failed")
-                );
-            }
-        }
-        if let Some(probe) = &target_probe {
-            if !probe.success {
-                println!(
-                    "health target: {}",
-                    probe.failure_reason.as_deref().unwrap_or("unreachable")
                 );
             }
         }
@@ -2045,7 +2096,14 @@ async fn check_cmd(
         }
 
         // Display by category
-        for category in ["file", "proxy", "target", "settings", "active"] {
+        for category in [
+            "file",
+            "proxy",
+            "target",
+            "settings",
+            "active",
+            "health_target",
+        ] {
             if let Some(results) = by_category.get(category) {
                 let category_name = match category {
                     "file" => "File Access",
@@ -2053,6 +2111,7 @@ async fn check_cmd(
                     "target" => "Targets",
                     "settings" => "Settings",
                     "active" => "Active Proxy",
+                    "health_target" => "Health Target Validation",
                     _ => category,
                 };
 
@@ -2086,9 +2145,12 @@ async fn check_cmd(
             }
         }
 
-        // Display connectivity results if tested
-        if test_connectivity && !connectivity_results.is_empty() {
-            println!("Connectivity Tests:");
+        if (test_connectivity || validate_health_target) && !connectivity_results.is_empty() {
+            if validate_health_target {
+                println!("Health Check Targets Through Proxies:");
+            } else {
+                println!("Connectivity Tests:");
+            }
             for result in &connectivity_results {
                 let (prefix, status_text) = match result.status.as_str() {
                     "success" => (
@@ -2113,9 +2175,18 @@ async fn check_cmd(
             println!();
         }
 
-        // Display direct-target verdict when probed
+        if validate_health_target {
+            println!(
+                "Health checks succeeded through {successful_proxies}/{} configured proxies.",
+                connectivity_results.len()
+            );
+            if connectivity_results.is_empty() {
+                println!("  No proxy health check was performed.");
+            }
+        }
+        // Direct TCP reachability is informational, never proxy validation.
         if let Some(probe) = &target_probe {
-            println!("Health Check Target:");
+            println!("Default Target Direct TCP Probe:");
             if probe.success {
                 println!(
                     "  {} directly reachable ({}ms)",
@@ -2124,8 +2195,8 @@ async fn check_cmd(
                 );
             } else {
                 println!(
-                    "  {} NOT directly reachable from this machine ({}) — \
-                     every proxy check against it will fail for that reason",
+                    "  {} Not directly reachable from this machine ({}); \
+                     proxy reachability is reported separately",
                     "⚠".yellow(),
                     probe.failure_reason.clone().unwrap_or_default()
                 );

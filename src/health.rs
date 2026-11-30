@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use tokio::time::{timeout, Instant};
 
 /// Bound simultaneous sockets without letting a silent proxy delay its peers.
-const MAX_CONCURRENT_HEALTH_CHECKS: usize = 32;
+pub(crate) const MAX_CONCURRENT_HEALTH_CHECKS: usize = 32;
 
 type HealthTlsConfig = futures::future::Shared<
     futures::future::BoxFuture<
@@ -113,10 +113,10 @@ pub async fn check_proxy_health(
 
 /// Probe the configured health check target DIRECTLY (no proxy).
 ///
-/// Used by `check --validate-health-target` to distinguish "the target is
-/// down" from "the proxies are broken": when this probe fails, the target is
-/// unreachable from this machine and every proxy health check against it
-/// fails for that reason alone.
+/// Supplemental evidence for `check --validate-health-target`, separate from
+/// its authenticated probes through configured proxies. A direct connection
+/// failure does not establish whether a proxy can reach the target; a direct
+/// success does not prove that a proxy's authentication or GET check works.
 ///
 /// `Connect` targets get a plain TCP connect. `Get` URLs get a
 /// transport-level connect to the URL's host/port (TLS is not negotiated) —
