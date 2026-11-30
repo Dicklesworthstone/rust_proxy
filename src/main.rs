@@ -1389,23 +1389,19 @@ async fn activate_cmd(
 }
 
 fn deactivate_cmd(keep_rules: bool, _output: &OutputDispatcher) -> Result<()> {
-    let _mutation = util::PersistenceLock::acquire(&config::config_path()?)?;
+    let config_path = config::config_path()?;
+    let _mutation = util::PersistenceLock::acquire(&config_path)?;
     let mut config = AppConfig::load()?;
-    let rules_present = if keep_rules {
-        false
-    } else {
-        let chain = iptables::chain_snapshot(&config.settings.chain_name)?.present;
-        let set = iptables::ipset_present(&config.settings.ipset_name)?;
-        chain || set
-    };
+    let (action, chain_name, ipset_name) = deactivate_config_routing(
+        &mut config,
+        &config_path,
+        std::path::Path::new(state::DEFAULT_FIREWALL_RECEIPT_PATH),
+        keep_rules,
+        iptables::require_root().is_ok(),
+    )?;
 
-    match deactivate_action(rules_present, iptables::require_root().is_ok(), keep_rules) {
+    match action {
         DeactivateAction::ProceedClear => {
-            if rules_present {
-                iptables::clear_rules(&config.settings.chain_name, &config.settings.ipset_name)?;
-            }
-            config.active_proxy = None;
-            config.settings.routing_enabled = false;
             config.save()?;
             println!("Proxy routing deactivated.");
         }
@@ -1415,19 +1411,107 @@ fn deactivate_cmd(keep_rules: bool, _output: &OutputDispatcher) -> Result<()> {
             );
             eprintln!(
                 "Remaining: iptables chain '{}' and ipset '{}'.",
-                config.settings.chain_name, config.settings.ipset_name
+                chain_name, ipset_name
             );
             eprintln!("Re-run with sudo to remove them: sudo rust_proxy deactivate");
             std::process::exit(1);
         }
         DeactivateAction::NoteKept => {
-            config.active_proxy = None;
             config.save()?;
             println!("Proxy routing deactivated (rules intentionally kept).");
         }
     }
 
     Ok(())
+}
+
+/// Clear the applied firewall generation before changing routing intent. The
+/// caller holds the configuration mutation lock through the subsequent save,
+/// excluding periodic refresh and reload publication during this transition.
+fn deactivate_config_routing(
+    config: &mut AppConfig,
+    config_path: &std::path::Path,
+    receipt_path: &std::path::Path,
+    keep_rules: bool,
+    is_root: bool,
+) -> Result<(DeactivateAction, String, String)> {
+    let (chain_name, ipset_name) = if keep_rules {
+        // An explicit keep-rules request never inspects or adopts kernel state.
+        (
+            config.settings.chain_name.clone(),
+            config.settings.ipset_name.clone(),
+        )
+    } else {
+        let receipt = state::FirewallReceipt::load(receipt_path)?;
+        let observation = state::observe_runtime(config_path);
+        deactivation_firewall_names(
+            &config.settings,
+            config_path,
+            receipt.as_ref(),
+            &observation,
+        )?
+    };
+    let rules_present = if keep_rules {
+        false
+    } else {
+        let chain = iptables::chain_snapshot(&chain_name)?.present;
+        let set = iptables::ipset_present(&ipset_name)?;
+        chain || set
+    };
+    let action = deactivate_action(rules_present, is_root, keep_rules);
+    match action {
+        DeactivateAction::ProceedClear => {
+            if rules_present {
+                iptables::clear_rules(&chain_name, &ipset_name)?;
+            }
+            config.active_proxy = None;
+            config.settings.routing_enabled = false;
+        }
+        DeactivateAction::NoteKept => config.active_proxy = None,
+        DeactivateAction::WarnRemains => {}
+    }
+    // The owner or cleanup-stale removes its receipt only after all recorded
+    // resources are gone. A failed or concurrent cleanup retains that evidence.
+    Ok((action, chain_name, ipset_name))
+}
+
+fn deactivation_firewall_names(
+    requested: &Settings,
+    config_path: &std::path::Path,
+    receipt: Option<&state::FirewallReceipt>,
+    observation: &state::RuntimeObservation,
+) -> Result<(String, String)> {
+    let Some(receipt) = receipt else {
+        // Older daemons did not publish a receipt. clear_rules still requires
+        // an ownership marker and refuses unrelated same-name kernel objects.
+        return Ok((requested.chain_name.clone(), requested.ipset_name.clone()));
+    };
+    anyhow::ensure!(
+        receipt.is_current_boot()?,
+        "Firewall ownership record belongs to another boot; run cleanup-stale before deactivating current rules"
+    );
+    let canonical_config = std::fs::canonicalize(config_path)
+        .context("Failed resolving the configuration selected for deactivation")?;
+    // A watched symlink may have been retargeted after startup. Only a fresh,
+    // config-bound observation of the same owner can establish that new path;
+    // a matching PID or requested chain name alone is never sufficient.
+    let live_owner_matches = observation.ready()
+        && observation.snapshot.as_ref().is_some_and(|live| {
+            !live.test_mode
+                && live.identity == receipt.identity
+                && std::fs::canonicalize(&live.config_path)
+                    .is_ok_and(|path| path == canonical_config)
+                && live.applied.config.settings.chain_name == receipt.chain_name
+                && live.applied.config.settings.ipset_name == receipt.ipset_name
+                && live.applied.config.settings.listen_port == receipt.listen_port
+        });
+    anyhow::ensure!(
+        receipt.config_path == canonical_config || live_owner_matches,
+        "Firewall resources belong to configuration {}; refusing deactivation from {}. Use the owning configuration, or cleanup-stale after its daemon stops",
+        receipt.config_path.display(),
+        config_path.display()
+    );
+    Ok((receipt.chain_name.clone(), receipt.ipset_name.clone()))
 }
 
 /// Pure decision helper for `deactivate`: what should the command do about rules?
@@ -6737,6 +6821,266 @@ mod tests {
             DeactivateAction::ProceedClear
         );
     }
+
+    #[test]
+    fn deactivation_clears_applied_names_and_preserves_pending_config_fields() -> Result<()> {
+        let fixture = CleanupReceiptFixture::new()?;
+        fixture.publish(true)?;
+        let _owner = state::DaemonOwnership::acquire(&fixture.lock_path)?;
+        let original_receipt = std::fs::read(&fixture.receipt_path)?;
+        let mut requested = load_config_for_reload(&fixture.receipt.config_path)?;
+        requested.active_proxy = Some("configured-upstream".into());
+        requested.settings.chain_name = "UNRELATED_REQUESTED_CHAIN".into();
+        requested.settings.ipset_name = "unrelated_requested_targets".into();
+        requested.settings.listen_port += 1;
+        requested.settings.ping_timeout_ms += 1;
+        fixture.prepare_backend(false);
+
+        let (action, chain_name, ipset_name) =
+            iptables::with_test_spawn(receipt_cleanup_backend, || {
+                deactivate_config_routing(
+                    &mut requested,
+                    &fixture.receipt.config_path,
+                    &fixture.receipt_path,
+                    false,
+                    true,
+                )
+            })?;
+
+        assert_eq!(action, DeactivateAction::ProceedClear);
+        assert_eq!(chain_name, "RECORDED_CHAIN");
+        assert_eq!(ipset_name, "recorded_targets");
+        assert!(requested.active_proxy.is_none());
+        assert!(!requested.settings.routing_enabled);
+        assert_eq!(requested.settings.chain_name, "UNRELATED_REQUESTED_CHAIN");
+        assert_eq!(requested.settings.ipset_name, "unrelated_requested_targets");
+        assert_eq!(
+            requested.settings.listen_port,
+            fixture.receipt.listen_port + 1
+        );
+        assert_eq!(
+            requested.settings.ping_timeout_ms,
+            Settings::default().ping_timeout_ms + 1
+        );
+        assert!(cleanup_ran(
+            "iptables",
+            &["-t", "nat", "-D", "OUTPUT", "-j", "RECORDED_CHAIN"]
+        ));
+        for set in ["recorded_targets", "recorded_targets_tmp"] {
+            assert!(cleanup_ran("ipset", &["destroy", set]));
+        }
+        CLEANUP_COMMANDS.with(|commands| {
+            assert!(commands.borrow().iter().all(|(_, args)| args
+                .iter()
+                .all(|arg| !arg.contains("REQUESTED") && !arg.contains("requested"))));
+        });
+        CLEANUP_PAYLOADS.with(|payloads| {
+            assert!(payloads.borrow().iter().all(|payload| {
+                !payload.contains("REQUESTED") && !payload.contains("requested")
+            }));
+        });
+        assert_eq!(std::fs::read(&fixture.receipt_path)?, original_receipt);
+        assert_eq!(
+            state::read_pidfile(&fixture.pid_path),
+            Some(std::process::id())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn deactivation_cleanup_failure_keeps_intent_and_recovery_evidence() -> Result<()> {
+        let fixture = CleanupReceiptFixture::new()?;
+        fixture.publish(true)?;
+        let _owner = state::DaemonOwnership::acquire(&fixture.lock_path)?;
+        let original_receipt = std::fs::read(&fixture.receipt_path)?;
+        let mut requested = load_config_for_reload(&fixture.receipt.config_path)?;
+        requested.active_proxy = Some("upstream".into());
+        requested.settings.chain_name = "PENDING_CHAIN".into();
+        requested.settings.ipset_name = "pending_targets".into();
+        let original_config = toml::to_string(&requested)?;
+        fixture.prepare_backend(true);
+
+        let error = iptables::with_test_spawn(receipt_cleanup_backend, || {
+            deactivate_config_routing(
+                &mut requested,
+                &fixture.receipt.config_path,
+                &fixture.receipt_path,
+                false,
+                true,
+            )
+        })
+        .unwrap_err();
+
+        assert!(error
+            .to_string()
+            .contains("controlled ipset destruction failure"));
+        assert!(cleanup_ran("ipset", &["destroy", "recorded_targets"]));
+        assert_eq!(toml::to_string(&requested)?, original_config);
+        assert_eq!(std::fs::read(&fixture.receipt_path)?, original_receipt);
+        assert_eq!(
+            state::read_pidfile(&fixture.pid_path),
+            Some(std::process::id())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn deactivation_refuses_foreign_corrupt_and_previous_boot_receipts() -> Result<()> {
+        for case in ["foreign_config", "corrupt", "previous_boot"] {
+            let mut fixture = CleanupReceiptFixture::new()?;
+            if case == "previous_boot" {
+                fixture.receipt.identity.boot_id = "another-boot".into();
+            }
+            fixture.publish(true)?;
+            let _owner = state::DaemonOwnership::acquire(&fixture.lock_path)?;
+            if case == "corrupt" {
+                std::fs::write(&fixture.receipt_path, b"{ incomplete receipt")?;
+            }
+            let original_receipt = std::fs::read(&fixture.receipt_path)?;
+            let mut config_path = fixture.receipt.config_path.clone();
+            let mut requested = load_config_for_reload(&config_path)?;
+            requested.active_proxy = Some("unchanged-upstream".into());
+            if case == "foreign_config" {
+                config_path = config_path.with_file_name("foreign.toml");
+                std::fs::write(&config_path, toml::to_string(&requested)?)?;
+            }
+            let original_config = toml::to_string(&requested)?;
+            fixture.prepare_backend(false);
+
+            let error = iptables::with_test_spawn(receipt_cleanup_backend, || {
+                deactivate_config_routing(
+                    &mut requested,
+                    &config_path,
+                    &fixture.receipt_path,
+                    false,
+                    true,
+                )
+            })
+            .unwrap_err();
+
+            let expected = match case {
+                "foreign_config" => "refusing deactivation",
+                "corrupt" => "Invalid firewall ownership record",
+                _ => "another boot",
+            };
+            assert!(error.to_string().contains(expected), "{case}: {error:#}");
+            CLEANUP_COMMANDS.with(|commands| assert!(commands.borrow().is_empty()));
+            assert_eq!(toml::to_string(&requested)?, original_config);
+            assert_eq!(std::fs::read(&fixture.receipt_path)?, original_receipt);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deactivation_nonroot_warning_identifies_applied_resources_without_mutation() -> Result<()> {
+        let fixture = CleanupReceiptFixture::new()?;
+        fixture.publish(true)?;
+        let _owner = state::DaemonOwnership::acquire(&fixture.lock_path)?;
+        let mut requested = load_config_for_reload(&fixture.receipt.config_path)?;
+        requested.active_proxy = Some("upstream".into());
+        requested.settings.chain_name = "REQUESTED_CHAIN".into();
+        requested.settings.ipset_name = "requested_targets".into();
+        let original_config = toml::to_string(&requested)?;
+        fixture.prepare_backend(false);
+
+        let (action, chain_name, ipset_name) =
+            iptables::with_test_spawn(receipt_cleanup_backend, || {
+                deactivate_config_routing(
+                    &mut requested,
+                    &fixture.receipt.config_path,
+                    &fixture.receipt_path,
+                    false,
+                    false,
+                )
+            })?;
+
+        assert_eq!(action, DeactivateAction::WarnRemains);
+        assert_eq!(
+            (chain_name.as_str(), ipset_name.as_str()),
+            ("RECORDED_CHAIN", "recorded_targets")
+        );
+        CLEANUP_COMMANDS.with(|commands| {
+            assert!(commands.borrow().iter().all(|(program, args)| {
+                program == "iptables" && args == &["-t", "nat", "-S", "RECORDED_CHAIN"]
+                    || program == "ipset" && args == &["list", "recorded_targets"]
+            }));
+        });
+        assert_eq!(toml::to_string(&requested)?, original_config);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deactivation_retargeted_alias_requires_a_fresh_matching_live_owner() -> Result<()> {
+        let fixture = CleanupReceiptFixture::new()?;
+        let applied = load_config_for_reload(&fixture.receipt.config_path)?;
+        let target = fixture
+            .receipt
+            .config_path
+            .with_file_name("retargeted.toml");
+        std::fs::write(&target, toml::to_string(&applied)?)?;
+        let alias = fixture.receipt.config_path.with_file_name("selected.toml");
+        std::os::unix::fs::symlink(&target, &alias)?;
+        let runtime = RuntimeState::new(None);
+        runtime
+            .record_applied_config(&applied, Vec::new(), Vec::new(), 0, false, None)
+            .await;
+        runtime.set_ready(true).await;
+        let snapshot = runtime
+            .capture_live_snapshot(
+                fixture.receipt.identity.clone(),
+                target,
+                &StateStore::new_for_testing(),
+                LoadBalancer::new().get_stats(),
+                false,
+            )
+            .await?;
+        let observation = state::RuntimeObservation {
+            status: "ready".into(),
+            age_ms: Some(0),
+            snapshot: Some(snapshot),
+        };
+        assert_eq!(
+            deactivation_firewall_names(
+                &applied.settings,
+                &alias,
+                Some(&fixture.receipt),
+                &observation
+            )?,
+            ("RECORDED_CHAIN".into(), "recorded_targets".into())
+        );
+
+        for case in [
+            "stale",
+            "different_process",
+            "wrong_applied_names",
+            "test_mode",
+            "different_config",
+        ] {
+            let mut invalid = observation.clone();
+            let live = invalid.snapshot.as_mut().unwrap();
+            match case {
+                "stale" => invalid.status = "stale".into(),
+                "different_process" => live.identity.start_ticks += 1,
+                "wrong_applied_names" => {
+                    live.applied.config.settings.chain_name = "OTHER_CHAIN".into()
+                }
+                "test_mode" => live.test_mode = true,
+                _ => live.config_path = fixture.receipt.config_path.clone(),
+            }
+            assert!(
+                deactivation_firewall_names(
+                    &applied.settings,
+                    &alias,
+                    Some(&fixture.receipt),
+                    &invalid
+                )
+                .is_err(),
+                "accepted {case}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn observation_identity_changes_reset_eligibility_but_weights_and_priority_keep_it() {
         let proxy = ProxyConfig {
