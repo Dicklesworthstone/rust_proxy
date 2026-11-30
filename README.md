@@ -308,9 +308,10 @@ still requires the daemon's socket marking safety check.
 Clear firewall/pid state left by a crashed daemon (SIGKILL, OOM, panic).
 Holds the same exclusive ownership lock as daemon startup through inspection
 and removal, refusing while a daemon owns it. Orphaned primary and temporary
-ipsets are also removed, even if the chain is already absent. Removal failures
-are reported instead of claiming success. Invoked automatically by the systemd
-unit's `ExecStartPre`; safe to run manually.
+ipsets are removed only when the matching chain marker establishes ownership.
+Missing ownership evidence and removal failures are reported instead of claiming
+success. Invoked automatically by the systemd unit's `ExecStartPre`; safe to run
+manually.
 
 Before its first firewall mutation, the daemon records its chain, ipset, listener
 port, configuration path, and process/boot identity in
@@ -320,6 +321,13 @@ also permits cleanup when the configuration is missing or invalid. Failed
 removal keeps the record and pidfile for a later retry. Reused PIDs and unreaped
 exited processes do not count as live owners; a record from a previous boot
 does not authorize changing the current boot's kernel objects.
+
+Startup also checkpoints each successful, exclusive set creation in this record.
+If startup stops before publishing the final chain marker, recovery can remove
+the confirmed sets and the marked acquisition chain. It preserves unexpected
+rules and any present set whose acquisition was not acknowledged. A crash
+between kernel creation and its durable checkpoint remains ambiguous and
+requires operator inspection; configured names alone never authorize cleanup.
 
 Older daemons without an ownership record still require their original
 configuration for recovery. Startup removes stale redirects before DNS and

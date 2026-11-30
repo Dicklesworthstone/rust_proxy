@@ -442,6 +442,17 @@ fn acquisition_marker(ipset_name: &str) -> String {
     format!("rust_proxy:acquiring:v1:{ipset_name}")
 }
 
+/// Durable checkpoints only grant ownership after an exclusive set creation
+/// has succeeded. A name which merely passed preflight is never a claim on a
+/// set another process may have created in the meantime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingAcquisition {
+    Reserved,
+    PrimarySet,
+    BothSets,
+}
+
 fn marker_rule(chain_name: &str, marker: &str) -> String {
     format!("-A {chain_name} -m comment --comment {marker} -d {LOOPBACK_EXCLUSION} -j RETURN")
 }
@@ -534,11 +545,11 @@ fn require_owned_chain(chain_name: &str, ipset_name: &str) -> Result<()> {
 /// A marker binds this chain to its primary and temporary sets across crashes;
 /// an unmarked preexisting object is never silently adopted.
 /// The caller publishes its recovery receipt after read-only preflight succeeds
-/// and before this function can mutate or return ownership of kernel resources.
+/// and durably records each confirmed set acquisition before the next mutation.
 pub fn prepare_owned_routing(
     chain_name: &str,
     ipset_name: &str,
-    before_acquisition: impl FnOnce() -> Result<()>,
+    mut record_acquisition: impl FnMut(RoutingAcquisition) -> Result<()>,
 ) -> Result<()> {
     let _deadline = OperationDeadline::within(COMMAND_TIMEOUT);
     validate_chain_name(chain_name)?;
@@ -565,14 +576,15 @@ pub fn prepare_owned_routing(
             primary.is_some() && temporary.is_some(),
             "Owned routing set '{ipset_name}' or '{temporary_name}' is missing. Run `rust_proxy cleanup-stale` to finish interrupted teardown before restarting; refusing to acquire a new set under an existing ownership marker"
         );
-        before_acquisition()?;
+        record_acquisition(RoutingAcquisition::Reserved)?;
+        record_acquisition(RoutingAcquisition::BothSets)?;
         return Ok(());
     }
     anyhow::ensure!(
         primary.is_none() && temporary.is_none(),
         "Refusing to adopt unowned ipset '{ipset_name}' or '{temporary_name}' without a matching rust_proxy chain marker. Inspect and explicitly remove legacy/foreign resources before retrying"
     );
-    before_acquisition()?;
+    record_acquisition(RoutingAcquisition::Reserved)?;
 
     // Exclusive creation also rejects a name claimed between the probes and
     // this command. Do not use -exist or a restore declaration to acquire it.
@@ -617,11 +629,27 @@ pub fn prepare_owned_routing(
             )),
         };
     }
+    if let Err(error) = record_acquisition(RoutingAcquisition::PrimarySet) {
+        return match rollback_acquired_routing(chain_name, ipset_name, &[ipset_name]) {
+            Ok(()) => Err(error.context("Failed recording primary set acquisition")),
+            Err(rollback) => Err(anyhow::anyhow!(
+                "Failed recording primary set acquisition: {error}; acquisition rollback failed: {rollback}"
+            )),
+        };
+    }
     if let Err(error) = create_ipset(&temporary_name) {
         return match rollback_acquired_routing(chain_name, ipset_name, &[ipset_name]) {
             Ok(()) => Err(error.context("Failed creating owned temporary set")),
             Err(rollback) => Err(anyhow::anyhow!(
                 "Failed creating owned temporary set: {error}; acquisition rollback failed: {rollback}"
+            )),
+        };
+    }
+    if let Err(error) = record_acquisition(RoutingAcquisition::BothSets) {
+        return match rollback_acquired_routing(chain_name, ipset_name, &[ipset_name, &temporary_name]) {
+            Ok(()) => Err(error.context("Failed recording temporary set acquisition")),
+            Err(rollback) => Err(anyhow::anyhow!(
+                "Failed recording temporary set acquisition: {error}; acquisition rollback failed: {rollback}"
             )),
         };
     }
@@ -922,6 +950,17 @@ pub fn ipset_members(ipset_name: &str) -> Result<HashSet<String>> {
 }
 
 pub fn clear_rules(chain_name: &str, ipset_name: &str) -> Result<()> {
+    clear_recorded_rules(chain_name, ipset_name, None)
+}
+
+/// Recover a confirmed startup checkpoint as well as a fully published routing
+/// namespace. Only a private, identity-checked receipt may supply a checkpoint;
+/// legacy cleanup without one still requires the final kernel ownership marker.
+pub fn clear_recorded_rules(
+    chain_name: &str,
+    ipset_name: &str,
+    acquisition: Option<RoutingAcquisition>,
+) -> Result<()> {
     // Teardown must not spend a fresh ten seconds on every duplicate jump and
     // every removal: service stop has a finite budget for the whole cleanup.
     let _deadline = OperationDeadline::within(COMMAND_TIMEOUT);
@@ -942,7 +981,35 @@ pub fn clear_rules(chain_name: &str, ipset_name: &str) -> Result<()> {
         );
         return Ok(());
     };
-    require_ownership_marker(chain_name, ipset_name, &rules)?;
+    let acquiring = has_unique_marker(chain_name, &acquisition_marker(ipset_name), &rules);
+    if acquiring {
+        let checkpoint = acquisition.context(
+            "Interrupted firewall acquisition has no durable checkpoint; refusing to infer set ownership",
+        )?;
+        // A startup chain contains only its marker and has never been attached
+        // to OUTPUT. Extra rules are foreign changes, not recovery evidence.
+        let marker = acquisition_marker(ipset_name);
+        anyhow::ensure!(
+            rules
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .all(|line| {
+                    line.split_whitespace().eq(["-N", chain_name])
+                        || has_unique_marker(chain_name, &marker, line)
+                }),
+            "Refusing recovery of acquisition chain '{chain_name}' with unexpected rules"
+        );
+        anyhow::ensure!(
+            primary.is_none() || checkpoint != RoutingAcquisition::Reserved,
+            "Primary set '{ipset_name}' was not confirmed acquired; preserving possible foreign resources"
+        );
+        anyhow::ensure!(
+            temporary.is_none() || checkpoint == RoutingAcquisition::BothSets,
+            "Temporary set '{temporary_name}' was not confirmed acquired; preserving possible foreign resources"
+        );
+    } else {
+        require_ownership_marker(chain_name, ipset_name, &rules)?;
+    }
     for (name, snapshot) in [
         (ipset_name, primary.as_deref()),
         (temporary_name.as_str(), temporary.as_deref()),
@@ -950,6 +1017,29 @@ pub fn clear_rules(chain_name: &str, ipset_name: &str) -> Result<()> {
         if let Some(snapshot) = snapshot {
             require_owned_set_shape(name, snapshot)?;
         }
+    }
+    if acquiring {
+        let mut errors = Vec::new();
+        for (name, present) in [
+            (ipset_name, primary.is_some()),
+            (temporary_name.as_str(), temporary.is_some()),
+        ] {
+            if present {
+                if let Err(error) = run("ipset", &["destroy", name]) {
+                    if !is_missing(&error, "ipset", false) {
+                        errors.push(format!(
+                            "Failed recovering acquired set '{name}': {error:#}"
+                        ));
+                    }
+                }
+            }
+        }
+        anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
+        // Do not remove any OUTPUT jumps: startup never installed one. The
+        // atomic delete refuses an unexpected reference while keeping the
+        // marker intact, so a later retry retains its ownership evidence.
+        return remove_acquired_chain(chain_name, ipset_name)
+            .context("Failed removing recovered acquisition chain");
     }
     let mut errors = Vec::new();
     if let Err(err) = remove_output_jumps(chain_name) {
@@ -1076,6 +1166,109 @@ pub fn routing_rules_active(chain: &str, ipset: &str, port: u16) -> Result<bool>
         }
     }
     Ok(true)
+}
+
+/// Reconcile an ambiguous NAT transaction against a complete owned generation.
+/// A matching destination list alone is insufficient: a missing bypass mark,
+/// extra rule, misplaced REDIRECT or foreign set must never count as a commit.
+/// `None` means that the observed routing is not a complete known shape.
+pub fn owned_routing_exclusions(
+    chain: &str,
+    ipset: &str,
+    port: u16,
+    self_exempt: Option<SelfExemption>,
+) -> Result<Option<HashSet<String>>> {
+    let _deadline = OperationDeadline::within(COMMAND_TIMEOUT);
+    validate_chain_name(chain)?;
+    validate_ipset_name(ipset)?;
+    let Some(rules) = read_chain_rules(chain)? else {
+        return Ok(None);
+    };
+    let Some(excluded) = parse_owned_routing_exclusions(&rules, chain, ipset, port, self_exempt)
+    else {
+        return Ok(None);
+    };
+    let Some(set) = read_ipset(ipset)? else {
+        return Ok(None);
+    };
+    require_owned_set_shape(ipset, &set)?;
+    match run("iptables", &["-t", "nat", "-C", "OUTPUT", "-j", chain]) {
+        Ok(_) => Ok(Some(excluded)),
+        Err(error) if is_missing(&error, "iptables", true) => Ok(None),
+        Err(error) => Err(error.context("Could not verify routing generation OUTPUT jump")),
+    }
+}
+
+fn parse_owned_routing_exclusions(
+    rules: &str,
+    chain: &str,
+    ipset: &str,
+    port: u16,
+    self_exempt: Option<SelfExemption>,
+) -> Option<HashSet<String>> {
+    if !has_unique_marker(chain, &ownership_marker(ipset), rules) {
+        return None;
+    }
+    let lines: Vec<_> = rules
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let lines = if lines.first().copied() == Some(format!("-N {chain}").as_str()) {
+        &lines[1..]
+    } else {
+        &lines[..]
+    };
+    if !has_unique_marker(chain, &ownership_marker(ipset), lines.first()?) {
+        return None;
+    }
+    let mut remaining = lines[1..].iter();
+    if let Some(SelfExemption::Mark(expected)) = self_exempt {
+        let tokens: Vec<_> = remaining.next()?.split_whitespace().collect();
+        let ["-A", rule_chain, "-m", "mark", "--mark", value, "-j", "RETURN"] = tokens.as_slice()
+        else {
+            return None;
+        };
+        let parse = |value: &str| {
+            value.strip_prefix("0x").map_or_else(
+                || value.parse::<u32>().ok(),
+                |hex| u32::from_str_radix(hex, 16).ok(),
+            )
+        };
+        let (value, mask) = value.split_once('/').unwrap_or((value, "0xffffffff"));
+        if *rule_chain != chain || parse(value) != Some(expected) || parse(mask) != Some(u32::MAX) {
+            return None;
+        }
+    }
+    let redirect: Vec<_> = remaining.next_back()?.split_whitespace().collect();
+    let ["-A", rule_chain, "-p", "tcp", "-m", "set", "--match-set", rule_set, "dst", "-j", "REDIRECT", "--to-ports", rule_port] =
+        redirect.as_slice()
+    else {
+        return None;
+    };
+    if *rule_chain != chain || *rule_set != ipset || rule_port.parse::<u16>().ok()? != port {
+        return None;
+    }
+    let mut excluded = HashSet::new();
+    for line in remaining {
+        let tokens: Vec<_> = line.split_whitespace().collect();
+        let (rule_chain, address) = match tokens.as_slice() {
+            ["-A", rule_chain, "-p", "tcp", "-d", address, "-j", "RETURN"]
+            | ["-A", rule_chain, "-d", address, "-p", "tcp", "-j", "RETURN"] => {
+                (*rule_chain, *address)
+            }
+            _ => return None,
+        };
+        let address: std::net::Ipv4Addr = address
+            .strip_suffix("/32")
+            .unwrap_or(address)
+            .parse()
+            .ok()?;
+        if rule_chain != chain || !excluded.insert(address.to_string()) {
+            return None;
+        }
+    }
+    Some(excluded)
 }
 
 /// Destination RETURNs ahead of our REDIRECT exempt loopback and upstream
@@ -1429,6 +1622,201 @@ wait
             assert!(message.contains(&format!("command {stream}")), "{message}");
             assert!(message.contains("1024-byte capture limit"), "{message}");
             assert!(error.downcast_ref::<CommandFailure>().is_none());
+        }
+    }
+
+    fn complete_generation_rules() -> String {
+        "-N VERIFY_CHAIN\n\
+         -A VERIFY_CHAIN -d 127.0.0.0/8 -m comment --comment \"rust_proxy:v1:verify_set\" -j RETURN\n\
+         -A VERIFY_CHAIN -m mark --mark 0x52500001 -j RETURN\n\
+         -A VERIFY_CHAIN -d 192.0.2.1/32 -p tcp -j RETURN\n\
+         -A VERIFY_CHAIN -p tcp -d 192.0.2.2 -j RETURN\n\
+         -A VERIFY_CHAIN -p tcp -m set --match-set verify_set dst -j REDIRECT --to-ports 12345\n".into()
+    }
+
+    #[test]
+    fn owned_generation_parser_requires_complete_shape_and_normalizes_kernel_spelling() {
+        let rules = complete_generation_rules();
+        let expected = HashSet::from(["192.0.2.1".into(), "192.0.2.2".into()]);
+        for mark in ["0x52500001", "1380974593", "0x52500001/0xffffffff"] {
+            assert_eq!(
+                parse_owned_routing_exclusions(
+                    &rules.replace("0x52500001", mark),
+                    "VERIFY_CHAIN",
+                    "verify_set",
+                    12345,
+                    Some(SelfExemption::Mark(DIRECT_BYPASS_MARK)),
+                ),
+                Some(expected.clone()),
+                "mark spelling {mark}",
+            );
+        }
+        let no_mark = rules.replace("-A VERIFY_CHAIN -m mark --mark 0x52500001 -j RETURN\n", "");
+        assert_eq!(
+            parse_owned_routing_exclusions(&no_mark, "VERIFY_CHAIN", "verify_set", 12345, None),
+            Some(expected),
+        );
+        assert!(
+            parse_owned_routing_exclusions(&rules, "VERIFY_CHAIN", "verify_set", 12345, None)
+                .is_none()
+        );
+
+        let extra_return = "-A VERIFY_CHAIN -d 192.0.2.1/32 -p tcp -j RETURN\n";
+        for (case, malformed) in [
+            ("missing mark", no_mark),
+            ("wrong mark", rules.replace("0x52500001", "0x52500002")),
+            (
+                "partial mark mask",
+                rules.replace("0x52500001", "0x52500001/0xffff"),
+            ),
+            (
+                "wrong owner",
+                rules.replace("rust_proxy:v1:verify_set", "rust_proxy:v1:foreign_set"),
+            ),
+            (
+                "broad exclusion",
+                rules.replace("192.0.2.1/32", "192.0.2.1/24"),
+            ),
+            ("wrong protocol", rules.replace("-p tcp", "-p udp")),
+            (
+                "wrong set",
+                rules.replace("--match-set verify_set", "--match-set foreign_set"),
+            ),
+            (
+                "wrong port",
+                rules.replace("--to-ports 12345", "--to-ports 12346"),
+            ),
+            (
+                "additional filter",
+                rules.replace("-d 192.0.2.2", "--dport 443 -d 192.0.2.2"),
+            ),
+            ("unknown rule", format!("{rules}-A VERIFY_CHAIN -j DROP\n")),
+            ("late exclusion", format!("{rules}{extra_return}")),
+            (
+                "duplicate exclusion",
+                rules.replace(extra_return, &format!("{extra_return}{extra_return}")),
+            ),
+            (
+                "declaration in rules",
+                rules.replace(extra_return, "-N FOREIGN\n"),
+            ),
+        ] {
+            assert!(
+                parse_owned_routing_exclusions(
+                    &malformed,
+                    "VERIFY_CHAIN",
+                    "verify_set",
+                    12345,
+                    Some(SelfExemption::Mark(DIRECT_BYPASS_MARK)),
+                )
+                .is_none(),
+                "accepted {case}: {malformed}",
+            );
+        }
+        let mut reordered: Vec<_> = rules.lines().collect();
+        reordered.swap(1, 2);
+        assert!(parse_owned_routing_exclusions(
+            &reordered.join("\n"),
+            "VERIFY_CHAIN",
+            "verify_set",
+            12345,
+            Some(SelfExemption::Mark(DIRECT_BYPASS_MARK)),
+        )
+        .is_none());
+    }
+
+    thread_local! {
+        static GENERATION_INSPECTION_FAULT: Cell<&'static str> = const { Cell::new("") };
+    }
+
+    fn generation_inspection_command(
+        program: &str,
+        args: &[&str],
+        _: Option<&str>,
+    ) -> Result<String> {
+        let fault = GENERATION_INSPECTION_FAULT.with(Cell::get);
+        match (program, args) {
+            ("iptables", ["-t", "nat", "-S", "VERIFY_CHAIN"]) => {
+                if fault == "chain-absent" {
+                    return Err(test_command_failure(
+                        "iptables",
+                        1,
+                        "No chain/target/match by that name",
+                    ));
+                }
+                if fault == "chain-permission" {
+                    return Err(test_command_failure("iptables", 1, "Permission denied"));
+                }
+                Ok(complete_generation_rules())
+            }
+            ("iptables", ["-t", "nat", "-C", "OUTPUT", "-j", "VERIFY_CHAIN"]) => {
+                if fault == "jump-absent" {
+                    return Err(test_command_failure(
+                        "iptables",
+                        1,
+                        "Bad rule (does a matching rule exist in that chain?)",
+                    ));
+                }
+                if fault == "jump-permission" {
+                    return Err(test_command_failure("iptables", 1, "Permission denied"));
+                }
+                Ok(String::new())
+            }
+            ("ipset", ["list", "verify_set"]) => {
+                if fault == "set-absent" {
+                    return Err(test_command_failure(
+                        "ipset",
+                        1,
+                        "The set with the given name does not exist",
+                    ));
+                }
+                if fault == "set-permission" {
+                    return Err(test_command_failure("ipset", 1, "Operation not permitted"));
+                }
+                Ok(format!(
+                    "Name: verify_set\nType: {}\nHeader: family inet\nMembers:\n",
+                    if fault == "set-shape" {
+                        "hash:ip"
+                    } else {
+                        "hash:net"
+                    },
+                ))
+            }
+            _ => bail!("Unexpected generation inspection: {program} {args:?}"),
+        }
+    }
+
+    #[test]
+    fn owned_generation_inspection_distinguishes_absence_and_permission_failures() {
+        for fault in [
+            "",
+            "chain-absent",
+            "chain-permission",
+            "set-absent",
+            "set-permission",
+            "set-shape",
+            "jump-absent",
+            "jump-permission",
+        ] {
+            GENERATION_INSPECTION_FAULT.with(|value| value.set(fault));
+            let result = with_test_spawn(generation_inspection_command, || {
+                owned_routing_exclusions(
+                    "VERIFY_CHAIN",
+                    "verify_set",
+                    12345,
+                    Some(SelfExemption::Mark(DIRECT_BYPASS_MARK)),
+                )
+            });
+            if fault.is_empty() {
+                assert_eq!(
+                    result.unwrap(),
+                    Some(HashSet::from(["192.0.2.1".into(), "192.0.2.2".into()]))
+                );
+            } else if fault.ends_with("absent") {
+                assert_eq!(result.unwrap(), None, "{fault}");
+            } else {
+                assert!(result.is_err(), "{fault}");
+            }
         }
     }
 
@@ -2040,7 +2428,7 @@ wait
             FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
             let publication = std::cell::Cell::new(false);
             with_test_spawn(model_spawn, || {
-                assert!(prepare_owned_routing("OWNED", "owned_targets", || {
+                assert!(prepare_owned_routing("OWNED", "owned_targets", |_| {
                     publication.set(true);
                     Ok(())
                 })
@@ -2079,11 +2467,11 @@ wait
         with_test_spawn(model_spawn, || -> Result<()> {
             for already_owned in [false, true] {
                 if already_owned {
-                    prepare_owned_routing("OWNED", "owned_targets", || Ok(()))?;
+                    prepare_owned_routing("OWNED", "owned_targets", |_| Ok(()))?;
                     FIREWALL_MODEL.with(|model| model.borrow_mut().mutations.clear());
                 }
                 let snapshot = FIREWALL_MODEL.with(|model| model.borrow().clone());
-                let error = prepare_owned_routing("OWNED", "owned_targets", || {
+                let error = prepare_owned_routing("OWNED", "owned_targets", |_| {
                     bail!("controlled receipt publication failure")
                 })
                 .unwrap_err();
@@ -2132,7 +2520,7 @@ wait
             fixture.fault = Some(fault);
             FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
             with_test_spawn(model_spawn, || {
-                assert!(prepare_owned_routing("OWNED", "owned_targets", || Ok(())).is_err())
+                assert!(prepare_owned_routing("OWNED", "owned_targets", |_| Ok(())).is_err())
             });
             FIREWALL_MODEL.with(|model| {
                 let model = model.borrow();
@@ -2158,12 +2546,162 @@ wait
     }
 
     #[test]
+    fn interrupted_acquisition_recovers_only_the_confirmed_checkpoint() -> Result<()> {
+        for crash_at in [RoutingAcquisition::PrimarySet, RoutingAcquisition::BothSets] {
+            let fixture = model_fixture();
+            FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
+            let recorded = Cell::new(None);
+            with_test_spawn(model_spawn, || -> Result<()> {
+                // Unwinding at the callback models abrupt process loss rather
+                // than a normal Err, which intentionally rolls acquisition back.
+                let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    prepare_owned_routing("OWNED", "owned_targets", |checkpoint| {
+                        recorded.set(Some(checkpoint));
+                        assert_ne!(checkpoint, crash_at, "controlled startup interruption");
+                        Ok(())
+                    })
+                }));
+                assert!(crashed.is_err());
+                FIREWALL_MODEL.with(|model| model.borrow_mut().mutations.clear());
+                let interrupted = FIREWALL_MODEL.with(|model| model.borrow().clone());
+                assert!(clear_rules("OWNED", "owned_targets").is_err());
+                FIREWALL_MODEL.with(|model| assert_eq!(*model.borrow(), interrupted));
+
+                clear_recorded_rules("OWNED", "owned_targets", recorded.get())?;
+                FIREWALL_MODEL.with(|model| {
+                    let mut model = model.borrow_mut();
+                    assert_eq!(model.chains, fixture.chains);
+                    assert_eq!(model.sets, fixture.sets);
+                    assert!(model
+                        .mutations
+                        .iter()
+                        .all(|command| !command.contains("OUTPUT")));
+                    model.mutations.clear();
+                });
+                clear_recorded_rules("OWNED", "owned_targets", recorded.get())?;
+                FIREWALL_MODEL.with(|model| assert!(model.borrow().mutations.is_empty()));
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_acquisition_checkpoint_rolls_back_before_the_next_creation() -> Result<()> {
+        for fail_at in [RoutingAcquisition::PrimarySet, RoutingAcquisition::BothSets] {
+            let fixture = model_fixture();
+            FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
+            with_test_spawn(model_spawn, || {
+                let error = prepare_owned_routing("OWNED", "owned_targets", |checkpoint| {
+                    anyhow::ensure!(checkpoint != fail_at, "checkpoint storage failure");
+                    Ok(())
+                })
+                .unwrap_err();
+                assert!(format!("{error:#}").contains("checkpoint storage failure"));
+            });
+            FIREWALL_MODEL.with(|model| {
+                let model = model.borrow();
+                assert_eq!(model.chains, fixture.chains);
+                assert_eq!(model.sets, fixture.sets);
+                if fail_at == RoutingAcquisition::PrimarySet {
+                    assert!(!model
+                        .mutations
+                        .iter()
+                        .any(|command| { command.starts_with("ipset create owned_targets_tmp ") }));
+                }
+            });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn partial_recovery_refuses_unconfirmed_sets_and_changed_chains() {
+        for case in ["legacy", "primary", "temporary", "extra-rule"] {
+            let mut fixture = model_fixture();
+            fixture.chains.insert(
+                "OWNED".into(),
+                vec![marker_rule("OWNED", &acquisition_marker("owned_targets"))],
+            );
+            fixture
+                .sets
+                .insert("owned_targets".into(), set_of(&["192.0.2.1"]));
+            let checkpoint = match case {
+                "legacy" => None,
+                "primary" => Some(RoutingAcquisition::Reserved),
+                "temporary" => {
+                    fixture
+                        .sets
+                        .insert("owned_targets_tmp".into(), set_of(&["198.51.100.99"]));
+                    Some(RoutingAcquisition::PrimarySet)
+                }
+                _ => {
+                    fixture
+                        .chains
+                        .get_mut("OWNED")
+                        .unwrap()
+                        .push("-A OWNED -j ACCEPT".into());
+                    Some(RoutingAcquisition::BothSets)
+                }
+            };
+            FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
+            with_test_spawn(model_spawn, || {
+                assert!(clear_recorded_rules("OWNED", "owned_targets", checkpoint).is_err());
+            });
+            FIREWALL_MODEL.with(|model| {
+                assert_eq!(
+                    *model.borrow(),
+                    fixture,
+                    "refused {case} recovery mutated resources"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn partial_recovery_retains_checkpoint_marker_when_set_cleanup_fails() -> Result<()> {
+        let mut fixture = model_fixture();
+        fixture.chains.insert(
+            "OWNED".into(),
+            vec![marker_rule("OWNED", &acquisition_marker("owned_targets"))],
+        );
+        fixture.sets.insert("owned_targets".into(), HashSet::new());
+        fixture
+            .sets
+            .insert("owned_targets_tmp".into(), HashSet::new());
+        fixture.fault = Some("destroy-primary");
+        FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture);
+        with_test_spawn(model_spawn, || -> Result<()> {
+            assert!(clear_recorded_rules(
+                "OWNED",
+                "owned_targets",
+                Some(RoutingAcquisition::BothSets)
+            )
+            .is_err());
+            FIREWALL_MODEL.with(|model| {
+                let mut model = model.borrow_mut();
+                assert!(model.chains["OWNED"]
+                    .iter()
+                    .any(|rule| rule.contains("rust_proxy:acquiring:")));
+                assert!(model.sets.contains_key("owned_targets"));
+                assert!(!model.sets.contains_key("owned_targets_tmp"));
+                model.fault = None;
+            });
+            clear_recorded_rules("OWNED", "owned_targets", Some(RoutingAcquisition::BothSets))?;
+            FIREWALL_MODEL.with(|model| {
+                assert_eq!(model.borrow().chains, model_fixture().chains);
+                assert_eq!(model.borrow().sets, model_fixture().sets);
+            });
+            Ok(())
+        })
+    }
+
+    #[test]
     fn owned_refresh_retains_scratch_and_failed_cleanup_can_be_retried() -> Result<()> {
         FIREWALL_MODEL.with(|model| *model.borrow_mut() = model_fixture());
         with_test_spawn(model_spawn, || -> Result<()> {
-            prepare_owned_routing("OWNED", "owned_targets", || Ok(()))?;
+            prepare_owned_routing("OWNED", "owned_targets", |_| Ok(()))?;
             FIREWALL_MODEL.with(|model| model.borrow_mut().mutations.clear());
-            prepare_owned_routing("OWNED", "owned_targets", || Ok(()))?;
+            prepare_owned_routing("OWNED", "owned_targets", |_| Ok(()))?;
             FIREWALL_MODEL.with(|model| {
                 assert!(
                     model.borrow().mutations.is_empty(),
@@ -2190,7 +2728,7 @@ wait
                 model.mutations.clear();
             });
             assert!(
-                prepare_owned_routing("OWNED", "owned_targets", || Ok(())).is_err(),
+                prepare_owned_routing("OWNED", "owned_targets", |_| Ok(())).is_err(),
                 "missing sets cannot be reacquired under an existing final marker"
             );
             assert!(

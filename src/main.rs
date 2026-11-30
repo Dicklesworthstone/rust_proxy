@@ -1618,7 +1618,11 @@ fn cleanup_stale_locked(
             stale_pid: _,
         } => {
             if had_chain || had_ipset || had_temporary_ipset {
-                iptables::clear_rules(chain_name, ipset_name)?;
+                iptables::clear_recorded_rules(
+                    chain_name,
+                    ipset_name,
+                    receipt.as_ref().and_then(|receipt| receipt.acquisition),
+                )?;
             }
             // Keep the receipt and PID intact after any failed kernel cleanup.
             // A later retry must still know the old names, including when the
@@ -4626,17 +4630,23 @@ impl DaemonResources {
         // this guard is allowed to clean anything up.
         let chain_name = receipt.chain_name.clone();
         let ipset_name = receipt.ipset_name.clone();
-        iptables::prepare_owned_routing(&chain_name, &ipset_name, || {
-            receipt.publish(
-                &self.receipt_path,
-                self.ownership
-                    .as_ref()
-                    .context("Missing daemon ownership lock")?,
-            )?;
-            // The receipt becomes recovery evidence only after ownership
-            // preflight. A refused foreign name must not pin future startups to
-            // resources this process never attempted to acquire.
-            self.firewall = Some(receipt);
+        iptables::prepare_owned_routing(&chain_name, &ipset_name, |acquisition| {
+            let ownership = self
+                .ownership
+                .as_ref()
+                .context("Missing daemon ownership lock")?;
+            if acquisition == iptables::RoutingAcquisition::Reserved {
+                receipt.publish(&self.receipt_path, ownership)?;
+                // The receipt becomes recovery evidence only after ownership
+                // preflight. A refused foreign name must not pin future
+                // startups to resources this process never tried to acquire.
+                self.firewall = Some(receipt.clone());
+            } else {
+                self.firewall
+                    .as_mut()
+                    .context("Missing firewall acquisition receipt")?
+                    .record_acquisition(&self.receipt_path, acquisition, ownership)?;
+            }
             Ok(())
         })?;
         self.firewall_started = true;
@@ -5453,13 +5463,40 @@ fn commit_owned_routing_generation(
         bail!("Removing upstream exclusions requires SO_MARK for in-flight configurations; restart the daemon with that capability");
     }
     if changed_exclusions {
-        iptables::replace_owned_chain(
+        if let Err(error) = iptables::replace_owned_chain(
             &config.settings.chain_name,
             &config.settings.ipset_name,
             config.settings.listen_port,
             self_exempt,
             &excluded,
-        )?;
+        ) {
+            // A helper can time out or fail after COMMIT. Keep the old
+            // generation only when its complete live chain is still proven;
+            // a changed exemption list with the old published config is unsafe.
+            let observed = iptables::owned_routing_exclusions(
+                &config.settings.chain_name,
+                &config.settings.ipset_name,
+                config.settings.listen_port,
+                self_exempt,
+            )
+            .map_err(|inspection| {
+                RoutingCommitFatal(format!(
+                    "Cannot establish NAT publication state after {error}: {inspection}"
+                ))
+            })?;
+            match observed {
+                Some(observed) if observed == excluded => {
+                    tracing::warn!(%error, "NAT generation committed despite command failure");
+                }
+                Some(observed) if observed == old_excluded => return Err(error),
+                _ => {
+                    return Err(RoutingCommitFatal(format!(
+                        "Live NAT chain differs from both complete known generations after {error}"
+                    ))
+                    .into());
+                }
+            }
+        }
     }
     if let Err(error) = iptables::sync_ipset(
         &config.settings.chain_name,
@@ -5484,9 +5521,32 @@ fn commit_owned_routing_generation(
                 .into());
             }
             if changed_exclusions {
-                iptables::replace_owned_chain(&config.settings.chain_name, &config.settings.ipset_name,
-                    config.settings.listen_port, self_exempt, &old_excluded)
-                    .map_err(|rollback| RoutingCommitFatal(format!("Routing publication failed: {error}; exclusion rollback failed: {rollback}")))?;
+                if let Err(rollback) = iptables::replace_owned_chain(
+                    &config.settings.chain_name,
+                    &config.settings.ipset_name,
+                    config.settings.listen_port,
+                    self_exempt,
+                    &old_excluded,
+                ) {
+                    let restored = iptables::owned_routing_exclusions(
+                        &config.settings.chain_name,
+                        &config.settings.ipset_name,
+                        config.settings.listen_port,
+                        self_exempt,
+                    )
+                    .map_err(|inspection| {
+                        RoutingCommitFatal(format!(
+                            "Routing publication failed: {error}; exclusion rollback failed: {rollback}; cannot inspect rollback: {inspection}"
+                        ))
+                    })?;
+                    if restored.as_ref() != Some(&old_excluded) {
+                        return Err(RoutingCommitFatal(format!(
+                            "Routing publication failed: {error}; exclusion rollback did not restore the complete previous generation: {rollback}"
+                        ))
+                        .into());
+                    }
+                    tracing::warn!(%rollback, "NAT rollback committed despite command failure");
+                }
             }
             return Err(error);
         }
@@ -5654,7 +5714,12 @@ mod tests {
     struct RoutingBackend {
         members: HashSet<String>,
         chains: Vec<String>,
+        chain_rules: String,
         fail_chain: usize,
+        post_chain_error: usize,
+        unreadable_chain: bool,
+        unknown_chain: bool,
+        missing_output: bool,
         reject_set: bool,
         post_swap_error: bool,
         unreadable: bool,
@@ -5668,13 +5733,41 @@ mod tests {
             let mut backend = backend.borrow_mut();
             match (program, args[0]) {
                 ("iptables", "-t") if args == ["-t", "nat", "-S", "OWNER_CHAIN"] => {
-                    Ok("-N OWNER_CHAIN\n-A OWNER_CHAIN -m comment --comment \"rust_proxy:v1:owner_routes\" -d 127.0.0.0/8 -j RETURN\n".into())
+                    if backend.unreadable_chain && !backend.chains.is_empty() {
+                        bail!("controlled NAT inspection refusal");
+                    }
+                    if backend.unknown_chain && !backend.chains.is_empty() {
+                        return Ok(format!(
+                            "{}-A OWNER_CHAIN -j DROP\n",
+                            backend.chain_rules
+                        ));
+                    }
+                    Ok(backend.chain_rules.clone())
+                }
+                ("iptables", "-t")
+                    if args == ["-t", "nat", "-C", "OUTPUT", "-j", "OWNER_CHAIN"] =>
+                {
+                    if backend.missing_output {
+                        return Err(iptables::test_command_failure(
+                            "iptables",
+                            1,
+                            "Bad rule (does a matching rule exist in that chain?)",
+                        ));
+                    }
+                    Ok(String::new())
                 }
                 ("iptables-restore", "--noflush") => {
                     assert_eq!(args, ["--noflush", "--wait", "2"]);
                     backend.chains.push(stdin.unwrap().into());
                     if backend.fail_chain == backend.chains.len() {
                         bail!("controlled NAT transaction rejection");
+                    }
+                    backend.chain_rules = format!(
+                        "-N OWNER_CHAIN\n{}\n",
+                        stdin.unwrap().lines().filter(|line| line.starts_with("-A ")).collect::<Vec<_>>().join("\n")
+                    );
+                    if backend.post_chain_error == backend.chains.len() {
+                        bail!("controlled NAT error after COMMIT");
                     }
                     Ok(String::new())
                 }
@@ -5736,6 +5829,14 @@ mod tests {
         ROUTING_BACKEND.with(|backend| {
             *backend.borrow_mut() = RoutingBackend {
                 members: targets.entries(),
+                chain_rules: format!(
+                    "-N OWNER_CHAIN\n\
+                     -A OWNER_CHAIN -d 127.0.0.0/8 -m comment --comment \"rust_proxy:v1:owner_routes\" -j RETURN\n\
+                     -A OWNER_CHAIN -m mark --mark 0x52500001 -j RETURN\n\
+                     -A OWNER_CHAIN -d 192.0.2.1/32 -p tcp -j RETURN\n\
+                     -A OWNER_CHAIN -p tcp -m set --match-set owner_routes dst -j REDIRECT --to-ports {}\n",
+                    config.settings.listen_port,
+                ),
                 ..RoutingBackend::default()
             }
         });
@@ -5840,6 +5941,124 @@ mod tests {
         assert_eq!(upstreams.entries(), route_set(&["192.0.2.2"]));
         ROUTING_BACKEND.with(|backend| assert_eq!(backend.borrow().chains.len(), 1));
         Ok(())
+    }
+
+    #[test]
+    fn routing_owner_reconciles_nat_errors_before_and_after_commit() -> Result<()> {
+        for committed in [false, true] {
+            let (config, mut targets, mut upstreams) = owner_fixture();
+            ROUTING_BACKEND.with(|backend| {
+                let mut backend = backend.borrow_mut();
+                if committed {
+                    backend.post_chain_error = 1;
+                } else {
+                    backend.fail_chain = 1;
+                }
+            });
+            let (target_outcomes, upstream_outcomes) = next_owner_outcomes();
+            let result = iptables::with_test_spawn(routing_backend, || {
+                commit_owned_routing_generation(
+                    &config,
+                    &mut targets,
+                    &mut upstreams,
+                    target_outcomes,
+                    upstream_outcomes,
+                    Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+                )
+            });
+            if committed {
+                result?;
+                assert_eq!(targets.entries(), route_set(&["198.51.100.2"]));
+                assert_eq!(upstreams.entries(), route_set(&["192.0.2.2"]));
+            } else {
+                let error = result.unwrap_err();
+                assert!(!error.is::<RoutingCommitFatal>(), "{error:#}");
+                assert_eq!(targets.entries(), route_set(&["198.51.100.1"]));
+                assert_eq!(upstreams.entries(), route_set(&["192.0.2.1"]));
+            }
+            ROUTING_BACKEND.with(|backend| {
+                let backend = backend.borrow();
+                assert_eq!(backend.chains.len(), 1);
+                assert_eq!(backend.members, targets.entries());
+                assert!(backend.chain_rules.contains(if committed {
+                    "192.0.2.2"
+                } else {
+                    "192.0.2.1"
+                }));
+            });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn routing_owner_reconciles_nat_commit_errors_with_rejected_target_swap() {
+        // Either the initial NAT commit or its rollback can report failure
+        // after succeeding. A failed target swap still retains both old halves.
+        for ambiguous_commit in [1, 2] {
+            let (config, mut targets, mut upstreams) = owner_fixture();
+            ROUTING_BACKEND.with(|backend| {
+                let mut backend = backend.borrow_mut();
+                backend.post_chain_error = ambiguous_commit;
+                backend.reject_set = true;
+            });
+            let (target_outcomes, upstream_outcomes) = next_owner_outcomes();
+            let error = iptables::with_test_spawn(routing_backend, || {
+                commit_owned_routing_generation(
+                    &config,
+                    &mut targets,
+                    &mut upstreams,
+                    target_outcomes,
+                    upstream_outcomes,
+                    Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+                )
+            })
+            .unwrap_err();
+            assert!(!error.is::<RoutingCommitFatal>(), "{error:#}");
+            assert_eq!(targets.entries(), route_set(&["198.51.100.1"]));
+            assert_eq!(upstreams.entries(), route_set(&["192.0.2.1"]));
+            ROUTING_BACKEND.with(|backend| {
+                let backend = backend.borrow();
+                assert_eq!(backend.chains.len(), 2);
+                assert_eq!(backend.members, targets.entries());
+                assert!(backend.chain_rules.contains("192.0.2.1"));
+                assert!(!backend.chain_rules.contains("192.0.2.2"));
+            });
+        }
+    }
+
+    #[test]
+    fn routing_owner_rejects_indeterminate_nat_publication_and_rollback() {
+        for rollback in [false, true] {
+            for fault in ["unreadable", "unknown-rule", "missing-output"] {
+                let (config, mut targets, mut upstreams) = owner_fixture();
+                ROUTING_BACKEND.with(|backend| {
+                    let mut backend = backend.borrow_mut();
+                    backend.post_chain_error = if rollback { 2 } else { 1 };
+                    backend.reject_set = rollback;
+                    backend.unreadable_chain = fault == "unreadable";
+                    backend.unknown_chain = fault == "unknown-rule";
+                    backend.missing_output = fault == "missing-output";
+                });
+                let (target_outcomes, upstream_outcomes) = next_owner_outcomes();
+                let error = iptables::with_test_spawn(routing_backend, || {
+                    commit_owned_routing_generation(
+                        &config,
+                        &mut targets,
+                        &mut upstreams,
+                        target_outcomes,
+                        upstream_outcomes,
+                        Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+                    )
+                })
+                .unwrap_err();
+                assert!(
+                    error.is::<RoutingCommitFatal>(),
+                    "rollback {rollback}, fault {fault}: {error:#}"
+                );
+                assert_eq!(targets.entries(), route_set(&["198.51.100.1"]));
+                assert_eq!(upstreams.entries(), route_set(&["192.0.2.1"]));
+            }
+        }
     }
 
     #[test]
@@ -6864,6 +7083,8 @@ mod tests {
         config.settings.ipset_name = "retry_targets".into();
         std::fs::write(&config_path, toml::to_string(&config)?)?;
         let retry_receipt = state::FirewallReceipt::new(&config_path, &config.settings)?;
+        let mut partial_receipt = retry_receipt.clone();
+        partial_receipt.acquisition = Some(iptables::RoutingAcquisition::PrimarySet);
         let ownership = state::DaemonOwnership::acquire(&lock_path)?;
         state::write_pidfile(&pid_path, std::process::id())?;
         CLEANUP_LOCK_PATH.with(|path| *path.borrow_mut() = lock_path);
@@ -6885,12 +7106,12 @@ mod tests {
             assert!(message.contains("controlled temporary-set acquisition failure"));
             assert!(message.contains("controlled acquired-set rollback failure"));
             assert!(!resources.firewall_started);
-            assert_eq!(resources.firewall.as_ref(), Some(&retry_receipt));
+            assert_eq!(resources.firewall.as_ref(), Some(&partial_receipt));
             assert!(resources.cleanup().is_err());
         });
         assert_eq!(
             state::FirewallReceipt::load(&receipt_path)?,
-            Some(retry_receipt)
+            Some(partial_receipt)
         );
         assert_eq!(state::read_pidfile(&pid_path), Some(std::process::id()));
         CLEANUP_COMMANDS.with(|commands| {
@@ -7095,6 +7316,79 @@ mod tests {
                 args.iter().map(|value| (*value).into()).collect(),
             ))
         })
+    }
+
+    fn partial_receipt_cleanup_backend(
+        program: &str,
+        args: &[&str],
+        payload: Option<&str>,
+    ) -> Result<String> {
+        match (program, args) {
+            ("iptables", ["-t", "nat", "-S", "RECORDED_CHAIN"]) => {
+                // Retain the ordinary backend's held-lock and command-log
+                // assertions; only the observed ownership phase differs.
+                let rules = receipt_cleanup_backend(program, args, payload)?;
+                Ok(rules.replace("rust_proxy:v1:", "rust_proxy:acquiring:v1:"))
+            }
+            ("ipset", ["list", "recorded_targets_tmp"]) => {
+                receipt_cleanup_backend(program, args, payload)?;
+                Err(iptables::test_command_failure(
+                    "ipset",
+                    1,
+                    "The set with the given name does not exist",
+                ))
+            }
+            ("iptables", ["-t", "nat", "-D", ..])
+            | ("ipset", ["destroy", "recorded_targets_tmp"]) => {
+                bail!("partial recovery must not alter unacquired resources: {program} {args:?}")
+            }
+            _ => receipt_cleanup_backend(program, args, payload),
+        }
+    }
+
+    #[test]
+    fn stale_receipt_recovers_confirmed_partial_startup_without_valid_config() -> Result<()> {
+        let mut fixture = CleanupReceiptFixture::new()?;
+        fixture.receipt.identity.start_ticks += 1;
+        fixture.receipt.acquisition = Some(iptables::RoutingAcquisition::PrimarySet);
+        fixture.publish(true)?;
+        std::fs::write(&fixture.receipt.config_path, "broken [config")?;
+        fixture.prepare_backend(true);
+        let original_receipt = std::fs::read(&fixture.receipt_path)?;
+        let recover = || {
+            iptables::with_test_spawn(partial_receipt_cleanup_backend, || {
+                cleanup_stale_owned(
+                    None,
+                    &fixture.pid_path,
+                    &fixture.lock_path,
+                    &fixture.receipt_path,
+                    &OutputDispatcher::from_flags(true, false, None),
+                )
+            })
+        };
+        let failure = recover().unwrap_err();
+        assert!(format!("{failure:#}").contains("controlled ipset destruction failure"));
+        assert_eq!(std::fs::read(&fixture.receipt_path)?, original_receipt);
+        assert!(fixture.pid_path.exists());
+        CLEANUP_PAYLOADS.with(|payloads| assert!(payloads.borrow().is_empty()));
+
+        CLEANUP_FAIL_DESTROY.with(|fail| fail.set(false));
+        recover()?;
+        assert!(cleanup_ran("ipset", &["destroy", "recorded_targets"]));
+        assert!(!cleanup_ran("ipset", &["destroy", "recorded_targets_tmp"]));
+        assert!(!cleanup_ran(
+            "iptables",
+            &["-t", "nat", "-D", "OUTPUT", "-j", "RECORDED_CHAIN"]
+        ));
+        CLEANUP_PAYLOADS.with(|payloads| {
+            assert_eq!(
+                payloads.borrow().as_slice(),
+                ["*nat\n-F RECORDED_CHAIN\n-X RECORDED_CHAIN\nCOMMIT\n",]
+            );
+        });
+        assert!(!fixture.receipt_path.exists());
+        assert!(!fixture.pid_path.exists());
+        Ok(())
     }
 
     #[test]

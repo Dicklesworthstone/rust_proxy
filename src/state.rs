@@ -1433,6 +1433,10 @@ pub struct FirewallReceipt {
     pub chain_name: String,
     pub ipset_name: String,
     pub listen_port: u16,
+    /// Older receipts omit this field and cannot establish ownership of
+    /// partially acquired sets. A final kernel marker remains sufficient.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acquisition: Option<crate::iptables::RoutingAcquisition>,
 }
 
 impl FirewallReceipt {
@@ -1445,6 +1449,7 @@ impl FirewallReceipt {
             chain_name: settings.chain_name.clone(),
             ipset_name: settings.ipset_name.clone(),
             listen_port: settings.listen_port,
+            acquisition: Some(crate::iptables::RoutingAcquisition::Reserved),
         };
         receipt.validate()?;
         Ok(receipt)
@@ -1521,6 +1526,36 @@ impl FirewallReceipt {
             "Unrecovered firewall ownership record exists"
         );
         crate::util::atomic_write(path, &serde_json::to_vec_pretty(self)?)
+    }
+
+    /// Preserve the exact set-creation acknowledgement across a crash. Publish
+    /// before the next kernel mutation, while holding the same lifetime lock;
+    /// never advance a stale owner's receipt or overwrite changed evidence.
+    pub fn record_acquisition(
+        &mut self,
+        path: &Path,
+        acquisition: crate::iptables::RoutingAcquisition,
+        _ownership: &DaemonOwnership,
+    ) -> Result<()> {
+        use crate::iptables::RoutingAcquisition::{BothSets, PrimarySet, Reserved};
+
+        anyhow::ensure!(
+            self.identity == ProcessIdentity::current()?
+                && Self::load(path)?.as_ref() == Some(&*self),
+            "Firewall ownership changed before acquisition checkpoint"
+        );
+        anyhow::ensure!(
+            matches!(
+                (self.acquisition, acquisition),
+                (Some(Reserved), PrimarySet | BothSets) | (Some(PrimarySet), BothSets)
+            ),
+            "Invalid firewall acquisition checkpoint transition"
+        );
+        let mut next = self.clone();
+        next.acquisition = Some(acquisition);
+        crate::util::atomic_write(path, &serde_json::to_vec_pretty(&next)?)?;
+        *self = next;
+        Ok(())
     }
 
     pub fn remove(&self, path: &Path, _ownership: &DaemonOwnership) -> Result<()> {
@@ -2792,6 +2827,48 @@ mod tests {
         assert_eq!(fs::read(&receipt_path)?, original);
         receipt.remove(&receipt_path, &ownership)?;
         assert!(FirewallReceipt::load(&receipt_path)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn firewall_acquisition_checkpoints_preserve_identity_and_cannot_regress() -> Result<()> {
+        use crate::iptables::RoutingAcquisition::{BothSets, PrimarySet, Reserved};
+
+        let work = tempfile::tempdir()?;
+        let config_path = work.path().join("config.toml");
+        let receipt_path = work.path().join("firewall.json");
+        fs::write(&config_path, "targets = []")?;
+        let ownership = DaemonOwnership::acquire(&work.path().join("daemon.lock"))?;
+        let mut receipt = FirewallReceipt::new(&config_path, &crate::config::Settings::default())?;
+        receipt.publish(&receipt_path, &ownership)?;
+        let mut stale = receipt.clone();
+        receipt.record_acquisition(&receipt_path, PrimarySet, &ownership)?;
+        assert_eq!(FirewallReceipt::load(&receipt_path)?, Some(receipt.clone()));
+        let primary = fs::read(&receipt_path)?;
+        assert!(stale
+            .record_acquisition(&receipt_path, BothSets, &ownership)
+            .is_err());
+        assert!(receipt
+            .record_acquisition(&receipt_path, Reserved, &ownership)
+            .is_err());
+        assert_eq!(fs::read(&receipt_path)?, primary);
+
+        receipt.record_acquisition(&receipt_path, BothSets, &ownership)?;
+        let complete = fs::read(&receipt_path)?;
+        assert!(receipt
+            .record_acquisition(&receipt_path, PrimarySet, &ownership)
+            .is_err());
+        assert_eq!(fs::read(&receipt_path)?, complete);
+        assert_eq!(FirewallReceipt::load(&receipt_path)?, Some(receipt.clone()));
+
+        // A receipt written before checkpoints existed remains readable, but
+        // supplies no additional authority to delete partially acquired sets.
+        let mut legacy = serde_json::to_value(&receipt)?;
+        legacy.as_object_mut().unwrap().remove("acquisition");
+        fs::write(&receipt_path, serde_json::to_vec(&legacy)?)?;
+        let legacy = FirewallReceipt::load(&receipt_path)?.unwrap();
+        assert_eq!(legacy.acquisition, None);
+        assert_eq!(legacy.identity, receipt.identity);
         Ok(())
     }
 
