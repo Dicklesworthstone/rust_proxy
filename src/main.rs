@@ -5694,14 +5694,15 @@ fn commit_owned_routing_generation(
     ) {
         // A command timeout can arrive after swap committed. Inspect the
         // actual set before deciding whether this generation needs rollback.
-        let observed =
-            iptables::ipset_members(&config.settings.ipset_name).map_err(|inspection| {
-                RoutingCommitFatal(format!(
-                    "Cannot establish ipset publication state after {error}: {inspection}"
-                ))
-            })?;
+        let settings = &config.settings;
+        let members = iptables::owned_ipset_members(&settings.chain_name, &settings.ipset_name);
+        let observed = members.map_err(|inspection| {
+            RoutingCommitFatal(format!(
+                "Cannot establish owned ipset publication state after {error}: {inspection}"
+            ))
+        })?;
         if equivalent_route_entries(&observed, &entries) {
-            tracing::warn!(%error, "Routing swap committed; temporary-set cleanup failed");
+            tracing::warn!(%error, "Owned routing set contains the requested generation despite the sync error");
         } else {
             if !equivalent_route_entries(&observed, &targets.entries()) {
                 return Err(RoutingCommitFatal(format!(
@@ -6109,6 +6110,33 @@ mod tests {
                 assert_eq!(backend.members, targets.entries());
             });
         }
+    }
+
+    #[test]
+    fn routing_owner_rejects_lost_ownership_even_when_live_members_match() {
+        let (config, mut targets, mut upstreams) = owner_fixture();
+        let target_outcomes = vec![(
+            RouteSource::Domain("owner-target.invalid".into()),
+            Ok(targets.entries()),
+        )];
+        let upstream_outcomes = vec![(
+            RouteSource::Upstream("old.invalid".into()),
+            Ok(upstreams.entries()),
+        )];
+        ROUTING_BACKEND.with(|backend| backend.borrow_mut().chain_rules.clear());
+        let error = iptables::with_test_spawn(routing_backend, || {
+            commit_owned_routing_generation(
+                &config,
+                &mut targets,
+                &mut upstreams,
+                target_outcomes,
+                upstream_outcomes,
+                Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+            )
+        })
+        .unwrap_err();
+        assert!(error.is::<RoutingCommitFatal>(), "{error:#}");
+        assert!(format!("{error:#}").contains("no unique matching rust_proxy ownership marker"));
     }
 
     #[test]

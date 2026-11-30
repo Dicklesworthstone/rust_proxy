@@ -715,21 +715,16 @@ fn delete_chain_transaction(chain_name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn sync_ipset(chain_name: &str, ipset_name: &str, ips: &HashSet<String>) -> Result<()> {
+/// Inspect the live set only while the chain marker and both reserved IPv4
+/// sets still match this daemon's namespace. Recovery uses the same checks as
+/// publication so matching addresses in an unowned set cannot imply success.
+pub fn owned_ipset_members(chain_name: &str, ipset_name: &str) -> Result<HashSet<String>> {
     validate_chain_name(chain_name)?;
     validate_ipset_name(ipset_name)?;
     anyhow::ensure!(
         ipset_name.len() <= 27,
         "ipset_name exceeds 27 bytes; atomic swap reserves four bytes for its temporary name"
     );
-    // Fill our reserved scratch set and swap it atomically into the live name.
-    // Both sets remain owned throughout the daemon lifetime. A missing scratch
-    // set requires controlled startup recovery, never create-and-adopt here.
-    //
-    // Short-circuit: when the live set already holds exactly `ips`, skip all
-    // mutation work after checking the ownership marker and both reserved sets.
-    // Mirrors the refresh-detection semantics of e510d8d: compare actual
-    // entries, not just counts.
     require_owned_chain(chain_name, ipset_name)?;
     let snapshot = read_ipset(ipset_name)?
         .with_context(|| format!("Owned target ipset '{ipset_name}' is missing"))?;
@@ -739,6 +734,11 @@ pub fn sync_ipset(chain_name: &str, ipset_name: &str, ips: &HashSet<String>) -> 
     let snapshot = read_ipset(&temporary_name)?
         .with_context(|| format!("Owned temporary ipset '{temporary_name}' is missing"))?;
     require_owned_set_shape(&temporary_name, &snapshot)?;
+    Ok(live)
+}
+
+pub fn sync_ipset(chain_name: &str, ipset_name: &str, ips: &HashSet<String>) -> Result<()> {
+    let live = owned_ipset_members(chain_name, ipset_name)?;
     if live == *ips {
         return Ok(());
     }
