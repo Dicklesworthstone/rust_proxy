@@ -3199,7 +3199,7 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
     let connect_start = Instant::now();
     let connect_result = tokio::time::timeout(
         timeout,
-        TcpStream::connect((upstream.host.as_str(), upstream.port)),
+        proxy::connect_daemon_tcp(&upstream.host, upstream.port),
     )
     .await;
     let connect_duration = connect_start.elapsed();

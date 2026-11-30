@@ -1,6 +1,8 @@
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD as Base64;
 use base64::Engine as _;
+use futures::future::select_all;
+use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::io::AsRawFd;
 use std::pin::Pin;
@@ -36,18 +38,84 @@ pub fn set_daemon_socket_mark(mark: Option<u32>) {
 /// A required mark failure never falls back to an unmarked connection.
 pub async fn connect_daemon_tcp(host: &str, port: u16) -> Result<TcpStream> {
     let mark = DAEMON_SOCKET_MARK.load(Ordering::Relaxed);
-    if mark == 0 {
-        return TcpStream::connect((host, port)).await.map_err(Into::into);
+    let mut addresses = tokio::net::lookup_host((host, port)).await?;
+    let first = addresses
+        .next()
+        .context("Upstream resolved to no socket addresses")?;
+    let Some(second) = addresses.next() else {
+        return dial_address(first, mark).await;
+    };
+    let candidates = interleave_addresses(first, std::iter::once(second).chain(addresses));
+    connect_resolved(candidates, mark).await
+}
+
+async fn dial_address(address: SocketAddr, mark: u32) -> Result<TcpStream> {
+    if mark != 0 {
+        connect_with_mark(address, mark).await
+    } else {
+        TcpStream::connect(address).await.map_err(Into::into)
     }
-    let addresses = tokio::net::lookup_host((host, port)).await?;
-    let mut last_error = None;
-    for address in addresses {
-        match connect_with_mark(address, mark).await {
-            Ok(stream) => return Ok(stream),
-            Err(error) => last_error = Some(error),
+}
+
+// Honor the resolver's preferred family and its ordering within each family.
+// Give the other family the next attempt even when DNS grouped the records.
+fn interleave_addresses(
+    first: SocketAddr,
+    remaining: impl Iterator<Item = SocketAddr>,
+) -> VecDeque<SocketAddr> {
+    let (mut same, mut other): (VecDeque<_>, VecDeque<_>) =
+        remaining.partition(|address| address.is_ipv4() == first.is_ipv4());
+    let mut ordered = VecDeque::from([first]);
+    while let Some(address) = other.pop_front() {
+        ordered.push_back(address);
+        if let Some(address) = same.pop_front() {
+            ordered.push_back(address);
         }
     }
-    Err(last_error.unwrap_or_else(|| anyhow!("Upstream resolved to no socket addresses")))
+    ordered.append(&mut same);
+    ordered
+}
+
+// Leave pending SYNs alive while trying another address. The first TCP
+// success wins *before* any CONNECT, authentication, or application bytes
+// are sent. Dropping these futures closes losing sockets on success or on
+// cancellation by the caller's existing overall deadline.
+async fn connect_resolved(mut candidates: VecDeque<SocketAddr>, mark: u32) -> Result<TcpStream> {
+    const ADDRESS_DELAY: Duration = Duration::from_millis(250);
+    const MAX_PARALLEL_ADDRESSES: usize = 4;
+    let mut pending = VecDeque::with_capacity(MAX_PARALLEL_ADDRESSES);
+    let mut last_error = None;
+    let mut next_launch = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            biased;
+            (index, result) = async {
+                let (result, index, _) = select_all(&mut pending).await;
+                (index, result)
+            }, if !pending.is_empty() => {
+                pending.remove(index);
+                match result {
+                    Ok(stream) => return Ok(stream),
+                    Err(error) => {
+                        last_error = Some(error);
+                        next_launch = tokio::time::Instant::now();
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(next_launch), if !candidates.is_empty() => {
+                if let Some(address) = candidates.pop_front() {
+                    if pending.len() == MAX_PARALLEL_ADDRESSES {
+                        // A full window of silent sockets must not starve later
+                        // DNS answers. Retire the longest-running attempt.
+                        pending.pop_front();
+                    }
+                    pending.push_back(Box::pin(dial_address(address, mark)));
+                    next_launch = tokio::time::Instant::now() + ADDRESS_DELAY;
+                }
+            }
+            else => return Err(last_error.unwrap_or_else(|| anyhow!("Upstream resolved to no socket addresses"))),
+        }
+    }
 }
 
 /// Guard that tracks connection metrics with RAII pattern.
@@ -2228,8 +2296,9 @@ mod tests {
         assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
     }
 
-    #[tokio::test]
-    async fn full_tcp_accept_queue_expires_connect_before_the_os_timeout() {
+    // A saturated loopback listen queue gives a real pending connect without
+    // relying on DNS, external routes, or a particular firewall setup.
+    async fn saturated_listener() -> (socket2::Socket, Vec<TcpStream>, SocketAddr) {
         use socket2::{Domain, Protocol, Socket, Type};
         let listener = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
         listener
@@ -2237,8 +2306,7 @@ mod tests {
             .unwrap();
         listener.listen(1).unwrap();
         let addr = listener.local_addr().unwrap().as_socket().unwrap();
-        // Linux permits backlog + one completed handshake. Keep both pending
-        // without accepting: the next SYN has no application response deadline.
+        // Linux permits backlog + one completed handshake.
         let mut queued = Vec::new();
         for _ in 0..2 {
             queued.push(
@@ -2248,6 +2316,55 @@ mod tests {
                     .unwrap(),
             );
         }
+        (listener, queued, addr)
+    }
+
+    #[test]
+    fn upstream_address_order_preserves_resolver_preferences_within_each_family() {
+        let addresses: [SocketAddr; 5] = [
+            "[::1]:1",
+            "[::1]:2",
+            "[::1]:3",
+            "127.0.0.1:4",
+            "127.0.0.1:5",
+        ]
+        .map(|s| s.parse().unwrap());
+        assert_eq!(
+            interleave_addresses(addresses[0], addresses[1..].iter().copied()),
+            [
+                addresses[0],
+                addresses[3],
+                addresses[1],
+                addresses[4],
+                addresses[2]
+            ]
+        );
+        assert_eq!(
+            interleave_addresses(addresses[3], addresses[..3].iter().copied()),
+            [addresses[3], addresses[0], addresses[1], addresses[2]]
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_upstream_address_does_not_starve_a_working_address() -> Result<()> {
+        let (_full_listener, _queued, stalled) = saturated_listener().await;
+        let working = TcpListener::bind("127.0.0.1:0").await?;
+        // Every slot is stalled before the usable address gets a turn.
+        let candidates = [stalled, stalled, stalled, stalled, working.local_addr()?].into();
+        let mut client =
+            tokio::time::timeout(Duration::from_secs(4), connect_resolved(candidates, 0)).await??;
+        assert_eq!(client.peer_addr()?, working.local_addr()?);
+        client.write_all(b"working").await?;
+        let (mut server, _) = working.accept().await?;
+        let mut received = [0; 7];
+        server.read_exact(&mut received).await?;
+        assert_eq!(&received, b"working");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_tcp_accept_queue_expires_connect_before_the_os_timeout() {
+        let (_listener, _queued, addr) = saturated_listener().await;
         let config = single_proxy_config(addr);
         let upstream = UpstreamProxy::from_config(&config.proxies[0]).unwrap();
         let started = Instant::now();
@@ -2259,8 +2376,6 @@ mod tests {
         .expect("TCP connect must expire before the kernel's SYN retries");
         assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
         assert!(started.elapsed() >= Duration::from_secs(5));
-        drop(queued);
-        drop(listener);
     }
 
     #[test]
