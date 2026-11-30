@@ -251,8 +251,10 @@ impl ProcessIdentity {
         if fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim() != self.boot_id {
             return Ok(false);
         }
-        match process_start_ticks(self.pid) {
-            Ok(ticks) => Ok(ticks == self.start_ticks),
+        match process_status(self.pid) {
+            // Zombies have released their descriptors and ownership lock.
+            // Their unreaped PID is not a running daemon or reload target.
+            Ok((state, ticks)) => Ok(ticks == self.start_ticks && !matches!(state, 'Z' | 'X')),
             Err(error)
                 if error
                     .downcast_ref::<std::io::Error>()
@@ -266,17 +268,28 @@ impl ProcessIdentity {
 }
 
 fn process_start_ticks(pid: u32) -> Result<u64> {
+    Ok(process_status(pid)?.1)
+}
+
+fn process_status(pid: u32) -> Result<(char, u64)> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
     // comm may contain spaces and parentheses. Fields following its final ')'
     // begin at field3; starttime is field22, hence index19 in this suffix.
-    stat.rsplit_once(')')
+    let mut fields = stat
+        .rsplit_once(')')
         .context("Process stat has no command delimiter")?
         .1
-        .split_whitespace()
-        .nth(19)
+        .split_whitespace();
+    let state = fields
+        .next()
+        .and_then(|field| field.chars().next())
+        .context("Process stat has no process state")?;
+    let start_ticks = fields
+        .nth(18)
         .context("Process stat has no start time")?
         .parse()
-        .context("Invalid process start time")
+        .context("Invalid process start time")?;
+    Ok((state, start_ticks))
 }
 
 pub fn boot_time_nanos() -> Result<u64> {
@@ -1406,6 +1419,122 @@ pub const DEFAULT_PID_PATH: &str = "/run/rust_proxy.pid";
 /// The lock inode stays in place across restarts. Removing a locked file would
 /// let a second process lock a different inode and become a second owner.
 pub const DEFAULT_LOCK_PATH: &str = "/run/rust_proxy.lock";
+
+/// Written before the first firewall mutation and retained until cleanup
+/// succeeds. Unlike a live-status snapshot, this is an ownership record: a
+/// restart must recover these names even if the configuration has changed.
+pub const DEFAULT_FIREWALL_RECEIPT_PATH: &str = "/run/rust_proxy.firewall.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallReceipt {
+    pub schema_version: u32,
+    pub identity: ProcessIdentity,
+    pub config_path: PathBuf,
+    pub chain_name: String,
+    pub ipset_name: String,
+    pub listen_port: u16,
+}
+
+impl FirewallReceipt {
+    pub fn new(config_path: &Path, settings: &crate::config::Settings) -> Result<Self> {
+        let receipt = Self {
+            schema_version: 1,
+            identity: ProcessIdentity::current()?,
+            config_path: std::fs::canonicalize(config_path)
+                .context("Failed resolving firewall owner's configuration path")?,
+            chain_name: settings.chain_name.clone(),
+            ipset_name: settings.ipset_name.clone(),
+            listen_port: settings.listen_port,
+        };
+        receipt.validate()?;
+        Ok(receipt)
+    }
+
+    fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.schema_version == 1,
+            "Unsupported firewall ownership record version"
+        );
+        anyhow::ensure!(
+            self.identity.pid > 0
+                && self.identity.pid <= i32::MAX as u32
+                && self.identity.start_ticks > 0
+                && !self.identity.boot_id.is_empty()
+                && self.config_path.is_absolute()
+                && self.listen_port != 0,
+            "Invalid firewall ownership record"
+        );
+        crate::iptables::validate_chain_name(&self.chain_name)?;
+        crate::iptables::validate_ipset_name(&self.ipset_name)?;
+        Ok(())
+    }
+
+    pub fn owner_is_live(&self) -> Result<bool> {
+        self.identity.matches_live_process()
+    }
+
+    /// A receipt from another boot cannot establish ownership of this boot's
+    /// kernel objects. /run normally disappears on reboot, but copied records
+    /// must not authorize deletion of unrelated rules with the same names.
+    pub fn is_current_boot(&self) -> Result<bool> {
+        Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim()
+            == self.identity.boot_id)
+    }
+
+    pub fn load(path: &Path) -> Result<Option<Self>> {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("Failed reading firewall ownership record"),
+        };
+        let metadata = file.metadata()?;
+        // SAFETY: geteuid only reads the caller's kernel credentials. The
+        // production caller is root; tests use an equally private local path.
+        let owner = unsafe { libc::geteuid() };
+        anyhow::ensure!(
+            metadata.is_file() && metadata.uid() == owner && metadata.mode() & 0o022 == 0,
+            "Firewall ownership record must be a private regular file owned by the daemon user"
+        );
+        let mut bytes = Vec::new();
+        file.take(16 * 1024 + 1).read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() <= 16 * 1024,
+            "Firewall ownership record is too large"
+        );
+        let receipt: Self = serde_json::from_slice(&bytes)
+            .context("Invalid firewall ownership record; refusing to discard recovery evidence")?;
+        receipt.validate()?;
+        Ok(Some(receipt))
+    }
+
+    /// The caller must hold the process-lifetime ownership lock. Never replace
+    /// an earlier receipt: its resources must be recovered successfully first.
+    pub fn publish(&self, path: &Path, _ownership: &DaemonOwnership) -> Result<()> {
+        self.validate()?;
+        anyhow::ensure!(
+            Self::load(path)?.is_none(),
+            "Unrecovered firewall ownership record exists"
+        );
+        crate::util::atomic_write(path, &serde_json::to_vec_pretty(self)?)
+    }
+
+    pub fn remove(&self, path: &Path, _ownership: &DaemonOwnership) -> Result<()> {
+        if let Some(recorded) = Self::load(path)? {
+            anyhow::ensure!(
+                recorded == *self,
+                "Firewall ownership changed during cleanup"
+            );
+            fs::remove_file(path).context("Failed removing recovered firewall ownership record")?;
+        }
+        Ok(())
+    }
+}
 
 pub struct DaemonOwnership {
     _lock: fs::File,
@@ -2638,6 +2767,106 @@ mod tests {
         assert_eq!(entries, vec!["state.json"], "no temp files may linger");
         let loaded = State::load(&path).unwrap();
         assert!(loaded.proxies.contains_key("proxy-1"));
+    }
+
+    #[test]
+    fn firewall_receipt_preserves_identity_until_matching_cleanup() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let work = tempfile::tempdir()?.keep();
+        let config_path = work.join("config.toml");
+        let receipt_path = work.join("firewall.json");
+        fs::write(&config_path, "targets = []")?;
+        let ownership = DaemonOwnership::acquire(&work.join("daemon.lock"))?;
+        let receipt = FirewallReceipt::new(&config_path, &crate::config::Settings::default())?;
+        assert!(receipt.owner_is_live()?);
+        assert!(receipt.is_current_boot()?);
+        receipt.publish(&receipt_path, &ownership)?;
+        assert_eq!(FirewallReceipt::load(&receipt_path)?, Some(receipt.clone()));
+        assert_eq!(receipt_path.metadata()?.permissions().mode() & 0o777, 0o600);
+        let original = fs::read(&receipt_path)?;
+
+        let mut other = receipt.clone();
+        other.ipset_name = "different_routes".into();
+        assert!(other.publish(&receipt_path, &ownership).is_err());
+        assert!(other.remove(&receipt_path, &ownership).is_err());
+        assert_eq!(fs::read(&receipt_path)?, original);
+        receipt.remove(&receipt_path, &ownership)?;
+        assert!(FirewallReceipt::load(&receipt_path)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn firewall_receipt_rejects_unsafe_or_corrupt_recovery_evidence() -> Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let work = tempfile::tempdir()?.keep();
+        let config_path = work.join("config.toml");
+        let receipt_path = work.join("firewall.json");
+        fs::write(&config_path, "targets = []")?;
+        let ownership = DaemonOwnership::acquire(&work.join("daemon.lock"))?;
+        let receipt = FirewallReceipt::new(&config_path, &crate::config::Settings::default())?;
+        receipt.publish(&receipt_path, &ownership)?;
+        let original = fs::read(&receipt_path)?;
+
+        let link = work.join("receipt-link.json");
+        symlink(&receipt_path, &link)?;
+        assert!(FirewallReceipt::load(&link).is_err());
+        assert!(FirewallReceipt::load(&work).is_err());
+        fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o622))?;
+        assert!(FirewallReceipt::load(&receipt_path).is_err());
+        fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o600))?;
+
+        let mut unsupported = receipt.clone();
+        unsupported.schema_version += 1;
+        let mut builtin = receipt.clone();
+        builtin.chain_name = "OUTPUT".into();
+        for invalid in [
+            b"{ incomplete".to_vec(),
+            vec![b' '; 16 * 1024 + 1],
+            serde_json::to_vec(&unsupported)?,
+            serde_json::to_vec(&builtin)?,
+        ] {
+            fs::write(&receipt_path, &invalid)?;
+            assert!(FirewallReceipt::load(&receipt_path).is_err());
+            assert!(receipt.publish(&receipt_path, &ownership).is_err());
+            assert_eq!(fs::read(&receipt_path)?, invalid);
+        }
+        fs::write(&receipt_path, original)?;
+        assert_eq!(FirewallReceipt::load(&receipt_path)?, Some(receipt));
+        Ok(())
+    }
+
+    #[test]
+    fn unreaped_exited_owner_is_not_a_live_daemon() -> Result<()> {
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let outcome = (|| -> Result<()> {
+            let identity = ProcessIdentity {
+                pid: child.id(),
+                start_ticks: process_start_ticks(child.id())?,
+                boot_id: ProcessIdentity::current()?.boot_id,
+            };
+            assert!(identity.matches_live_process()?);
+            drop(child.stdin.take());
+            let started = std::time::Instant::now();
+            while !matches!(process_status(child.id())?.0, 'Z' | 'X') {
+                anyhow::ensure!(
+                    started.elapsed() < std::time::Duration::from_secs(3),
+                    "Child did not exit after its input closed"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!identity.matches_live_process()?);
+            Ok(())
+        })();
+        let _ = child.kill();
+        child.wait()?;
+        outcome
     }
 
     #[test]

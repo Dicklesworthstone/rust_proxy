@@ -370,6 +370,16 @@ impl std::fmt::Display for CommandFailure {
 }
 impl std::error::Error for CommandFailure {}
 
+#[cfg(test)]
+pub(crate) fn test_command_failure(program: &str, code: i32, stderr: &str) -> anyhow::Error {
+    CommandFailure {
+        program: program.into(),
+        code: Some(code),
+        stderr: stderr.into(),
+    }
+    .into()
+}
+
 fn is_missing(err: &anyhow::Error, program: &str, jump: bool) -> bool {
     let Some(failure) = err.downcast_ref::<CommandFailure>() else {
         return false;

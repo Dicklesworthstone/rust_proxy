@@ -1426,12 +1426,11 @@ fn cleanup_action(
     ipset_present: bool,
     temporary_ipset_present: bool,
 ) -> CleanupAction {
-    if let Some(pid) = pidfile_pid {
-        if is_alive(pid) {
-            return CleanupAction::RefuseLive(pid);
-        }
-    }
-    let stale_pid = pidfile_pid.filter(|pid| !is_alive(*pid));
+    let stale_pid = match state::decide_pidfile_action(pidfile_pid, is_alive) {
+        state::PidfileDecision::Start => None,
+        state::PidfileDecision::Refuse(pid) => return CleanupAction::RefuseLive(pid),
+        state::PidfileDecision::TakeOver(pid) => Some(pid),
+    };
     if chain_present || ipset_present || temporary_ipset_present || stale_pid.is_some() {
         CleanupAction::ClearStale {
             had_chain: chain_present,
@@ -1466,51 +1465,108 @@ fn reload_cmd(output: &OutputDispatcher) -> Result<()> {
 
 fn cleanup_stale_cmd(output: &OutputDispatcher) -> Result<()> {
     iptables::require_root()?;
-    let config = AppConfig::load()?;
     cleanup_stale_owned(
-        &config,
+        None,
         std::path::Path::new(state::DEFAULT_PID_PATH),
         std::path::Path::new(state::DEFAULT_LOCK_PATH),
+        std::path::Path::new(state::DEFAULT_FIREWALL_RECEIPT_PATH),
         output,
     )
 }
 
 fn cleanup_stale_owned(
-    config: &AppConfig,
+    config: Option<&AppConfig>,
     pid_path: &std::path::Path,
     lock_path: &std::path::Path,
+    receipt_path: &std::path::Path,
     output: &OutputDispatcher,
 ) -> Result<()> {
     // Hold the same process-lifetime lock as daemon startup before inspecting
     // any ownership or kernel state, through the final removal. A pidfile
     // check alone races a new daemon between its lock acquisition and write.
-    let _ownership = state::DaemonOwnership::acquire(lock_path)?;
+    let ownership = state::DaemonOwnership::acquire(lock_path)?;
+    cleanup_stale_locked(config, pid_path, receipt_path, &ownership, Some(output))
+}
+
+fn cleanup_stale_locked(
+    config: Option<&AppConfig>,
+    pid_path: &std::path::Path,
+    receipt_path: &std::path::Path,
+    ownership: &state::DaemonOwnership,
+    output: Option<&OutputDispatcher>,
+) -> Result<()> {
+    let receipt = state::FirewallReceipt::load(receipt_path)?;
+    // A crashed owner's config may have been renamed, deleted or made invalid.
+    // Its private receipt is sufficient for recovery; read a configuration
+    // only when upgrading a predecessor that did not publish a receipt.
+    let fallback_config = if receipt.is_none() && config.is_none() {
+        Some(AppConfig::load()?)
+    } else {
+        None
+    };
+    let config = config.or(fallback_config.as_ref());
     let pidfile_pid = state::read_pidfile(pid_path);
-    let snapshot = iptables::chain_snapshot(&config.settings.chain_name)?;
-    let had_ipset = iptables::ipset_present(&config.settings.ipset_name)?;
-    let had_temporary_ipset = config.settings.ipset_name.len() <= 27
-        && iptables::ipset_present(&format!("{}_tmp", config.settings.ipset_name))?;
+    let (chain_name, ipset_name, owner_pid, owner_alive, inspect_kernel) =
+        if let Some(receipt) = &receipt {
+            // A recycled PID does not turn a crashed predecessor into a live
+            // owner. Conversely, a receipt must not hide a disagreeing live
+            // legacy pidfile while an operator investigates ownership.
+            if let Some(pid) = pidfile_pid {
+                anyhow::ensure!(
+                    pid == receipt.identity.pid || !state::process_alive(pid),
+                    "Live pidfile disagrees with recorded firewall ownership; refusing cleanup"
+                );
+            }
+            (
+                receipt.chain_name.as_str(),
+                receipt.ipset_name.as_str(),
+                Some(receipt.identity.pid),
+                receipt.owner_is_live()?,
+                receipt.is_current_boot()?,
+            )
+        } else {
+            // Upgrade recovery for older daemons, which recorded only a PID.
+            // Their configured names are the only available ownership evidence.
+            let config = config.context("No firewall ownership record or configuration")?;
+            (
+                config.settings.chain_name.as_str(),
+                config.settings.ipset_name.as_str(),
+                pidfile_pid,
+                pidfile_pid.is_some_and(state::process_alive),
+                true,
+            )
+        };
+    let emit = |value: serde_json::Value| {
+        if let Some(output) = output {
+            output.print_json(&value);
+        }
+    };
+    if let Some(pid) = owner_pid.filter(|_| owner_alive) {
+        emit(serde_json::json!({
+            "cleared": false,
+            "live_daemon_pid": pid,
+            "stale_pid_removed": null,
+        }));
+        bail!("Daemon is alive (pid {pid}); refusing to clear state it owns.");
+    }
+    let had_chain = inspect_kernel && iptables::chain_snapshot(chain_name)?.present;
+    let had_ipset = inspect_kernel && iptables::ipset_present(ipset_name)?;
+    let had_temporary_ipset = inspect_kernel
+        && ipset_name.len() <= 27
+        && iptables::ipset_present(&format!("{ipset_name}_tmp"))?;
 
     match cleanup_action(
-        pidfile_pid,
-        state::process_alive,
-        snapshot.present,
+        owner_pid,
+        |_| owner_alive,
+        had_chain,
         had_ipset,
         had_temporary_ipset,
     ) {
         CleanupAction::RefuseLive(pid) => {
-            output.print_json(&serde_json::json!({
-                "cleared": false,
-                "live_daemon_pid": pid,
-                "had_chain": snapshot.present,
-                "had_ipset": had_ipset,
-                "had_temporary_ipset": had_temporary_ipset,
-                "stale_pid_removed": null,
-            }));
             bail!("Daemon is alive (pid {pid}); refusing to clear state it owns.");
         }
         CleanupAction::NothingStale => {
-            output.print_json(&serde_json::json!({
+            emit(serde_json::json!({
                 "cleared": false,
                 "live_daemon_pid": null,
                 "had_chain": false,
@@ -1524,21 +1580,32 @@ fn cleanup_stale_owned(
             had_chain,
             had_ipset,
             had_temporary_ipset,
-            stale_pid,
+            stale_pid: _,
         } => {
             if had_chain || had_ipset || had_temporary_ipset {
-                iptables::clear_rules(&config.settings.chain_name, &config.settings.ipset_name)?;
+                iptables::clear_rules(chain_name, ipset_name)?;
             }
-            if stale_pid.is_some() {
+            // Keep the receipt and PID intact after any failed kernel cleanup.
+            // A later retry must still know the old names, including when the
+            // operator has selected an entirely different configuration file.
+            if let Some(receipt) = &receipt {
+                receipt.remove(receipt_path, ownership)?;
+            }
+            if pidfile_pid.is_some() {
                 state::remove_pidfile(pid_path)?;
             }
-            output.print_json(&serde_json::json!({
+            tracing::info!(chain_name, ipset_name, "Recovered stale firewall ownership");
+            emit(serde_json::json!({
                 "cleared": true,
                 "live_daemon_pid": null,
                 "had_chain": had_chain,
                 "had_ipset": had_ipset,
                 "had_temporary_ipset": had_temporary_ipset,
-                "stale_pid_removed": stale_pid,
+                "stale_pid_removed": pidfile_pid,
+                "chain_name": chain_name,
+                "ipset_name": ipset_name,
+                "ownership_source": if receipt.is_some() { "receipt" } else { "configuration" },
+                "previous_boot": !inspect_kernel,
             }));
             Ok(())
         }
@@ -4391,33 +4458,31 @@ async fn publish_live_runtime(
 /// Resources acquired by this daemon only. Kept outside spawned tasks so an
 /// early startup error also rolls back while the exclusive owner lock is held.
 struct DaemonResources {
-    _ownership: Option<state::DaemonOwnership>,
-    chain_name: String,
-    ipset_name: String,
-    firewall_started: bool,
+    ownership: Option<state::DaemonOwnership>,
+    firewall: Option<state::FirewallReceipt>,
+    receipt_path: PathBuf,
+    pid_path: PathBuf,
     pid_written: bool,
 }
 
 impl DaemonResources {
     fn cleanup(&mut self) -> Result<()> {
-        let result = if self.firewall_started {
-            self.firewall_started = false;
-            iptables::clear_rules(&self.chain_name, &self.ipset_name)
-        } else {
-            Ok(())
-        };
-        let pid_result = if self.pid_written {
-            self.pid_written = false;
-            let path = std::path::Path::new(state::DEFAULT_PID_PATH);
-            if state::read_pidfile(path) == Some(std::process::id()) {
-                state::remove_pidfile(path)
-            } else {
-                Ok(())
-            }
-        } else {
-            Ok(())
-        };
-        result.and(pid_result)
+        // Consume the in-memory attempt so Drop does not repeat a failed,
+        // potentially slow cleanup. Its on-disk receipt survives every error
+        // until a later owner successfully removes the recorded resources.
+        let pid_written = std::mem::take(&mut self.pid_written);
+        if let Some(receipt) = self.firewall.take() {
+            iptables::clear_rules(&receipt.chain_name, &receipt.ipset_name)?;
+            let ownership = self
+                .ownership
+                .as_ref()
+                .context("Missing firewall ownership lock")?;
+            receipt.remove(&self.receipt_path, ownership)?;
+        }
+        if pid_written && state::read_pidfile(&self.pid_path) == Some(std::process::id()) {
+            state::remove_pidfile(&self.pid_path)?;
+        }
+        Ok(())
     }
 }
 
@@ -4465,37 +4530,32 @@ async fn run_daemon() -> Result<()> {
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut resources = DaemonResources {
-        _ownership: if test_mode {
+        ownership: if test_mode {
             None
         } else {
             Some(state::DaemonOwnership::acquire(std::path::Path::new(
                 state::DEFAULT_LOCK_PATH,
             ))?)
         },
-        chain_name: config.settings.chain_name.clone(),
-        ipset_name: config.settings.ipset_name.clone(),
-        firewall_started: false,
+        firewall: None,
+        receipt_path: PathBuf::from(state::DEFAULT_FIREWALL_RECEIPT_PATH),
+        pid_path: PathBuf::from(state::DEFAULT_PID_PATH),
         pid_written: false,
     };
     if !test_mode {
-        // Single-daemon guarantee + crash detection: a pidfile holding a
-        // live pid means another daemon owns the firewall rules; a dead one
-        // means a predecessor crashed and likely left stale state behind.
-        let pid_path = std::path::PathBuf::from(state::DEFAULT_PID_PATH);
-        match state::decide_pidfile_action(state::read_pidfile(&pid_path), state::process_alive) {
-            state::PidfileDecision::Refuse(pid) => bail!(
-                "Another rust_proxy daemon appears to be running (pid {pid}, \
-                 per {}). If that process is really gone, run \
-                 `sudo rust_proxy cleanup-stale` and retry.",
-                pid_path.display()
-            ),
-            state::PidfileDecision::TakeOver(pid) => tracing::warn!(
-                stale_pid = pid,
-                "Previous daemon exited ungracefully (stale pidfile); \
-                 taking over and rebuilding firewall state"
-            ),
-            state::PidfileDecision::Start => {}
-        }
+        // Recover the predecessor's actual names before DNS/provider HTTP
+        // work or listener admission. Otherwise old REDIRECTs can blackhole
+        // startup requests, or survive a restart with newly configured names.
+        cleanup_stale_locked(
+            Some(&config),
+            &resources.pid_path,
+            &resources.receipt_path,
+            resources
+                .ownership
+                .as_ref()
+                .context("Missing daemon ownership lock")?,
+            None,
+        )?;
     }
 
     // Initialize metrics registry (safe to call even if already initialized)
@@ -4593,12 +4653,17 @@ async fn run_daemon() -> Result<()> {
     if test_mode {
         tracing::info!("test mode: skipping firewall mutations (ipset/iptables)");
     } else {
-        state::write_pidfile(
-            std::path::Path::new(state::DEFAULT_PID_PATH),
-            std::process::id(),
-        )?;
+        state::write_pidfile(&resources.pid_path, std::process::id())?;
         resources.pid_written = true;
-        resources.firewall_started = true;
+        let receipt = state::FirewallReceipt::new(&watch_config_path, &config.settings)?;
+        receipt.publish(
+            &resources.receipt_path,
+            resources
+                .ownership
+                .as_ref()
+                .context("Missing daemon ownership lock")?,
+        )?;
+        resources.firewall = Some(receipt);
         iptables::ensure_ipset(&config.settings.ipset_name)?;
 
         let outcomes = tokio::select! {
@@ -4607,20 +4672,6 @@ async fn run_daemon() -> Result<()> {
             _ = sigterm.recv() => return resources.cleanup(),
         };
         commit_target_outcomes(&config, &mut target_inventory, outcomes)?;
-
-        // Staleness surfacing: rules surviving from a previous run mean the
-        // last exit was ungraceful (the pidfile guard above has already told
-        // us whether a live daemon could own them). apply_rules flushes and
-        // rebuilds the chain regardless; this log explains any pre-start
-        // blackholing operators observed.
-        let stale_snapshot = iptables::chain_snapshot(&config.settings.chain_name)?;
-        if stale_snapshot.present {
-            tracing::warn!(
-                redirect_ports = ?stale_snapshot.redirect_ports,
-                "Found existing chain from a previous run (crash leftover \
-                 unless another daemon is live); flushing and rebuilding"
-            );
-        }
 
         // Self-exemption: without it the daemon's own direct connections
         // (Direct degradation policy) are REDIRECTed back into this listener
@@ -6493,6 +6544,7 @@ mod tests {
         let work = tempfile::tempdir()?.keep();
         let lock_path = work.join("daemon.lock");
         let pid_path = work.join("daemon.pid");
+        let receipt_path = work.join("firewall.json");
         let config = AppConfig::default();
         let output = OutputDispatcher::from_flags(true, false, None);
         CLEANUP_LOCK_PATH.with(|path| *path.borrow_mut() = lock_path.clone());
@@ -6500,14 +6552,14 @@ mod tests {
 
         let starting_daemon = state::DaemonOwnership::acquire(&lock_path)?;
         let refused = iptables::with_test_spawn(cleanup_owned_backend, || {
-            cleanup_stale_owned(&config, &pid_path, &lock_path, &output)
+            cleanup_stale_owned(Some(&config), &pid_path, &lock_path, &receipt_path, &output)
         });
         assert!(refused.is_err());
         CLEANUP_COMMANDS.with(|commands| assert!(commands.borrow().is_empty()));
         drop(starting_daemon);
 
         let failed = iptables::with_test_spawn(cleanup_owned_backend, || {
-            cleanup_stale_owned(&config, &pid_path, &lock_path, &output)
+            cleanup_stale_owned(Some(&config), &pid_path, &lock_path, &receipt_path, &output)
         });
         assert!(failed
             .unwrap_err()
@@ -6525,6 +6577,266 @@ mod tests {
         });
         assert!(!pid_path.exists());
         assert!(state::DaemonOwnership::acquire(&lock_path).is_ok());
+        Ok(())
+    }
+
+    thread_local! {
+        static CLEANUP_FAIL_DESTROY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static CLEANUP_JUMP_PRESENT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    }
+
+    struct CleanupReceiptFixture {
+        lock_path: PathBuf,
+        pid_path: PathBuf,
+        receipt_path: PathBuf,
+        receipt: state::FirewallReceipt,
+    }
+
+    impl CleanupReceiptFixture {
+        fn new() -> Result<Self> {
+            let work = tempfile::tempdir()?.keep();
+            let config_path = work.join("config.toml");
+            let config = AppConfig {
+                settings: Settings {
+                    chain_name: "RECORDED_CHAIN".into(),
+                    ipset_name: "recorded_targets".into(),
+                    ..Settings::default()
+                },
+                ..AppConfig::default()
+            };
+            std::fs::write(&config_path, toml::to_string(&config)?)?;
+            Ok(Self {
+                lock_path: work.join("daemon.lock"),
+                pid_path: work.join("daemon.pid"),
+                receipt_path: work.join("firewall.json"),
+                receipt: state::FirewallReceipt::new(&config_path, &config.settings)?,
+            })
+        }
+
+        fn publish(&self, write_pid: bool) -> Result<()> {
+            let ownership = state::DaemonOwnership::acquire(&self.lock_path)?;
+            self.receipt.publish(&self.receipt_path, &ownership)?;
+            if write_pid {
+                state::write_pidfile(&self.pid_path, self.receipt.identity.pid)?;
+            }
+            Ok(())
+        }
+
+        fn prepare_backend(&self, fail_destroy: bool) {
+            CLEANUP_LOCK_PATH.with(|path| *path.borrow_mut() = self.lock_path.clone());
+            CLEANUP_COMMANDS.with(|commands| commands.borrow_mut().clear());
+            CLEANUP_FAIL_DESTROY.with(|fail| fail.set(fail_destroy));
+            CLEANUP_JUMP_PRESENT.with(|present| present.set(true));
+        }
+
+        fn cleanup(&self, config: Option<&AppConfig>) -> Result<()> {
+            let output = OutputDispatcher::from_flags(true, false, None);
+            iptables::with_test_spawn(receipt_cleanup_backend, || {
+                cleanup_stale_owned(
+                    config,
+                    &self.pid_path,
+                    &self.lock_path,
+                    &self.receipt_path,
+                    &output,
+                )
+            })
+        }
+    }
+
+    fn receipt_cleanup_backend(program: &str, args: &[&str], _: Option<&str>) -> Result<String> {
+        CLEANUP_LOCK_PATH.with(|path| {
+            assert!(
+                state::DaemonOwnership::acquire(&path.borrow()).is_err(),
+                "a competing daemon acquired ownership during receipt recovery"
+            );
+        });
+        CLEANUP_COMMANDS.with(|commands| {
+            commands.borrow_mut().push((
+                program.into(),
+                args.iter().map(|value| (*value).into()).collect(),
+            ));
+        });
+        match (program, args) {
+            ("iptables", ["-t", "nat", "-S", chain]) => Ok(format!("-N {chain}")),
+            ("iptables", ["-t", "nat", "-D", "OUTPUT", "-j", _]) => {
+                if CLEANUP_JUMP_PRESENT.with(|present| present.replace(false)) {
+                    Ok(String::new())
+                } else {
+                    Err(iptables::test_command_failure(
+                        "iptables",
+                        1,
+                        "Bad rule (does a matching rule exist in that chain?)",
+                    ))
+                }
+            }
+            ("iptables", ["-t", "nat", "-F" | "-X", _]) => Ok(String::new()),
+            ("ipset", ["list", name]) => Ok(format!("Name: {name}")),
+            ("ipset", ["destroy", _]) => {
+                if CLEANUP_FAIL_DESTROY.with(|fail| fail.get()) {
+                    bail!("controlled ipset destruction failure");
+                }
+                Ok(String::new())
+            }
+            _ => bail!("unexpected recovery command: {program} {args:?}"),
+        }
+    }
+
+    fn cleanup_ran(program: &str, args: &[&str]) -> bool {
+        CLEANUP_COMMANDS.with(|commands| {
+            commands.borrow().contains(&(
+                program.into(),
+                args.iter().map(|value| (*value).into()).collect(),
+            ))
+        })
+    }
+
+    #[test]
+    fn stale_receipt_recovers_recorded_names_after_config_edit_and_pid_reuse() -> Result<()> {
+        let mut fixture = CleanupReceiptFixture::new()?;
+        // This PID is genuinely alive, but the recorded start time belongs to
+        // a different incarnation. Recovery must not trust kill(pid, 0) alone.
+        fixture.receipt.identity.start_ticks += 1;
+        fixture.publish(true)?;
+        let requested = AppConfig {
+            settings: Settings {
+                chain_name: "NEW_CHAIN".into(),
+                ipset_name: "new_targets".into(),
+                ..Settings::default()
+            },
+            ..AppConfig::default()
+        };
+        std::fs::write(&fixture.receipt.config_path, toml::to_string(&requested)?)?;
+        fixture.prepare_backend(false);
+
+        fixture.cleanup(Some(&requested))?;
+
+        for operation in ["-S", "-F", "-X"] {
+            assert!(cleanup_ran(
+                "iptables",
+                &["-t", "nat", operation, "RECORDED_CHAIN"]
+            ));
+        }
+        assert!(cleanup_ran(
+            "iptables",
+            &["-t", "nat", "-D", "OUTPUT", "-j", "RECORDED_CHAIN"]
+        ));
+        for name in ["recorded_targets", "recorded_targets_tmp"] {
+            assert!(cleanup_ran("ipset", &["list", name]));
+            assert!(cleanup_ran("ipset", &["destroy", name]));
+        }
+        CLEANUP_COMMANDS.with(|commands| {
+            for (_, args) in commands.borrow().iter() {
+                assert!(!args.iter().any(|arg| {
+                    arg == "NEW_CHAIN" || arg == "new_targets" || arg == "new_targets_tmp"
+                }));
+            }
+        });
+        assert!(!fixture.receipt_path.exists());
+        assert!(!fixture.pid_path.exists());
+        assert!(state::process_alive(std::process::id()));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_receipt_cleanup_preserves_evidence_until_a_successful_retry() -> Result<()> {
+        let mut fixture = CleanupReceiptFixture::new()?;
+        fixture.receipt.identity.start_ticks += 1;
+        fixture.publish(true)?;
+        let original_receipt = std::fs::read(&fixture.receipt_path)?;
+        fixture.prepare_backend(true);
+
+        let error = fixture.cleanup(None).unwrap_err();
+        assert!(error.to_string().contains("controlled ipset destruction failure"));
+        assert_eq!(std::fs::read(&fixture.receipt_path)?, original_receipt);
+        assert_eq!(
+            state::read_pidfile(&fixture.pid_path),
+            Some(fixture.receipt.identity.pid)
+        );
+        assert!(state::DaemonOwnership::acquire(&fixture.lock_path).is_ok());
+
+        CLEANUP_FAIL_DESTROY.with(|fail| fail.set(false));
+        fixture.cleanup(None)?;
+        assert!(!fixture.receipt_path.exists());
+        assert!(!fixture.pid_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn live_receipt_without_pidfile_refuses_before_any_kernel_probe() -> Result<()> {
+        let fixture = CleanupReceiptFixture::new()?;
+        fixture.publish(false)?;
+        fixture.prepare_backend(false);
+
+        assert!(fixture.cleanup(None).is_err());
+        CLEANUP_COMMANDS.with(|commands| assert!(commands.borrow().is_empty()));
+        assert_eq!(
+            state::FirewallReceipt::load(&fixture.receipt_path)?,
+            Some(fixture.receipt)
+        );
+        assert!(!fixture.pid_path.exists());
+        assert!(state::DaemonOwnership::acquire(&fixture.lock_path).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn previous_boot_receipt_never_inspects_or_deletes_current_kernel_objects() -> Result<()> {
+        let mut fixture = CleanupReceiptFixture::new()?;
+        fixture.receipt.identity.boot_id = "prior-boot".into();
+        fixture.publish(true)?;
+        fixture.prepare_backend(false);
+
+        fixture.cleanup(None)?;
+
+        CLEANUP_COMMANDS.with(|commands| assert!(commands.borrow().is_empty()));
+        assert!(!fixture.receipt_path.exists());
+        assert!(!fixture.pid_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_recovery_does_not_require_its_original_configuration_to_parse() -> Result<()> {
+        let mut fixture = CleanupReceiptFixture::new()?;
+        fixture.receipt.identity.start_ticks += 1;
+        fixture.publish(true)?;
+        std::fs::write(&fixture.receipt.config_path, "[settings\ninvalid =")?;
+        fixture.prepare_backend(false);
+
+        fixture.cleanup(None)?;
+
+        assert!(cleanup_ran("ipset", &["destroy", "recorded_targets"]));
+        assert!(!fixture.receipt_path.exists());
+        assert!(!fixture.pid_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn startup_resource_drop_keeps_receipt_and_pid_when_firewall_cleanup_fails() -> Result<()> {
+        for fail in [true, false] {
+            let fixture = CleanupReceiptFixture::new()?;
+            fixture.publish(true)?;
+            fixture.prepare_backend(fail);
+            let ownership = state::DaemonOwnership::acquire(&fixture.lock_path)?;
+
+            iptables::with_test_spawn(receipt_cleanup_backend, || {
+                drop(DaemonResources {
+                    ownership: Some(ownership),
+                    firewall: Some(fixture.receipt.clone()),
+                    receipt_path: fixture.receipt_path.clone(),
+                    pid_path: fixture.pid_path.clone(),
+                    pid_written: true,
+                });
+            });
+
+            assert_eq!(
+                state::FirewallReceipt::load(&fixture.receipt_path)?,
+                fail.then(|| fixture.receipt.clone())
+            );
+            assert_eq!(
+                state::read_pidfile(&fixture.pid_path),
+                fail.then_some(std::process::id())
+            );
+            assert!(state::DaemonOwnership::acquire(&fixture.lock_path).is_ok());
+        }
         Ok(())
     }
 }

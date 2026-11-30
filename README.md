@@ -309,6 +309,19 @@ ipsets are also removed, even if the chain is already absent. Removal failures
 are reported instead of claiming success. Invoked automatically by the systemd
 unit's `ExecStartPre`; safe to run manually.
 
+Before its first firewall mutation, the daemon records its chain, ipset, listener
+port, configuration path, and process/boot identity in
+`/run/rust_proxy.firewall.json`. Startup and `cleanup-stale` recover those recorded
+resources even after the configuration's names or path change. A valid record
+also permits cleanup when the configuration is missing or invalid. Failed
+removal keeps the record and pidfile for a later retry. Reused PIDs and unreaped
+exited processes do not count as live owners; a record from a previous boot
+does not authorize changing the current boot's kernel objects.
+
+Older daemons without an ownership record still require their original
+configuration for recovery. Startup removes stale redirects before DNS and
+provider-feed requests, so those requests cannot be trapped by the old listener.
+
 ```bash
 sudo rust_proxy cleanup-stale
 ```
@@ -601,7 +614,8 @@ sudo systemctl stop rust_proxy
 - The systemd service runs as root (required for iptables/ipset)
 - The installer records the selected config and state paths. The bundled example unit uses `/root/.config/rust_proxy/config.toml` and `/root/.local/state/rust_proxy/state.json`.
 - Proxy credentials can be set in `/etc/rust_proxy.env`
-- Hardened units allow writes to `/run` for the daemon pidfile and ownership lock. Firewall commands use the shared host lock at `/run/xtables.lock`.
+- Hardened units allow writes to `/run` for the daemon pidfile, ownership lock, and firewall recovery record. Firewall commands use the shared host lock at `/run/xtables.lock`.
+- The hardened service retains `CAP_DAC_OVERRIDE` to access private operator config/state paths and `CAP_CHOWN` to preserve their ownership on replacement. Files are populated and chmodded before ownership transfer; `CAP_FOWNER` is not required.
 - The installed unit asks systemd to restart a failed daemon after five seconds.
 
 ## Architecture
@@ -715,6 +729,10 @@ explicit credentials and must be protected appropriately.
 
 Upstream proxy transport supports HTTP only (`http://host:port`, with optional
 userinfo). HTTPS upstream URLs are rejected before daemon activation.
+
+Each TCP connection attempt has a five-second deadline. Timeouts and socket
+errors follow the configured retry/backoff policy, within the same ten-second
+overall CONNECT establishment deadline. Retries cannot extend that total budget.
 
 Health checks use the same authenticated, bounded CONNECT parser as forwarding.
 `407` means the proxy is unusable with the configured credentials. A `GET http://...`
