@@ -281,7 +281,10 @@ The response confirms `signal_sent`; inspect `status` for the actual reload
 result. Explicit CLI reload requires Linux pidfd support (Linux 5.3 or newer).
 
 The daemon also watches the configuration file, including atomic replacement
-by an editor. Valid changes apply without restarting the process or dropping
+by an editor or CLI command. Symlinked configurations are watched at both the
+configured path and the resolved target, including targets in other directories;
+retargeting the link updates the watches automatically. Valid changes apply
+without restarting the process or dropping
 existing tunnels. New tunnels use the applied configuration. Invalid files or
 failed routing updates produce a warning and preserve the last good state.
 

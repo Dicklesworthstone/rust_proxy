@@ -4463,7 +4463,9 @@ async fn publish_live_runtime(
     let snapshot = runtime
         .capture_live_snapshot(
             identity.clone(),
-            config_path.to_owned(),
+            // Follow the configured alias just as status/reload readers do.
+            // Freezing its startup target makes a live retarget look foreign.
+            util::publication_path(config_path)?,
             state,
             balancer.get_stats(),
             test_mode,
@@ -4779,7 +4781,7 @@ async fn run_daemon() -> Result<()> {
         )
         .await;
     let identity = state::ProcessIdentity::current()?;
-    let observation_config_path = util::publication_path(&watch_config_path)?;
+    let observation_config_path = watch_config_path.clone();
     let flush_task = state.clone().start_flush_loop(Duration::from_secs(5));
     let (reload_requests, reload_rx) = tokio::sync::mpsc::channel(1);
     let mut routing_task = tokio::spawn(routing_owner_loop(
@@ -6675,7 +6677,7 @@ mod tests {
         let lock_path = work.path().join("daemon.lock");
         let pid_path = work.path().join("daemon.pid");
         let receipt_path = work.path().join("firewall.json");
-        state::write_pidfile(&pid_path, u32::MAX)?;
+        state::write_pidfile(&pid_path, i32::MAX as u32)?;
         let original_pidfile = std::fs::read(&pid_path)?;
         CLEANUP_COMMANDS.with(|commands| commands.borrow_mut().clear());
         let result = iptables::with_test_spawn(foreign_firewall_backend, || {

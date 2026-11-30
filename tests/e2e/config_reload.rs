@@ -1209,6 +1209,154 @@ async fn config_edit_swaps_proxy_set_without_restart() -> Result<()> {
     Ok(())
 }
 
+/// CLI publication preserves a configured symlink and atomically replaces its
+/// external target. Watching only the alias directory leaves the old proxy live
+/// for an hour in this seam, far beyond the unchanged watcher acceptance budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_activation_through_symlink_reloads_external_target_without_restart() -> Result<()> {
+    use std::os::unix::fs::{symlink, MetadataExt};
+
+    require_non_root();
+    let mock_a = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let mock_b = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let listen_port = free_listen_port();
+    let home = write_test_config(mock_a.port, listen_port, "mock-a")?;
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&home.config_path)?)?;
+    // Both endpoints remain eligible. Higher-priority B cannot explain a
+    // successful switch away from or back to the explicitly selected A.
+    reload_fields_add_proxy(&mut config, "mock-b", mock_b.port, 0)?;
+    std::fs::write(&home.config_path, toml::to_string(&config)?)?;
+    let managed = home.temp.path().join("operator-config");
+    std::fs::create_dir(&managed)?;
+    let target = managed.join("production.toml");
+    std::fs::rename(&home.config_path, &target)?;
+    symlink(&target, &home.config_path)?;
+    let alias_inode = std::fs::symlink_metadata(&home.config_path)?.ino();
+    let state_dir = home.temp.path().join(".state/rust_proxy");
+    let log = home.temp.path().join("symlink-daemon.stderr.log");
+    let mut child = ChildGuard(spawn_daemon(&home, &log)?);
+    let pid = child.0.id();
+    let addr = ([127, 0, 0, 1], listen_port).into();
+    wait_for_listener(addr, &home, &mut child).await?;
+    let mut observed = reload_fields_wait(&home, &mut child, |_| true).await?;
+    reload_fields_traffic(addr, &[(&mock_a, 2), (&mock_b, 0)], "symlink baseline").await?;
+
+    // This existing tunnel must keep carrying bytes through A throughout the
+    // reloads; only newly admitted connections adopt the new preference.
+    let mut retained = TcpStream::connect(addr).await?;
+    retained.write_all(PAYLOAD).await?;
+    let mut echoed = vec![0; PAYLOAD.len()];
+    tokio::time::timeout(Duration::from_secs(3), retained.read_exact(&mut echoed)).await??;
+    assert_eq!(echoed, PAYLOAD);
+
+    for active in ["mock-b", "mock-a", "mock-b"] {
+        let previous_generation = reload_fields_generation(&observed)?;
+        let previous_inode = std::fs::metadata(&target)?.ino();
+        let output = Command::new(env!("CARGO_BIN_EXE_rust_proxy"))
+            .args(["activate", active])
+            .env("RUST_PROXY_CONFIG", &home.config_path)
+            .env("RUST_PROXY_STATE_DIR", &state_dir)
+            .env_remove("RUST_PROXY_OUTPUT_FORMAT")
+            .env_remove("TOON_DEFAULT_FORMAT")
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "CLI activation through symlink failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_ne!(std::fs::metadata(&target)?.ino(), previous_inode);
+        let alias = std::fs::symlink_metadata(&home.config_path)?;
+        assert!(alias.file_type().is_symlink());
+        assert_eq!(alias.ino(), alias_inode);
+        assert_eq!(std::fs::read_link(&home.config_path)?, target);
+        observed = reload_fields_wait(&home, &mut child, |status| {
+            reload_fields_generation(status).is_ok_and(|next| next > previous_generation)
+                && status["daemon"]["snapshot"]["applied"]["config"]["active_proxy"] == active
+        })
+        .await
+        .with_context(|| format!("symlink activation did not reload: {}", read_stderr(&log)))?;
+        let (a, b) = if active == "mock-a" { (3, 0) } else { (0, 3) };
+        reload_fields_traffic(addr, &[(&mock_a, a), (&mock_b, b)], active).await?;
+        retained.write_all(PAYLOAD).await?;
+        tokio::time::timeout(Duration::from_secs(3), retained.read_exact(&mut echoed)).await??;
+        assert_eq!(echoed, PAYLOAD);
+        assert_alive(&mut child.0, "CLI activation through symlink");
+        assert_eq!(child.0.id(), pid);
+    }
+    let stderr = read_stderr(&log);
+    assert_eq!(stderr.matches("transparent proxy listening on").count(), 1);
+    assert!(!stderr.contains("SIGHUP received"));
+
+    // Retarget the configured alias after startup. Its new target already
+    // contains the next generation before any watch is registered there.
+    // Runtime identity must follow that same configured alias as well.
+    let next_directory = home.temp.path().join("next-operator-config");
+    std::fs::create_dir(&next_directory)?;
+    let next_target = next_directory.join("production.toml");
+    std::fs::write(&next_target, toml::to_string(&config)?)?;
+    let replacement_alias = home.config_path.with_file_name("next-config-link");
+    symlink(&next_target, &replacement_alias)?;
+    let previous_generation = reload_fields_generation(&observed)?;
+    std::fs::rename(replacement_alias, &home.config_path)?;
+    observed = reload_fields_wait(&home, &mut child, |status| {
+        reload_fields_generation(status).is_ok_and(|next| next > previous_generation)
+            && status["daemon"]["snapshot"]["applied"]["config"]["active_proxy"] == "mock-a"
+    })
+    .await
+    .with_context(|| format!("retargeted symlink did not reload: {}", read_stderr(&log)))?;
+    assert_eq!(
+        observed["daemon"]["snapshot"]["config_path"],
+        next_target.to_string_lossy().as_ref()
+    );
+    reload_fields_traffic(addr, &[(&mock_a, 3), (&mock_b, 0)], "retargeted alias").await?;
+    assert!(std::fs::symlink_metadata(&home.config_path)?
+        .file_type()
+        .is_symlink());
+    assert_eq!(std::fs::read_link(&home.config_path)?, next_target);
+    assert!(!read_stderr(&log).contains("SIGHUP received"));
+
+    // The explicit reload command must still recognize the same live daemon
+    // after the target path changes. This signal is sent only after the
+    // watcher-driven switch and traffic have independently succeeded.
+    let previous_generation = reload_fields_generation(&observed)?;
+    let reload = Command::new(env!("CARGO_BIN_EXE_rust_proxy"))
+        .arg("reload")
+        .env("RUST_PROXY_CONFIG", &home.config_path)
+        .env("RUST_PROXY_STATE_DIR", &state_dir)
+        .env_remove("RUST_PROXY_OUTPUT_FORMAT")
+        .env_remove("TOON_DEFAULT_FORMAT")
+        .output()?;
+    anyhow::ensure!(
+        reload.status.success(),
+        "reload rejected the retargeted config identity: {}",
+        String::from_utf8_lossy(&reload.stderr)
+    );
+    let signal: serde_json::Value = serde_json::from_slice(&reload.stdout)?;
+    assert_eq!(signal["signal_sent"], true);
+    assert_eq!(signal["pid"], pid);
+    reload_fields_wait(&home, &mut child, |status| {
+        reload_fields_generation(status).is_ok_and(|next| next > previous_generation)
+    })
+    .await?;
+    reload_fields_traffic(
+        addr,
+        &[(&mock_a, 2), (&mock_b, 0)],
+        "reload after retargeting",
+    )
+    .await?;
+    retained.write_all(PAYLOAD).await?;
+    tokio::time::timeout(Duration::from_secs(3), retained.read_exact(&mut echoed)).await??;
+    assert_eq!(echoed, PAYLOAD);
+    assert_eq!(child.0.id(), pid);
+    assert_eq!(
+        read_stderr(&log)
+            .matches("transparent proxy listening on")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
 /// Retain two healthy proxies so a priority fallback cannot masquerade as
 /// active-only reload. Recovery must return to the newly selected origin.
 #[tokio::test]
