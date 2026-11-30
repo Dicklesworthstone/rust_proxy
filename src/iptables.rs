@@ -130,10 +130,6 @@ fn run_with_stdin(cmd: &str, args: &[&str], payload: &str) -> Result<String> {
     dispatch(cmd, args, Some(payload))
 }
 
-fn run_best_effort(cmd: &str, args: &[&str]) {
-    let _ = run(cmd, args);
-}
-
 pub fn ensure_ipset(ipset_name: &str) -> Result<()> {
     validate_ipset_name(ipset_name)?;
     run(
@@ -273,83 +269,25 @@ pub fn apply_rules(
 ) -> Result<()> {
     validate_chain_name(chain_name)?;
     validate_ipset_name(ipset_name)?;
-    // Create chain if missing.
-    run_best_effort("iptables", &["-t", "nat", "-N", chain_name]);
-    // Flush chain.
-    run("iptables", &["-t", "nat", "-F", chain_name])?;
-
-    // Exclude local traffic.
-    run(
-        "iptables",
-        &[
-            "-t",
-            "nat",
-            "-A",
-            chain_name,
-            "-d",
-            "127.0.0.0/8",
-            "-j",
-            "RETURN",
-        ],
-    )?;
-
-    if let Some(SelfExemption::Mark(mark)) = self_exempt {
-        run(
-            "iptables",
-            &[
-                "-t",
-                "nat",
-                "-A",
-                chain_name,
-                "-m",
-                "mark",
-                "--mark",
-                &mark.to_string(),
-                "-j",
-                "RETURN",
-            ],
-        )?;
-    }
-
-    for ip in exclude_dests {
-        run(
-            "iptables",
-            &[
-                "-t", "nat", "-A", chain_name, "-p", "tcp", "-d", ip, "-j", "RETURN",
-            ],
-        )?;
-    }
-
-    // Redirect matching destination IPs.
-    run(
-        "iptables",
-        &[
-            "-t",
-            "nat",
-            "-A",
-            chain_name,
-            "-p",
-            "tcp",
-            "-m",
-            "set",
-            "--match-set",
-            ipset_name,
-            "dst",
-            "-j",
-            "REDIRECT",
-            "--to-ports",
-            &listen_port.to_string(),
-        ],
-    )?;
-
-    // Ensure OUTPUT jumps to our chain (insert at top).
-    remove_output_jumps(chain_name)?;
-    run(
-        "iptables",
-        &["-t", "nat", "-I", "OUTPUT", "1", "-j", chain_name],
-    )?;
-
-    Ok(())
+    // Only remove the unconditional jumps this daemon installs. Qualified
+    // jumps to the same chain may belong to another OUTPUT policy.
+    let output = run("iptables", &["-t", "nat", "-S", "OUTPUT"])
+        .context("Could not inspect existing OUTPUT jumps before installing routing")?;
+    let old_jumps = output
+        .lines()
+        .filter(|line| {
+            line.split_whitespace()
+                .eq(["-A", "OUTPUT", "-j", chain_name])
+        })
+        .count();
+    restore_chain(
+        chain_name,
+        ipset_name,
+        listen_port,
+        self_exempt,
+        exclude_dests,
+        Some(old_jumps),
+    )
 }
 
 /// Replace only our existing NAT chain in one table transaction. OUTPUT jumps
@@ -364,6 +302,27 @@ pub fn replace_owned_chain(
 ) -> Result<()> {
     validate_chain_name(chain_name)?;
     validate_ipset_name(ipset_name)?;
+    restore_chain(
+        chain_name,
+        ipset_name,
+        listen_port,
+        self_exempt,
+        exclude_dests,
+        None,
+    )
+}
+
+// A single COMMIT switches both the chain contents and (at startup) its
+// OUTPUT entry point. In particular, a chain surviving an unclean exit is
+// never visible with just half of the new rules installed.
+fn restore_chain(
+    chain_name: &str,
+    ipset_name: &str,
+    listen_port: u16,
+    self_exempt: Option<SelfExemption>,
+    exclude_dests: &HashSet<String>,
+    replace_output_jumps: Option<usize>,
+) -> Result<()> {
     let mut excluded = exclude_dests
         .iter()
         .map(|ip| {
@@ -383,7 +342,14 @@ pub fn replace_owned_chain(
     for ip in excluded {
         payload.push_str(&format!("-A {chain_name} -p tcp -d {ip} -j RETURN\n"));
     }
-    payload.push_str(&format!("-A {chain_name} -p tcp -m set --match-set {ipset_name} dst -j REDIRECT --to-ports {listen_port}\nCOMMIT\n"));
+    payload.push_str(&format!("-A {chain_name} -p tcp -m set --match-set {ipset_name} dst -j REDIRECT --to-ports {listen_port}\n"));
+    if let Some(old_jumps) = replace_output_jumps {
+        for _ in 0..old_jumps {
+            payload.push_str(&format!("-D OUTPUT -j {chain_name}\n"));
+        }
+        payload.push_str(&format!("-I OUTPUT 1 -j {chain_name}\n"));
+    }
+    payload.push_str("COMMIT\n");
     run_with_stdin("iptables-restore", &["--noflush", "--wait", "2"], &payload)?;
     Ok(())
 }
@@ -688,93 +654,23 @@ mod tests {
         )
         .unwrap();
 
-        let got: Vec<(String, Vec<String>)> = calls()
-            .into_iter()
-            .map(|(program, argv, _)| (program, argv))
-            .collect();
-        let v = |parts: &[&str]| parts.iter().map(|p| (*p).to_string()).collect::<Vec<_>>();
-        let expected: Vec<(String, Vec<String>)> = vec![
-            (
-                "iptables".into(),
-                v(&["-t", "nat", "-N", "RUST_PROXY_CHAIN"]),
-            ),
-            (
-                "iptables".into(),
-                v(&["-t", "nat", "-F", "RUST_PROXY_CHAIN"]),
-            ),
-            (
-                "iptables".into(),
-                v(&[
-                    "-t",
-                    "nat",
-                    "-A",
-                    "RUST_PROXY_CHAIN",
-                    "-d",
-                    "127.0.0.0/8",
-                    "-j",
-                    "RETURN",
-                ]),
-            ),
-            ("iptables".into(), {
-                let mut argv = v(&[
-                    "-t",
-                    "nat",
-                    "-A",
-                    "RUST_PROXY_CHAIN",
-                    "-m",
-                    "mark",
-                    "--mark",
-                ]);
-                argv.push(DIRECT_BYPASS_MARK.to_string());
-                argv.push("-j".to_string());
-                argv.push("RETURN".to_string());
-                argv
-            }),
-            (
-                "iptables".into(),
-                v(&[
-                    "-t",
-                    "nat",
-                    "-A",
-                    "RUST_PROXY_CHAIN",
-                    "-p",
-                    "tcp",
-                    "-d",
-                    "10.0.0.1",
-                    "-j",
-                    "RETURN",
-                ]),
-            ),
-            (
-                "iptables".into(),
-                v(&[
-                    "-t",
-                    "nat",
-                    "-A",
-                    "RUST_PROXY_CHAIN",
-                    "-p",
-                    "tcp",
-                    "-m",
-                    "set",
-                    "--match-set",
-                    "rust_proxy_set",
-                    "dst",
-                    "-j",
-                    "REDIRECT",
-                    "--to-ports",
-                    "9090",
-                ]),
-            ),
-            (
-                "iptables".into(),
-                v(&["-t", "nat", "-D", "OUTPUT", "-j", "RUST_PROXY_CHAIN"]),
-            ),
-            (
-                "iptables".into(),
-                v(&["-t", "nat", "-I", "OUTPUT", "1", "-j", "RUST_PROXY_CHAIN"]),
-            ),
-        ];
-        assert_eq!(got, expected);
+        let calls = calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "iptables");
+        assert_eq!(calls[0].1, ["-t", "nat", "-S", "OUTPUT"]);
+        assert_eq!(calls[1].0, "iptables-restore");
+        assert_eq!(calls[1].1, ["--noflush", "--wait", "2"]);
+        assert_eq!(
+            calls[1].2.as_deref().unwrap(),
+            format!(
+                "*nat\n:RUST_PROXY_CHAIN - [0:0]\n-F RUST_PROXY_CHAIN\n\
+             -A RUST_PROXY_CHAIN -d 127.0.0.0/8 -j RETURN\n\
+             -A RUST_PROXY_CHAIN -m mark --mark {DIRECT_BYPASS_MARK} -j RETURN\n\
+             -A RUST_PROXY_CHAIN -p tcp -d 10.0.0.1 -j RETURN\n\
+             -A RUST_PROXY_CHAIN -p tcp -m set --match-set rust_proxy_set dst -j REDIRECT --to-ports 9090\n\
+             -I OUTPUT 1 -j RUST_PROXY_CHAIN\nCOMMIT\n"
+            )
+        );
     }
 
     #[test]
@@ -783,10 +679,10 @@ mod tests {
         let dests = set_of(&[]);
         apply_rules("C", "S", 80, None, &dests).unwrap();
 
-        let flat: Vec<String> = calls().into_iter().flat_map(|(_, argv, _)| argv).collect();
-        assert!(!flat.contains(&"owner".to_string()));
-        assert!(!flat.contains(&"--uid-owner".to_string()));
-        assert!(!flat.contains(&"mark".to_string()));
+        let calls = calls();
+        let rules = calls[1].2.as_deref().unwrap();
+        assert!(!rules.contains("owner"));
+        assert!(!rules.contains("mark"));
     }
 
     #[test]
@@ -953,8 +849,19 @@ mod tests {
                     return Ok(String::new());
                 }
             }
-            if program == "iptables" && args.contains(&"-I") {
-                DUPLICATE_JUMPS.with(|count| count.set(count.get() + 1));
+            if program == "iptables" && args == ["-t", "nat", "-S", "OUTPUT"] {
+                return Ok(format!(
+                    "-P OUTPUT ACCEPT\n-A OUTPUT -j RP_OTHER\n-A OUTPUT -p udp -j RP\n{}",
+                    "-A OUTPUT -j RP\n".repeat(DUPLICATE_JUMPS.with(Cell::get))
+                ));
+            }
+            if program == "iptables-restore" {
+                let commands = payload.unwrap();
+                assert_eq!(commands.matches("-D OUTPUT -j RP\n").count(), 3);
+                assert!(commands.ends_with("-I OUTPUT 1 -j RP\nCOMMIT\n"));
+                assert!(!commands.contains("RP_OTHER"));
+                assert!(!commands.contains("udp"));
+                DUPLICATE_JUMPS.with(|count| count.set(1));
             }
             capturing_spawn(program, args, payload)
         }
@@ -966,5 +873,33 @@ mod tests {
             clear_rules("RP", "rp_targets").unwrap();
             assert_eq!(DUPLICATE_JUMPS.with(Cell::get), 0);
         });
+    }
+
+    #[test]
+    fn startup_refuses_unknown_jump_inventory_and_reports_rejected_restore() {
+        with_test_spawn(
+            |program, args, _| {
+                assert_eq!(
+                    (program, args),
+                    ("iptables", ["-t", "nat", "-S", "OUTPUT"].as_slice())
+                );
+                bail!("cannot inspect OUTPUT")
+            },
+            || assert!(apply_rules("RP", "targets", 1234, None, &HashSet::new()).is_err()),
+        );
+        with_test_spawn(
+            |program, args, payload| match program {
+                "iptables" if args == ["-t", "nat", "-S", "OUTPUT"] => Ok(String::new()),
+                "iptables-restore" => {
+                    assert!(payload.unwrap().ends_with("-I OUTPUT 1 -j RP\nCOMMIT\n"));
+                    bail!("restore rejected")
+                }
+                _ => panic!("unexpected individual mutation: {program} {args:?}"),
+            },
+            || {
+                let err = apply_rules("RP", "targets", 1234, None, &HashSet::new()).unwrap_err();
+                assert!(err.to_string().contains("restore rejected"));
+            },
+        );
     }
 }
