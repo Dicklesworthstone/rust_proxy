@@ -10,9 +10,10 @@
 ![Platform](https://img.shields.io/badge/platform-linux-blue)
 ![Routing](https://img.shields.io/badge/iptables-ipset-red)
 
-Machine-wide, targeted transparent proxying for specific domains.
-Pick an upstream HTTP proxy, activate it, and route only selected targets
-(Anthropic/OpenAI/Google/AWS/Cloudflare/Vercel/Supabase or your own list).
+Machine-wide, targeted transparent proxying for IPv4 TCP.
+Pick an upstream HTTP proxy, activate it, and route connections to IPv4 addresses
+resolved for selected targets (Anthropic/OpenAI/Google/AWS/Cloudflare/Vercel/Supabase
+or your own list).
 
 <h3>Quick Install</h3>
 
@@ -38,10 +39,10 @@ cargo install --git https://github.com/Dicklesworthstone/rust_proxy.git
 
 | Feature | What It Does |
 |---------|--------------|
-| **Targeted routing** | Only routes domains you list; everything else stays direct. |
+| **Targeted routing** | Routes IPv4 TCP to resolved target addresses; other domains sharing those addresses also match. |
 | **Machine-wide** | Works for CLI tools, SDKs, and apps without per-app config. |
 | **Proxy stats** | Tracks bytes sent/received, activation age, and ping. |
-| **Provider ranges** | Optionally adds AWS/Cloudflare/Google IPv4 ranges for wildcard domains. |
+| **Provider ranges** | Explicitly opt into complete AWS/Cloudflare/Google IPv4 feeds; new configurations leave all three disabled. |
 | **Safe defaults** | No permanent system proxy settings; rules are applied at runtime. |
 
 ### Quick Example
@@ -71,7 +72,7 @@ sudo ./target/release/rust_proxy deactivate
 
 ## Design Philosophy
 
-- **Targeted by default**: route only the domains you choose, not the whole machine.
+- **Targeted by default**: begin with target DNS addresses; whole-provider feeds require explicit opt-in. Routing matches destination IPs, so shared-IP domains share routing.
 - **Runtime state only**: no permanent system proxy settings or network config drift.
 - **Observable behavior**: stats + clear CLI output make it obvious what is active.
 - **Safe failure modes**: if the daemon stops, traffic returns to normal routing.
@@ -81,7 +82,7 @@ sudo ./target/release/rust_proxy deactivate
 | Capability | rust_proxy | Global proxy env | Browser extension | proxychains |
 |-----------|-----------|------------------|-------------------|-------------|
 | Machine-wide | ✅ | ⚠️ Partial | ❌ | ✅ |
-| Per-domain targeting | ✅ | ❌ | ✅ (browser only) | ⚠️ Manual |
+| Domain-derived targeting | ✅ (destination IPv4 addresses) | ❌ | ✅ (browser only) | ⚠️ Manual |
 | Works for SDKs/CLIs | ✅ | ⚠️ Partial | ❌ | ✅ |
 | Requires app config | ❌ | ✅ | ✅ | ❌ |
 | Uses iptables/ipset | ✅ | ❌ | ❌ | ❌ |
@@ -92,6 +93,7 @@ sudo ./target/release/rust_proxy deactivate
 
 **When rust_proxy might not be ideal:**
 - You need IPv6 or non-Linux environments.
+- You require exact hostname isolation between services sharing the same IP address.
 - You want traffic inspection or MITM features (out of scope).
 
 ## Installation
@@ -183,6 +185,35 @@ List target domains.
 ```bash
 rust_proxy targets list
 ```
+
+### `rust_proxy targets ranges`
+
+Inspect or change whole-provider IPv4 range expansion. Supported names are
+`aws`, `cloudflare`, and `google`; use comma-separated lists to change several
+feeds in one configuration transaction.
+
+```bash
+rust_proxy targets ranges
+rust_proxy targets ranges --json
+rust_proxy targets ranges --enable aws,cloudflare --disable google
+rust_proxy targets ranges --disable aws,cloudflare,google --format toon
+```
+
+New configurations and omitted range flags default to disabled. Existing
+explicit `include_*_ip_ranges = true` settings remain enabled until you change
+them. Unknown names or a provider appearing in both lists fail without changing
+the configuration. A read-only view and an unchanged request preserve the file.
+
+The command reports configured choices. A running daemon reconciles saved
+changes through its normal reload path; `rust_proxy status` shows the applied
+routing generation and source freshness.
+
+**Routing scope:** the kernel matches destination IPv4 addresses for TCP, not
+HTTP hostnames or TLS SNI. Even with all feeds disabled, other domains sharing
+a resolved target address can be routed through the proxy. Enabling a feed adds
+all of that provider's advertised IPv4 ranges independently of target provider
+hints; it does not implement wildcard DNS or exact hostname isolation. IPv6,
+UDP, and HTTP/3 traffic remain outside this interception path.
 
 ### `rust_proxy activate`
 Set the active proxy.
@@ -302,6 +333,25 @@ distinguishes that observation from an applied or configured prediction.
 `--no-dns` uses configuration and cannot establish actual IP membership.
 This command predicts interception; it does not establish an application tunnel.
 
+### `rust_proxy check --validate-health-target`
+
+Validate each proxy's effective health target through that proxy, using the
+daemon's authentication, CONNECT/GET behavior, timeout, and per-proxy
+`health_check_url` override.
+
+```bash
+rust_proxy check --validate-health-target --json
+rust_proxy check --validate-health-target --strict --quiet
+```
+
+Reports identify each proxy's result and distinguish it from the supplemental
+direct TCP probe of the default target. A direct failure does not imply that a
+proxy cannot reach the target; an open direct port does not prove usable proxy
+authentication or GET service. Failed proxy health checks produce warnings.
+`--strict` returns exit code 2 for warnings, and `--quiet` prints failures while
+remaining silent on success. Combining this option with `--test-connectivity`
+shares one bounded probe round.
+
 ### Output formats
 Machine output supports JSON or TOON.
 
@@ -394,10 +444,11 @@ ping_timeout_ms = 1500
 ipset_name = "rust_proxy_targets"
 # iptables chain name
 chain_name = "RUST_PROXY"
-# Provider IPv4 ranges
-include_aws_ip_ranges = true
-include_cloudflare_ip_ranges = true
-include_google_ip_ranges = true
+# Whole-provider IPv4 range expansion is opt-in.
+# Enable explicitly with: rust_proxy targets ranges --enable aws,cloudflare
+include_aws_ip_ranges = false
+include_cloudflare_ip_ranges = false
+include_google_ip_ranges = false
 # Connection retry settings (exponential backoff)
 connect_max_retries = 3
 connect_initial_backoff_ms = 100

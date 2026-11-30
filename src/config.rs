@@ -420,8 +420,14 @@ pub struct Settings {
     pub ping_timeout_ms: u64,
     pub ipset_name: String,
     pub chain_name: String,
+    /// Opt into the complete AWS IPv4 feed, beyond resolved target addresses.
+    #[serde(default)]
     pub include_aws_ip_ranges: bool,
+    /// Opt into the complete Cloudflare IPv4 feed.
+    #[serde(default)]
     pub include_cloudflare_ip_ranges: bool,
+    /// Opt into the complete Google IPv4 feed.
+    #[serde(default)]
     pub include_google_ip_ranges: bool,
     /// Enable Prometheus metrics endpoint (default: true)
     #[serde(default = "default_metrics_enabled")]
@@ -556,9 +562,9 @@ impl Default for Settings {
             ping_timeout_ms: 1500,
             ipset_name: "rust_proxy_targets".to_string(),
             chain_name: "RUST_PROXY".to_string(),
-            include_aws_ip_ranges: true,
-            include_cloudflare_ip_ranges: true,
-            include_google_ip_ranges: true,
+            include_aws_ip_ranges: false,
+            include_cloudflare_ip_ranges: false,
+            include_google_ip_ranges: false,
             metrics_enabled: default_metrics_enabled(),
             metrics_port: default_metrics_port(),
             metrics_path: default_metrics_path(),
@@ -2232,9 +2238,9 @@ pub(crate) mod tests {
         assert_eq!(settings.ping_timeout_ms, 1500);
         assert_eq!(settings.ipset_name, "rust_proxy_targets");
         assert_eq!(settings.chain_name, "RUST_PROXY");
-        assert!(settings.include_aws_ip_ranges);
-        assert!(settings.include_cloudflare_ip_ranges);
-        assert!(settings.include_google_ip_ranges);
+        assert!(!settings.include_aws_ip_ranges);
+        assert!(!settings.include_cloudflare_ip_ranges);
+        assert!(!settings.include_google_ip_ranges);
         assert!(settings.metrics_enabled);
         assert_eq!(settings.metrics_port, 9090);
         assert_eq!(settings.metrics_path, "/metrics");
@@ -2251,6 +2257,34 @@ pub(crate) mod tests {
         assert_eq!(settings.degradation_policy, DegradationPolicy::FailClosed);
         assert_eq!(settings.degradation_delay_secs, 5);
         assert!(!settings.allow_direct_fallback);
+    }
+
+    #[test]
+    fn provider_ranges_default_off_without_overriding_explicit_saved_choices() {
+        let configured = Settings {
+            include_aws_ip_ranges: true,
+            include_cloudflare_ip_ranges: false,
+            include_google_ip_ranges: true,
+            ..Settings::default()
+        };
+        let encoded = toml::to_string(&configured).unwrap();
+        let restored: Settings = toml::from_str(&encoded).unwrap();
+        assert!(restored.include_aws_ip_ranges);
+        assert!(!restored.include_cloudflare_ip_ranges);
+        assert!(restored.include_google_ip_ranges);
+
+        let mut omitted: toml::Value = toml::from_str(&encoded).unwrap();
+        for key in [
+            "include_aws_ip_ranges",
+            "include_cloudflare_ip_ranges",
+            "include_google_ip_ranges",
+        ] {
+            omitted.as_table_mut().unwrap().remove(key);
+        }
+        let restored: Settings = toml::from_str(&toml::to_string(&omitted).unwrap()).unwrap();
+        assert!(!restored.include_aws_ip_ranges);
+        assert!(!restored.include_cloudflare_ip_ranges);
+        assert!(!restored.include_google_ip_ranges);
     }
 
     #[test]
@@ -2814,8 +2848,11 @@ include_google_ip_ranges = true
     async fn test_config_holder_reload_no_changes() {
         use std::io::Write;
 
-        // Create config with full settings to match what TOML will parse with defaults
+        // Explicit saved provider choices must survive a no-op reload unchanged.
         let mut config = make_minimal_config();
+        config.settings.include_aws_ip_ranges = true;
+        config.settings.include_cloudflare_ip_ranges = true;
+        config.settings.include_google_ip_ranges = true;
         config
             .proxies
             .push(make_test_proxy("proxy-1", "http://proxy:8080"));

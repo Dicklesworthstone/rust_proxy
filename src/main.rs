@@ -255,6 +255,52 @@ enum TargetCmd {
     Remove { domain: String },
     /// List target domains
     List(OutputArgs),
+    /// View or change whole-provider IPv4 range expansion (opt-in)
+    Ranges {
+        /// Provider feeds to enable, separated by commas
+        #[arg(long, value_enum, value_delimiter = ',')]
+        enable: Vec<RangeProviderArg>,
+        /// Provider feeds to disable, separated by commas
+        #[arg(long, value_enum, value_delimiter = ',')]
+        disable: Vec<RangeProviderArg>,
+        #[command(flatten)]
+        output: OutputArgs,
+    },
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum RangeProviderArg {
+    Aws,
+    Cloudflare,
+    Google,
+}
+
+impl RangeProviderArg {
+    const ALL: [Self; 3] = [Self::Aws, Self::Cloudflare, Self::Google];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Aws => "aws",
+            Self::Cloudflare => "cloudflare",
+            Self::Google => "google",
+        }
+    }
+
+    fn enabled(self, settings: &Settings) -> bool {
+        match self {
+            Self::Aws => settings.include_aws_ip_ranges,
+            Self::Cloudflare => settings.include_cloudflare_ip_ranges,
+            Self::Google => settings.include_google_ip_ranges,
+        }
+    }
+
+    fn set_enabled(self, settings: &mut Settings, enabled: bool) {
+        match self {
+            Self::Aws => settings.include_aws_ip_ranges = enabled,
+            Self::Cloudflare => settings.include_cloudflare_ip_ranges = enabled,
+            Self::Google => settings.include_google_ip_ranges = enabled,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -355,7 +401,7 @@ async fn async_main() -> Result<()> {
         }
         Commands::Targets { command } => {
             let output = match &command {
-                TargetCmd::List(args) => {
+                TargetCmd::List(args) | TargetCmd::Ranges { output: args, .. } => {
                     OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into))
                 }
                 _ => OutputDispatcher::from_flags(false, false, None),
@@ -579,10 +625,27 @@ fn proxy_cmd(cmd: ProxyCmd, _output: &OutputDispatcher) -> Result<()> {
 }
 
 fn targets_cmd(cmd: TargetCmd, output: &OutputDispatcher) -> Result<()> {
-    let _mutation = if matches!(&cmd, TargetCmd::List(_)) {
-        None
-    } else {
+    // Reject contradictory intent before acquiring a mutation lock or loading
+    // a config. A view never creates lock files or rewrites configuration.
+    let mutates = match &cmd {
+        TargetCmd::List(_) => false,
+        TargetCmd::Ranges {
+            enable, disable, ..
+        } => {
+            if let Some(provider) = enable.iter().find(|provider| disable.contains(provider)) {
+                bail!(
+                    "Provider range '{}' cannot be both enabled and disabled",
+                    provider.as_str()
+                );
+            }
+            !enable.is_empty() || !disable.is_empty()
+        }
+        _ => true,
+    };
+    let _mutation = if mutates {
         Some(util::PersistenceLock::acquire(&config::config_path()?)?)
+    } else {
+        None
     };
     let mut config = AppConfig::load()?;
     match cmd {
@@ -625,6 +688,66 @@ fn targets_cmd(cmd: TargetCmd, output: &OutputDispatcher) -> Result<()> {
                 output.print_json(&serde_json::json!({"removed": true, "domain": domain}));
             } else {
                 output.print_rich("[green]Target removed.[/]");
+            }
+        }
+        TargetCmd::Ranges {
+            enable, disable, ..
+        } => {
+            let changed = enable
+                .iter()
+                .any(|provider| !provider.enabled(&config.settings))
+                || disable
+                    .iter()
+                    .any(|provider| provider.enabled(&config.settings));
+            for provider in enable {
+                provider.set_enabled(&mut config.settings, true);
+            }
+            for provider in disable {
+                provider.set_enabled(&mut config.settings, false);
+            }
+            if changed {
+                config.save()?;
+            }
+            let enabled: Vec<_> = RangeProviderArg::ALL
+                .into_iter()
+                .filter(|provider| provider.enabled(&config.settings))
+                .map(RangeProviderArg::as_str)
+                .collect();
+            let scope_note = "Routing matches destination IPv4 addresses for TCP. Domains sharing matched addresses can also be routed. Enabled feeds add all advertised provider ranges, regardless of target provider hints.";
+            if output.mode().is_json() {
+                output.print_json(&serde_json::json!({
+                    "state": "configured",
+                    "changed": changed,
+                    "enabled_providers": enabled,
+                    "providers": {
+                        "aws": config.settings.include_aws_ip_ranges,
+                        "cloudflare": config.settings.include_cloudflare_ip_ranges,
+                        "google": config.settings.include_google_ip_ranges,
+                    },
+                    "routing_scope": "destination_ipv4_tcp",
+                    "exact_hostname_isolation": false,
+                    "scope_note": scope_note,
+                }));
+            } else {
+                output.print_plain("Provider IPv4 range expansion (configured):");
+                for provider in RangeProviderArg::ALL {
+                    output.print_plain(&format!(
+                        "  {}: {}",
+                        provider.as_str(),
+                        if provider.enabled(&config.settings) {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        }
+                    ));
+                }
+                if changed {
+                    output.print_plain("Saved provider range settings. A running daemon will reconcile them on reload.");
+                }
+                output.print_plain(scope_note);
+                output.print_plain(
+                    "Use rust_proxy status to inspect the applied routing generation.",
+                );
             }
         }
         TargetCmd::List(_) => {

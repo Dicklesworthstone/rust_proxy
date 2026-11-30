@@ -1162,13 +1162,20 @@ async fn health_target_validation_uses_authenticated_proxy_paths_and_overrides(
     let mut override_proxy = config["proxies"][0].clone();
     override_proxy["id"] = "override-proxy".into();
     override_proxy["url"] = format!("http://health-user:health-secret@{}", get.addr).into();
-    override_proxy["health_check_url"] = override_url.into();
+    override_proxy
+        .as_table_mut()
+        .unwrap()
+        .insert("health_check_url".into(), override_url.into());
     config["proxies"]
         .as_array_mut()
         .unwrap()
         .push(override_proxy);
-    config["settings"]["health_check_target"] = format!("CONNECT {direct_target}").into();
-    config["settings"]["health_check_timeout_ms"] = 500.into();
+    let settings = config["settings"].as_table_mut().unwrap();
+    settings.insert(
+        "health_check_target".into(),
+        format!("CONNECT {direct_target}").into(),
+    );
+    settings.insert("health_check_timeout_ms".into(), 500.into());
     std::fs::write(&harness.config_path, toml::to_string(&config)?)?;
 
     // Both flags must share one real request per proxy, including the override.
@@ -1256,8 +1263,12 @@ async fn health_target_validation_reports_proxy_rejection_despite_open_direct_po
     .await?;
     let mut config = cli_8bnf_config(&harness)?;
     config["proxies"][0]["url"] = proxy.url().into();
-    config["settings"]["health_check_target"] = format!("CONNECT {}", direct.local_addr()?).into();
-    config["settings"]["health_check_timeout_ms"] = 200.into();
+    let settings = config["settings"].as_table_mut().unwrap();
+    settings.insert(
+        "health_check_target".into(),
+        format!("CONNECT {}", direct.local_addr()?).into(),
+    );
+    settings.insert("health_check_timeout_ms".into(), 200.into());
     std::fs::write(&harness.config_path, toml::to_string(&config)?)?;
 
     for (error, status, format) in [
@@ -1289,10 +1300,18 @@ async fn health_target_validation_reports_proxy_rejection_despite_open_direct_po
         assert_eq!(report["valid"], true);
         assert_eq!(report["health_target"]["directly_reachable"], true);
         assert_eq!(report["health_target"]["reachable_through_proxy"], false);
-        assert_eq!(report["health_target"]["tested_proxies"], 1);
-        assert_eq!(report["health_target"]["successful_proxies"], 0);
+        // TOON decodes numeric values as f64; require the same exact counts
+        // in both formats without depending on the decoder's integer storage.
+        assert_eq!(
+            report["health_target"]["tested_proxies"].as_f64(),
+            Some(1.0)
+        );
+        assert_eq!(
+            report["health_target"]["successful_proxies"].as_f64(),
+            Some(0.0)
+        );
         assert_eq!(report["health_target"]["results"][0]["status"], status);
-        assert_eq!(report["summary"]["warning_count"], 1);
+        assert_eq!(report["summary"]["warning_count"].as_f64(), Some(1.0));
         assert_eq!(report["warnings"][0]["category"], "health_target");
         assert_eq!(report["warnings"][0]["id"], "test-proxy");
         assert!(report["connectivity"].is_null());
@@ -1336,8 +1355,10 @@ async fn health_target_validation_does_not_certify_missing_or_invalid_proxy_conf
     let unavailable = tokio::net::TcpSocket::new_v4()?;
     unavailable.bind("127.0.0.1:0".parse()?)?;
     config["settings"]["listen_port"] = i64::from(harness.listen_port()).into();
-    config["settings"]["health_check_target"] =
-        format!("CONNECT {}", unavailable.local_addr()?).into();
+    config["settings"].as_table_mut().unwrap().insert(
+        "health_check_target".into(),
+        format!("CONNECT {}", unavailable.local_addr()?).into(),
+    );
     config["proxies"] = Vec::<toml::Value>::new().into();
     config.as_table_mut().unwrap().remove("active_proxy");
     std::fs::write(&harness.config_path, toml::to_string(&config)?)?;
@@ -1808,6 +1829,202 @@ async fn deactivate_reports_permission_failure_and_accepts_confirmed_absence() -
     assert_eq!(
         reactivated["settings"]["routing_enabled"].as_bool(),
         Some(true)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_ranges_init_is_opt_in_and_existing_choices_are_preserved() -> anyhow::Result<()> {
+    let harness = TestHarness::new().await?;
+    let path = harness.temp_dir.path().join("new-config.toml");
+    let environment = [("RUST_PROXY_CONFIG", path.to_str().unwrap())];
+    let initialized = cli_8bnf_run(&harness, &["init"], &environment)?;
+    assert_eq!(initialized.status.code(), Some(0));
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
+    for key in [
+        "include_aws_ip_ranges",
+        "include_cloudflare_ip_ranges",
+        "include_google_ip_ranges",
+    ] {
+        assert_eq!(config["settings"][key].as_bool(), Some(false));
+    }
+
+    // Saved choices from an older installation survive init and read-only view.
+    config["settings"]["include_aws_ip_ranges"] = true.into();
+    config["settings"]["include_google_ip_ranges"] = true.into();
+    std::fs::write(&path, toml::to_string(&config)?)?;
+    let original = std::fs::read(&path)?;
+    let initialized = cli_8bnf_run(&harness, &["init"], &environment)?;
+    assert_eq!(initialized.status.code(), Some(0));
+    assert_eq!(std::fs::read(&path)?, original);
+    let viewed = cli_8bnf_run(&harness, &["targets", "ranges", "--json"], &environment)?;
+    assert_eq!(viewed.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&viewed.stdout)?;
+    assert_eq!(
+        report["enabled_providers"],
+        serde_json::json!(["aws", "google"])
+    );
+    assert_eq!(report["changed"], false);
+    assert_eq!(report["state"], "configured");
+    assert_eq!(std::fs::read(&path)?, original);
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_ranges_cli_changes_multiple_feeds_and_preserves_read_only_bytes(
+) -> anyhow::Result<()> {
+    let harness = TestHarness::new().await?;
+    let mut config = cli_8bnf_config(&harness)?;
+    let proxy = config["proxies"][0].as_table_mut().unwrap();
+    proxy.insert("priority".into(), 7.into());
+    proxy.insert("weight".into(), 37.into());
+    proxy.insert(
+        "health_check_url".into(),
+        "http://checks.invalid/preserved".into(),
+    );
+    config["settings"]["include_google_ip_ranges"] = true.into();
+    std::fs::write(&harness.config_path, toml::to_string(&config)?)?;
+    let original = std::fs::read(&harness.config_path)?;
+    let modified = std::fs::metadata(&harness.config_path)?.modified()?;
+    let view = cli_8bnf_run(&harness, &["targets", "ranges", "--json"], &[])?;
+    assert_eq!(view.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&view.stdout)?;
+    assert_eq!(report["enabled_providers"], serde_json::json!(["google"]));
+    assert_eq!(report["routing_scope"], "destination_ipv4_tcp");
+    assert_eq!(report["exact_hostname_isolation"], false);
+    assert!(report["scope_note"]
+        .as_str()
+        .unwrap()
+        .contains("sharing matched addresses"));
+    assert_eq!(std::fs::read(&harness.config_path)?, original);
+    assert_eq!(
+        std::fs::metadata(&harness.config_path)?.modified()?,
+        modified
+    );
+
+    let changed = cli_8bnf_run(
+        &harness,
+        &[
+            "targets",
+            "ranges",
+            "--enable",
+            "aws,cloudflare",
+            "--disable",
+            "google",
+            "--json",
+        ],
+        &[],
+    )?;
+    assert_eq!(changed.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&changed.stdout)?;
+    assert_eq!(report["changed"], true);
+    assert_eq!(
+        report["enabled_providers"],
+        serde_json::json!(["aws", "cloudflare"])
+    );
+    assert_eq!(
+        report["providers"],
+        serde_json::json!({"aws": true, "cloudflare": true, "google": false})
+    );
+    let saved: toml::Value = toml::from_str(&std::fs::read_to_string(&harness.config_path)?)?;
+    assert_eq!(
+        saved["settings"]["include_aws_ip_ranges"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        saved["settings"]["include_cloudflare_ip_ranges"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        saved["settings"]["include_google_ip_ranges"].as_bool(),
+        Some(false)
+    );
+    for field in ["id", "url", "priority", "weight", "health_check_url"] {
+        assert_eq!(saved["proxies"][0][field], config["proxies"][0][field]);
+    }
+    assert_eq!(saved["targets"], config["targets"]);
+    assert_eq!(saved["active_proxy"], config["active_proxy"]);
+
+    let changed = cli_8bnf_run(
+        &harness,
+        &[
+            "targets",
+            "ranges",
+            "--enable",
+            "google",
+            "--disable",
+            "aws,cloudflare",
+            "--format",
+            "toon",
+        ],
+        &[],
+    )?;
+    assert_eq!(changed.status.code(), Some(0));
+    cli_8bnf_clean_output(&changed);
+    let report: serde_json::Value =
+        toon_rust::try_decode(std::str::from_utf8(&changed.stdout)?, None)?.into();
+    assert_eq!(report["enabled_providers"], serde_json::json!(["google"]));
+    assert_eq!(report["changed"], true);
+
+    let preserved = format!(
+        "{}\n# Preserve formatting when a request makes no change.\n",
+        std::fs::read_to_string(&harness.config_path)?
+    );
+    std::fs::write(&harness.config_path, &preserved)?;
+    let unchanged = cli_8bnf_run(
+        &harness,
+        &["targets", "ranges", "--enable", "google", "--json"],
+        &[],
+    )?;
+    assert_eq!(unchanged.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&unchanged.stdout)?;
+    assert_eq!(report["changed"], false);
+    assert_eq!(std::fs::read_to_string(&harness.config_path)?, preserved);
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_ranges_reject_invalid_intent_before_writing_and_view_never_creates_config(
+) -> anyhow::Result<()> {
+    let harness = TestHarness::new().await?;
+    let original = std::fs::read(&harness.config_path)?;
+    for args in [
+        vec!["targets", "ranges", "--enable", "unknown"],
+        vec!["targets", "ranges", "--disable", "aws,unknown"],
+        vec!["targets", "ranges", "--enable", "aws", "--disable", "aws"],
+        vec![
+            "targets",
+            "ranges",
+            "--enable",
+            "aws,cloudflare",
+            "--disable",
+            "cloudflare,google",
+            "--json",
+        ],
+    ] {
+        let rejected = cli_8bnf_run(&harness, &args, &[])?;
+        assert!(!rejected.status.success());
+        assert_eq!(std::fs::read(&harness.config_path)?, original);
+    }
+
+    let parent = harness.temp_dir.path().join("view-only");
+    let path = parent.join("config.toml");
+    let environment = [("RUST_PROXY_CONFIG", path.to_str().unwrap())];
+    let viewed = cli_8bnf_run(&harness, &["targets", "ranges"], &environment)?;
+    assert_eq!(viewed.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&viewed.stdout)?;
+    assert_eq!(report["enabled_providers"], serde_json::json!([]));
+    assert_eq!(report["changed"], false);
+    assert!(!parent.exists(), "view created a config directory or lock");
+    let rejected = cli_8bnf_run(
+        &harness,
+        &["targets", "ranges", "--enable", "aws", "--disable", "aws"],
+        &environment,
+    )?;
+    assert!(!rejected.status.success());
+    assert!(
+        !parent.exists(),
+        "conflicting options created mutation state"
     );
     Ok(())
 }
