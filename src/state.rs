@@ -1206,13 +1206,15 @@ impl RuntimeState {
     pub async fn failover_to(&self, new_proxy: &str) {
         let now = Utc::now();
         let mut inner = self.inner.write().await;
-        inner.effective_proxy = Some(new_proxy.to_string());
-        inner.failover_at = Some(now);
+        let previous = inner.effective_proxy.replace(new_proxy.to_string());
+        // If a backup fails, its healthy replacement may be the original.
+        // That emergency switch ends failover even with auto_failback disabled.
+        inner.failover_at = (inner.original_proxy.as_deref() != Some(new_proxy)).then_some(now);
         inner.last_switch_at = Some(now);
         inner.recovery_detected_at = None;
 
         tracing::info!(
-            from = ?inner.original_proxy,
+            from = ?previous,
             to = new_proxy,
             "Failover performed"
         );

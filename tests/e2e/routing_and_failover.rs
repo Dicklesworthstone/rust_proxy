@@ -725,6 +725,49 @@ async fn runtime_observation_failover_recovery_matches_byte_exact_recipients() -
 }
 
 #[tokio::test]
+async fn failed_backup_returning_to_primary_clears_failover_state() -> Result<()> {
+    require_non_root();
+    let primary = MockProxy::new(
+        0,
+        MockBehavior::Failing {
+            error: MockError::AuthRequired,
+        },
+    )
+    .await?;
+    let secondary = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    // This fixture enables failover and disables automatic failback. The
+    // return to primary must come from the secondary's health failure.
+    let home = failover_config(primary.port, secondary.port, port)?;
+    let mut daemon = spawn_runtime_daemon(&home)?;
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let away = wait_runtime(&home, &mut daemon, |status| {
+        status["daemon_running"] == true && status["effective_proxy"] == "secondary"
+    })
+    .await?;
+    let runtime = &away["daemon"]["snapshot"]["runtime"];
+    assert_eq!(runtime["is_failed_over"], true);
+    assert!(runtime["failover_at"].is_string());
+    assert_runtime_tunnels(address, &secondary, &primary).await?;
+
+    primary.set_behavior(MockBehavior::TunnelEcho);
+    secondary.set_behavior(MockBehavior::Failing {
+        error: MockError::AuthRequired,
+    });
+    let home_again = wait_runtime(&home, &mut daemon, |status| {
+        status["daemon_running"] == true && status["effective_proxy"] == "primary"
+    })
+    .await?;
+    let runtime = &home_again["daemon"]["snapshot"]["runtime"];
+    assert_eq!(runtime["original_proxy"], "primary");
+    assert_eq!(runtime["is_failed_over"], false);
+    assert!(runtime["failover_at"].is_null());
+    assert_runtime_tunnels(address, &primary, &secondary).await?;
+    assert!(graceful_shutdown(&mut daemon.0)?.success());
+    Ok(())
+}
+
+#[tokio::test]
 async fn runtime_observation_reloads_keep_applied_truth_and_machine_secrets_out() -> Result<()> {
     require_non_root();
     let alpha = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
