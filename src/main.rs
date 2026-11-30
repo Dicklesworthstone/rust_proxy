@@ -3999,11 +3999,9 @@ async fn routing_owner_loop(
         } else {
             old.clone()
         };
-        if !cfg.settings.routing_enabled {
-            tracing::info!("Routing explicitly deactivated; shutting down daemon normally");
-            return Ok(RoutingOwnerExit::Deactivated);
-        }
-        let outcomes = if context.test_mode {
+        // A disabled stage needs no DNS/feed work. Confirm it under the
+        // config mutation lock before committing the irreversible shutdown.
+        let outcomes = if context.test_mode || !cfg.settings.routing_enabled {
             None
         } else {
             Some(tokio::join!(
@@ -4033,6 +4031,7 @@ async fn routing_owner_loop(
             .as_ref()
             .is_some_and(|(latest, _)| !latest.settings.routing_enabled)
         {
+            tracing::info!("Routing explicitly deactivated; shutting down daemon normally");
             return Ok(RoutingOwnerExit::Deactivated);
         }
         let pending_restart = if let Some((latest, pending)) = latest {
@@ -5875,6 +5874,62 @@ mod tests {
                 "changing {expected} must be classified restart-required"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn newer_routing_intent_wins_over_uncommitted_deactivation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let mut enabled: AppConfig = toml::from_str(
+            r#"
+                active_proxy = "primary"
+                targets = ["client.invalid"]
+                [[proxies]]
+                id = "primary"
+                url = "http://127.0.0.1:8080"
+            "#,
+        )?;
+        enabled.settings.health_check_enabled = false;
+        let (config_tx, mut applied) = tokio::sync::watch::channel(Arc::new(enabled.clone()));
+        let runtime = RuntimeState::new(enabled.active_proxy.clone());
+        let (requests, reloads) = tokio::sync::mpsc::channel(1);
+        let mutation = util::PersistenceLock::acquire(&path)?;
+        let mut disabled = enabled.clone();
+        disabled.settings.routing_enabled = false;
+        std::fs::write(&path, toml::to_string(&disabled)?)?;
+        requests.try_send(())?;
+        let owner = routing_owner_loop(
+            config_tx,
+            reloads,
+            path.clone(),
+            RouteInventory::default(),
+            RouteInventory::default(),
+            RoutingOwnerContext {
+                state: Arc::new(StateStore::new_for_testing()),
+                runtime,
+                self_exempt: None,
+                test_mode: true,
+            },
+        );
+        tokio::pin!(owner);
+
+        // The queued reload is ready on this poll. It reads the disabled
+        // stage and must wait for our lock instead of exiting immediately.
+        assert!(futures::poll!(&mut owner).is_pending());
+        enabled.settings.dns_refresh_secs = 913;
+        std::fs::write(&path, toml::to_string(&enabled)?)?;
+        drop(mutation);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                exit = &mut owner => bail!("superseded deactivation stopped routing: {exit:?}"),
+                changed = applied.changed() => changed.context("applied configuration bus closed"),
+            }
+        })
+        .await??;
+        assert!(applied.borrow().settings.routing_enabled);
+        assert_eq!(applied.borrow().settings.dns_refresh_secs, 913);
+        Ok(())
     }
 
     #[tokio::test]
