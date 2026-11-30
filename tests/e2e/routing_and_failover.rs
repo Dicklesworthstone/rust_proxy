@@ -1121,6 +1121,86 @@ async fn authentication_sources_establish_real_byte_exact_daemon_tunnels() -> Re
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failback_waits_for_uninterrupted_recovery_after_tolerated_probe_failures() -> Result<()> {
+    require_non_root();
+    let primary = MockProxy::new(
+        0,
+        MockBehavior::Failing {
+            error: MockError::BadGateway,
+        },
+    )
+    .await?;
+    let secondary = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    let home = failover_config(primary.port, secondary.port, port)?;
+    let path = runtime_config_path(&home);
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
+    let settings = config["settings"]
+        .as_table_mut()
+        .context("settings fixture table")?;
+    settings.insert("auto_failback".into(), true.into());
+    settings.insert("failback_delay_secs".into(), 2.into());
+    settings.insert("consecutive_failures_threshold".into(), 4.into());
+    std::fs::write(path, toml::to_string(&config)?)?;
+    let mut daemon = spawn_runtime_daemon(&home)?;
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    wait_runtime(&home, &mut daemon, |status| {
+        status["daemon_running"] == true
+            && status["effective_proxy"] == "secondary"
+            && status["daemon"]["snapshot"]["proxy_health"]["primary"]["health_status"]
+                == "unhealthy"
+    })
+    .await?;
+    assert_runtime_tunnels(address, &secondary, &primary).await?;
+
+    primary.set_behavior(MockBehavior::TunnelEcho);
+    let log_path = home._temp.path().join("runtime-daemon.stderr.log");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !read_stderr(&log_path).contains("Original proxy recovery detected") {
+        anyhow::ensure!(daemon.0.try_wait()?.is_none(), "recovery daemon exited");
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "initial recovery was not observed"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // Two failed probes span the configured recovery delay but are still below
+    // the four-failure exclusion threshold. Status remains Healthy; routing
+    // must stay on the working secondary until a new complete recovery window.
+    primary.set_behavior(MockBehavior::Failing {
+        error: MockError::BadGateway,
+    });
+    let interrupted = wait_runtime(&home, &mut daemon, |status| {
+        let health = &status["daemon"]["snapshot"]["proxy_health"]["primary"];
+        health["health_status"] == "healthy"
+            && health["consecutive_failures"]
+                .as_u64()
+                .is_some_and(|failures| failures >= 2)
+    })
+    .await?;
+    assert_eq!(interrupted["effective_proxy"], "secondary");
+    assert!(
+        !read_stderr(&log_path).contains("Failback triggered"),
+        "tolerated probe failures incorrectly qualified the primary for failback"
+    );
+    assert_runtime_tunnels(address, &secondary, &primary).await?;
+
+    let recovered_at = Instant::now();
+    primary.set_behavior(MockBehavior::TunnelEcho);
+    wait_runtime(&home, &mut daemon, |status| {
+        status["daemon_running"] == true && status["effective_proxy"] == "primary"
+    })
+    .await?;
+    assert!(
+        recovered_at.elapsed() >= Duration::from_secs(2),
+        "failback reused the interrupted recovery window"
+    );
+    assert_runtime_tunnels(address, &primary, &secondary).await?;
+    assert!(graceful_shutdown(&mut daemon.0)?.success());
+    Ok(())
+}
+
 #[tokio::test]
 async fn auth_failure_excludes_proxy_and_authenticated_recovery_fails_back() -> Result<()> {
     use base64::Engine as _;

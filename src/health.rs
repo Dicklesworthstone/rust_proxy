@@ -352,11 +352,11 @@ pub async fn check_and_perform_failback(
         None => return false,
     };
 
-    // Check if the original proxy is healthy again
-    let health = state.get_health_status(&original).await;
-
-    if health == HealthStatus::Healthy {
-        // Original is healthy - record recovery detection
+    // A failed probe below the exclusion threshold leaves HealthStatus::Healthy
+    // so an active proxy can tolerate a transient error. Failback is stricter:
+    // every failure restarts the recovery window before moving traffic back.
+    if state.latest_health_check_succeeded(&original).await {
+        // Original's latest check succeeded - record recovery detection.
         runtime.record_recovery_detected().await;
 
         // Check if failback delay has passed
@@ -367,7 +367,7 @@ pub async fn check_and_perform_failback(
             return true;
         }
     } else {
-        // Original is still unhealthy - clear recovery detection
+        // Unknown, unhealthy, or a recent tolerated failure breaks recovery.
         runtime.clear_recovery_detected().await;
     }
 
@@ -540,6 +540,12 @@ async fn run_health_checks(
             .await;
 
         if !result.success {
+            // Clear the recovery window as soon as the failed observation is
+            // published. A reload can cancel the round before its failback
+            // decision, and a later successful round must not reuse that window.
+            if runtime.get_original_proxy().await.as_deref() == Some(proxy.id.as_str()) {
+                runtime.clear_recovery_detected().await;
+            }
             tracing::warn!(
                 proxy_id = %proxy.id,
                 "Proxy health check failed"
@@ -556,6 +562,57 @@ mod tests {
     use crate::config::ProxyAuth;
     use base64::Engine as _;
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn failed_probe_below_exclusion_threshold_restarts_failback_recovery() {
+        let mut config = AppConfig::default();
+        config.settings.failback_delay_secs = 0;
+        let state = StateStore::new_for_testing();
+        let runtime = RuntimeState::new(Some("primary".into()));
+        runtime.failover_to("secondary").await;
+
+        assert!(!check_and_perform_failback(&config, &state, &runtime).await);
+        state
+            .record_health_check("primary", true, Some(1.0), None, 3)
+            .await;
+        assert!(check_and_perform_failback(&config, &state, &runtime).await);
+        assert!(runtime.failback_delay_passed(0).await);
+
+        state
+            .record_health_check("primary", false, None, Some("HTTP status 502".into()), 3)
+            .await;
+        assert_eq!(
+            state.get_health_status("primary").await,
+            HealthStatus::Healthy
+        );
+        assert!(
+            !check_and_perform_failback(&config, &state, &runtime).await,
+            "a tolerated failure must not qualify the original proxy for failback"
+        );
+        assert!(
+            !runtime.failback_delay_passed(0).await,
+            "a failed check must discard the previous recovery window"
+        );
+
+        config.settings.failback_delay_secs = 60;
+        state
+            .record_health_check("primary", true, Some(1.0), None, 3)
+            .await;
+        assert!(!check_and_perform_failback(&config, &state, &runtime).await);
+        assert!(runtime.failback_delay_passed(0).await);
+        assert!(!runtime.failback_delay_passed(60).await);
+        assert_eq!(
+            runtime.get_effective_proxy().await.as_deref(),
+            Some("secondary")
+        );
+        config.settings.failback_delay_secs = 0;
+        assert!(check_and_perform_failback(&config, &state, &runtime).await);
+
+        // A live endpoint invalidation must not reuse its persisted healthy history.
+        state.invalidate_observations(&["primary".into()]).await;
+        assert!(!check_and_perform_failback(&config, &state, &runtime).await);
+        assert!(!runtime.failback_delay_passed(0).await);
+    }
 
     struct RestoreEnv(&'static str, Option<std::ffi::OsString>);
 
@@ -687,6 +744,65 @@ mod tests {
         );
         slow_server.await??;
         fast_server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_probe_clears_recovery_before_an_incomplete_round_is_cancelled() -> Result<()> {
+        let (url, mut pending, slow_server) = pending_probe_server(1).await?;
+        let (failed, failed_server) =
+            response_server(b"HTTP/1.1 502 Bad Gateway\r\n\r\n".to_vec()).await?;
+        let mut config = concurrent_probe_config(&url, 2);
+        config.proxies[0].url = failed.url;
+        config.settings.consecutive_failures_threshold = 3;
+        let config = Arc::new(config);
+        let (_config_tx, config_rx) = watch::channel(config.clone());
+        let state = Arc::new(StateStore::new_for_testing());
+        state
+            .record_health_check("concurrent-probe-0", true, Some(1.0), None, 3)
+            .await;
+        let runtime = RuntimeState::new(Some("concurrent-probe-0".into()));
+        runtime.failover_to("concurrent-probe-1").await;
+        runtime.record_recovery_detected().await;
+        assert!(runtime.failback_delay_passed(0).await);
+        let state_task = state.clone();
+        let runtime_task = runtime.clone();
+        let round = tokio::spawn(async move {
+            run_health_checks(&config, &config_rx, &state_task, &runtime_task).await
+        });
+        let mut slow = timeout(Duration::from_secs(2), pending.recv())
+            .await?
+            .context("silent proxy did not receive its probe")?;
+        timeout(Duration::from_secs(2), async {
+            while runtime.failback_delay_passed(0).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("failed probe left the prior recovery window active")?;
+        assert_eq!(
+            state.get_health_status("concurrent-probe-0").await,
+            HealthStatus::Healthy,
+            "this failure must remain below the exclusion threshold"
+        );
+        assert!(
+            !state
+                .latest_health_check_succeeded("concurrent-probe-0")
+                .await
+        );
+        assert!(
+            !round.is_finished(),
+            "the other probe should still be pending"
+        );
+        round.abort();
+        assert!(round.await.unwrap_err().is_cancelled());
+        let mut byte = [0];
+        assert_eq!(
+            timeout(Duration::from_secs(1), slow.read(&mut byte)).await??,
+            0
+        );
+        slow_server.await??;
+        failed_server.await??;
         Ok(())
     }
 

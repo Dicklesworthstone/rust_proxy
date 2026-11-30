@@ -828,6 +828,16 @@ impl StateStore {
             .unwrap_or(HealthStatus::Unknown)
     }
 
+    /// Recovery requires the latest live probe to have succeeded. The health
+    /// failure threshold deliberately tolerates individual failures for an
+    /// active proxy, but that tolerance must not qualify it for failback.
+    pub async fn latest_health_check_succeeded(&self, proxy_id: &str) -> bool {
+        let state = self.live.read().await;
+        state.get(proxy_id).is_some_and(|stats| {
+            stats.health_status == HealthStatus::Healthy && stats.consecutive_failures == 0
+        })
+    }
+
     /// Get a list of proxy IDs that are currently healthy
     #[allow(dead_code)]
     pub async fn get_healthy_proxies(&self) -> Vec<String> {
@@ -953,8 +963,8 @@ struct RuntimeStateInner {
     failover_at: Option<DateTime<Utc>>,
     /// When last failover/failback occurred (for min interval check)
     last_switch_at: Option<DateTime<Utc>>,
-    /// Recovery detection timestamp (for failback delay)
-    recovery_detected_at: Option<DateTime<Utc>>,
+    /// Monotonic start of uninterrupted recovery (for failback delay).
+    recovery_detected_at: Option<Instant>,
     /// When all proxies first became unhealthy
     all_unhealthy_since: Option<DateTime<Utc>>,
     /// Monotonic timing controls policy activation; UTC is display metadata.
@@ -1228,7 +1238,7 @@ impl RuntimeState {
     pub async fn record_recovery_detected(&self) {
         let mut inner = self.inner.write().await;
         if inner.recovery_detected_at.is_none() {
-            inner.recovery_detected_at = Some(Utc::now());
+            inner.recovery_detected_at = Some(Instant::now());
             tracing::debug!(
                 proxy = ?inner.original_proxy,
                 "Original proxy recovery detected, starting failback timer"
@@ -1311,7 +1321,9 @@ impl RuntimeState {
         let inner = self.inner.read().await;
         inner
             .recovery_detected_at
-            .map(|t| Utc::now().signed_duration_since(t).num_seconds().max(0) as u64 >= delay_secs)
+            .map(|started| {
+                Instant::now().saturating_duration_since(started) >= Duration::from_secs(delay_secs)
+            })
             .unwrap_or(false)
     }
 
@@ -2629,6 +2641,28 @@ mod tests {
         state.rebase(Some("proxy-a".into())).await;
         assert!(state.can_switch(0).await);
         assert!(!state.can_switch(u64::MAX).await);
+    }
+
+    #[tokio::test]
+    async fn failback_recovery_uses_monotonic_elapsed_time_and_keeps_its_first_success() {
+        let state = RuntimeState::new(Some("primary".into()));
+        state.failover_to("secondary").await;
+        let started = Instant::now() - Duration::from_secs(2);
+        {
+            let mut inner = state.inner.write().await;
+            inner.recovery_detected_at = Some(started);
+            // UTC timestamps remain display metadata, even after a wall-clock jump.
+            inner.last_switch_at = Some(Utc::now() + chrono::Duration::hours(24));
+        }
+        state.record_recovery_detected().await;
+        assert_eq!(state.inner.read().await.recovery_detected_at, Some(started));
+        assert!(state.failback_delay_passed(1).await);
+        assert!(!state.failback_delay_passed(60).await);
+        assert!(!state.failback_delay_passed(u64::MAX).await);
+        state.clear_recovery_detected().await;
+        state.record_recovery_detected().await;
+        assert!(!state.failback_delay_passed(1).await);
+        assert!(state.failback_delay_passed(0).await);
     }
 
     #[tokio::test]
