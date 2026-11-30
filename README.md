@@ -150,6 +150,10 @@ rust_proxy proxy add mesh-us us-wa.proxymesh.com:31280 \
   --username-env PROXY_USER --password-env PROXY_PASS
 ```
 
+`proxy add` validates the endpoint and credential sources before saving. Use
+an HTTP proxy URL or a bare host and port. Environment-backed credentials may
+be provided in the daemon's environment when it starts.
+
 ### `rust_proxy proxy remove`
 Remove a proxy definition. Removing the active proxy in `single` mode disables
 routing and requests a clean daemon shutdown when the configuration change is
@@ -166,7 +170,14 @@ List configured proxies (no stats).
 
 ```bash
 rust_proxy proxy list
+rust_proxy proxy list --json
+rust_proxy proxy list --format toon
 ```
+
+When piped, `proxy list` returns an array of IDs and credential-free URLs.
+`proxy add` and `proxy remove` also accept `--json` and `--format` and return
+a success record after saving. Removal reports the remaining configured active
+proxy and whether routing is enabled.
 
 ### `rust_proxy targets add`
 Add a target domain with an optional provider hint.

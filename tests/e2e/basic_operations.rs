@@ -1530,6 +1530,90 @@ async fn proxy_credentials_are_redacted_without_modifying_persisted_configuratio
 }
 
 #[tokio::test]
+async fn proxy_inventory_machine_outputs_and_atomic_endpoint_admission() -> anyhow::Result<()> {
+    let harness = TestHarness::new().await?;
+    // Keep credential-bearing arguments out of the test harness's command log.
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rust_proxy"))
+            .arg("proxy")
+            .args(args)
+            .env("RUST_PROXY_CONFIG", &harness.config_path)
+            .env("RUST_PROXY_STATE_DIR", &harness.state_dir)
+            .env_remove("RUST_PROXY_OUTPUT_FORMAT")
+            .env_remove("TOON_DEFAULT_FORMAT")
+            .env_remove("RP_TEST_SERVICE_ONLY_PASSWORD")
+            .output()
+    };
+    let original = std::fs::read(&harness.config_path)?;
+    for args in [
+        vec!["add", "bad", "https://probe-user:probe-secret@localhost"],
+        vec!["add", "bad", "localhost:0"],
+        vec!["add", "bad", "localhost:80", "--password", "probe-secret"],
+        vec!["add", "bad", "http://probe%3Auser:probe-secret@localhost"],
+        vec![
+            "add",
+            "bad",
+            "localhost:80",
+            "--username",
+            "probe-user",
+            "--password-env",
+            "BAD=NAME",
+        ],
+    ] {
+        let result = run(&args)?;
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        for secret in ["probe-user", "probe-secret"] {
+            assert!(!String::from_utf8_lossy(&result.stderr).contains(secret));
+        }
+        assert_eq!(std::fs::read(&harness.config_path)?, original);
+    }
+
+    let added = run(&[
+        "add",
+        "one",
+        "http://probe-user@127.0.0.1:8080",
+        "--password-env",
+        "RP_TEST_SERVICE_ONLY_PASSWORD",
+    ])?;
+    assert!(added.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&added.stdout)?,
+        serde_json::json!({"ok":true, "added":true, "id":"one"})
+    );
+    for args in [
+        vec!["list"],
+        vec!["list", "--json"],
+        vec!["list", "--format", "toon"],
+    ] {
+        let listed = run(&args)?;
+        assert!(listed.status.success());
+        let rows: serde_json::Value = if args.contains(&"toon") {
+            toon_rust::try_decode(std::str::from_utf8(&listed.stdout)?, None)?.into()
+        } else {
+            serde_json::from_slice(&listed.stdout)?
+        };
+        assert_eq!(
+            rows,
+            serde_json::json!([{"id":"one","url":"http://127.0.0.1:8080"}])
+        );
+    }
+    let removed = run(&["remove", "one", "--json"])?;
+    assert!(removed.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&removed.stdout)?,
+        serde_json::json!({"ok":true, "removed":true, "id":"one","active_proxy":null,"routing_enabled":false})
+    );
+    let empty = run(&["list"])?;
+    assert!(empty.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&empty.stdout)?,
+        serde_json::json!([])
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn unsupported_proxy_transport_and_incomplete_auth_fail_before_listener_admission(
 ) -> anyhow::Result<()> {
     for (url, username) in [
@@ -1539,12 +1623,13 @@ async fn unsupported_proxy_transport_and_incomplete_auth_fail_before_listener_ad
         let harness = TestHarness::new().await?;
         assert!(
             harness
-                .run_command(&["proxy", "add", "rejected", url])
+                .run_command(&["proxy", "add", "rejected", "http://127.0.0.1:12345"])
                 .success
         );
         assert!(harness.run_command(&["activate", "rejected"]).success);
         let mut config: toml::Value =
             toml::from_str(&std::fs::read_to_string(&harness.config_path)?)?;
+        config["proxies"][0]["url"] = url.into();
         if let Some(username) = username {
             let mut auth = toml::Table::new();
             auth.insert("username".into(), username.into());

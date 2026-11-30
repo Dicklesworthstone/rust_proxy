@@ -24,6 +24,37 @@ impl ProxyAuth {
         url_user: Option<String>,
         url_pass: Option<String>,
     ) -> Result<(Option<String>, Option<String>)> {
+        self.resolve_with(url_user, url_pass, |key| {
+            // VarError::NotUnicode owns the raw secret; discard the original error.
+            std::env::var(key).map(Some).map_err(|_| {
+                anyhow::anyhow!("Proxy credential environment variable not set or not UTF-8")
+            })
+        })
+    }
+
+    /// Check the configured sources before saving. The service can receive its
+    /// environment independently of the shell running `proxy add`.
+    pub fn validate_for_storage(
+        &self,
+        url_user: Option<String>,
+        url_pass: Option<String>,
+    ) -> Result<()> {
+        self.resolve_with(url_user, url_pass, |key| {
+            anyhow::ensure!(
+                !key.is_empty() && !key.contains(['=', '\0']),
+                "Invalid proxy credential environment variable name"
+            );
+            Ok(None)
+        })?;
+        Ok(())
+    }
+
+    fn resolve_with(
+        &self,
+        url_user: Option<String>,
+        url_pass: Option<String>,
+        read_env: impl Fn(&str) -> Result<Option<String>>,
+    ) -> Result<(Option<String>, Option<String>)> {
         let user_present =
             self.username_env.is_some() || self.username.is_some() || url_user.is_some();
         let pass_present =
@@ -34,15 +65,7 @@ impl ProxyAuth {
         }
         let resolve_field = |env: &Option<String>, config: &Option<String>, url: Option<String>| {
             if let Some(key) = env {
-                std::env::var(key)
-                    .map(Some)
-                    // VarError::NotUnicode owns the raw secret. Do not retain
-                    // it in an anyhow cause that diagnostic formatting can expose.
-                    .map_err(|_| {
-                        anyhow::anyhow!(
-                            "Proxy credential environment variable not set or not UTF-8"
-                        )
-                    })
+                read_env(key)
             } else {
                 Ok(config.clone().or(url))
             }

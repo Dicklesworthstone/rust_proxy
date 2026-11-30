@@ -268,11 +268,17 @@ enum ProxyCmd {
         username_env: Option<String>,
         #[arg(long)]
         password_env: Option<String>,
+        #[command(flatten)]
+        output: OutputArgs,
     },
     /// Remove a proxy
-    Remove { id: String },
+    Remove {
+        id: String,
+        #[command(flatten)]
+        output: OutputArgs,
+    },
     /// List proxies (no stats)
-    List,
+    List(OutputArgs),
 }
 
 #[derive(Subcommand)]
@@ -448,7 +454,11 @@ async fn async_main() -> Result<()> {
             init_config(force, &output)?
         }
         Commands::Proxy { command } => {
-            let output = OutputDispatcher::from_flags(false, false, None);
+            let (ProxyCmd::List(args)
+            | ProxyCmd::Add { output: args, .. }
+            | ProxyCmd::Remove { output: args, .. }) = &command;
+            let output =
+                OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
             proxy_cmd(command, &output)?
         }
         Commands::Targets { command } => {
@@ -621,8 +631,8 @@ fn init_config(force: bool, output: &OutputDispatcher) -> Result<()> {
     Ok(())
 }
 
-fn proxy_cmd(cmd: ProxyCmd, _output: &OutputDispatcher) -> Result<()> {
-    let _mutation = if matches!(&cmd, ProxyCmd::List) {
+fn proxy_cmd(cmd: ProxyCmd, output: &OutputDispatcher) -> Result<()> {
+    let _mutation = if matches!(&cmd, ProxyCmd::List(_)) {
         None
     } else {
         Some(util::PersistenceLock::acquire(&config::config_path()?)?)
@@ -636,6 +646,7 @@ fn proxy_cmd(cmd: ProxyCmd, _output: &OutputDispatcher) -> Result<()> {
             password,
             username_env,
             password_env,
+            ..
         } => {
             if config.proxies.iter().any(|p| p.id == id) {
                 bail!("Proxy ID already exists: {}", id);
@@ -646,8 +657,10 @@ fn proxy_cmd(cmd: ProxyCmd, _output: &OutputDispatcher) -> Result<()> {
                 username_env,
                 password_env,
             };
+            let endpoint = util::parse_proxy_url(&url)?;
+            auth.validate_for_storage(endpoint.username, endpoint.password)?;
             config.proxies.push(ProxyConfig {
-                id,
+                id: id.clone(),
                 url,
                 auth,
                 priority: None,
@@ -655,9 +668,13 @@ fn proxy_cmd(cmd: ProxyCmd, _output: &OutputDispatcher) -> Result<()> {
                 weight: 100,
             });
             config.save()?;
-            println!("Proxy added.");
+            if output.mode().is_json() {
+                output.print_json(&serde_json::json!({"ok": true, "added": true, "id": id}));
+            } else {
+                output.print_plain("Proxy added.");
+            }
         }
-        ProxyCmd::Remove { id } => {
+        ProxyCmd::Remove { id, .. } => {
             let before = config.proxies.len();
             config.proxies.retain(|p| p.id != id);
             if config.proxies.len() == before {
@@ -678,14 +695,35 @@ fn proxy_cmd(cmd: ProxyCmd, _output: &OutputDispatcher) -> Result<()> {
                 config.settings.routing_enabled = false;
             }
             config.save()?;
-            println!("Proxy removed.");
-            if disable_routing {
-                println!("Routing disabled because no usable proxy selection remains; a running daemon will stop when it applies this change.");
+            if output.mode().is_json() {
+                output.print_json(&serde_json::json!({
+                    "ok": true,
+                    "removed": true,
+                    "id": id,
+                    "routing_enabled": config.settings.routing_enabled,
+                    "active_proxy": config.active_proxy,
+                }));
+            } else {
+                output.print_plain("Proxy removed.");
+                if disable_routing {
+                    output.print_plain("Routing disabled because no usable proxy selection remains; a running daemon will stop when it applies this change.");
+                }
             }
         }
-        ProxyCmd::List => {
-            for proxy in &config.proxies {
-                println!("{} -> {}", proxy.id, util::redact_proxy_url(&proxy.url));
+        ProxyCmd::List(_) => {
+            if output.mode().is_json() {
+                let proxies: Vec<_> = config.proxies.iter().map(|proxy| {
+                    serde_json::json!({"id": proxy.id, "url": util::redact_proxy_url(&proxy.url)})
+                }).collect();
+                output.print_json(&proxies);
+            } else {
+                for proxy in &config.proxies {
+                    output.print_plain(&format!(
+                        "{} -> {}",
+                        proxy.id,
+                        util::redact_proxy_url(&proxy.url)
+                    ));
+                }
             }
         }
     }
