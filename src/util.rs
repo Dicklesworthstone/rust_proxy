@@ -1283,7 +1283,11 @@ mod tests {
         assert_eq!(std::fs::read(&path)?, b"complete replacement configuration");
         assert_eq!(after.permissions().mode() & 0o7777, 0o640);
         assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
-        assert_ne!(after.ino(), before.ino(), "publication must replace atomically");
+        assert_ne!(
+            after.ino(),
+            before.ino(),
+            "publication must replace atomically"
+        );
         assert!(alias.symlink_metadata()?.file_type().is_symlink());
         assert_eq!(std::fs::read_link(alias)?, path);
         Ok(())

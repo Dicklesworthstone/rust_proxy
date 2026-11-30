@@ -1296,7 +1296,8 @@ fn is_timeout(error: &anyhow::Error) -> bool {
     })
 }
 
-/// Connect to upstream with exponential backoff retry
+/// Retry TCP failures, including each attempt's application deadline.
+/// The enclosing CONNECT operation retains its overall establishment budget.
 async fn connect_with_retry(upstream: &UpstreamProxy, config: &RetryConfig) -> Result<TcpStream> {
     let host = upstream.host.as_str();
     let port = upstream.port;
@@ -1307,7 +1308,8 @@ async fn connect_with_retry(upstream: &UpstreamProxy, config: &RetryConfig) -> R
         let connected =
             tokio::time::timeout(Duration::from_secs(5), connect_daemon_tcp(host, port))
                 .await
-                .context("Upstream TCP connect timed out")?;
+                .context("Upstream TCP connect timed out")
+                .and_then(|result| result);
         match connected {
             Ok(stream) => {
                 if attempt > 0 {
@@ -1343,13 +1345,15 @@ async fn connect_with_retry(upstream: &UpstreamProxy, config: &RetryConfig) -> R
         }
     }
 
-    Err(anyhow!(
+    let error = last_error.unwrap();
+    let message = format!(
         "Failed to connect to upstream {}:{} after {} attempts: {}",
         host,
         port,
         u64::from(config.max_retries) + 1,
-        last_error.unwrap()
-    ))
+        error
+    );
+    Err(error).context(message)
 }
 
 /// Runtime-gated test mode flag, resolved once per process so the production
@@ -2427,6 +2431,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tcp_retry_exhaustion_preserves_the_connection_refused_cause() -> Result<()> {
+        use socket2::{Domain, Protocol, Socket, Type};
+        // Reserve an address without listening so every actual connect is
+        // refused and another test cannot claim the port between attempts.
+        let reserved = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+        reserved.bind(&"127.0.0.1:0".parse::<SocketAddr>()?.into())?;
+        let address = reserved.local_addr()?.as_socket().unwrap();
+        let mut config = single_proxy_config(address);
+        config.proxies[0].id = "tcp-refusal-cause".to_string();
+        let upstream = UpstreamProxy::from_config(&config.proxies[0])?;
+        let error = tokio::time::timeout(
+            Duration::from_secs(3),
+            connect_with_retry(
+                &upstream,
+                &RetryConfig {
+                    max_retries: 2,
+                    initial_backoff_ms: 10,
+                    max_backoff_ms: 20,
+                },
+            ),
+        )
+        .await
+        .context("refused loopback address did not fail promptly")?
+        .expect_err("a bound, non-listening socket must refuse connects");
+        assert!(error.to_string().contains("after 3 attempts"));
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(|source| source.kind()),
+            Some(ErrorKind::ConnectionRefused),
+            "retry exhaustion must preserve the transport cause: {error:#}"
+        );
+        assert!(!is_timeout(&error));
+        assert_eq!(
+            metrics::CONNECTION_RETRIES
+                .with_label_values(&["tcp-refusal-cause"])
+                .get(),
+            2.0
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tcp_retry_recovers_after_a_real_connect_timeout() -> Result<()> {
+        let (full_listener, queued, address) = saturated_listener().await;
+        let mut config = single_proxy_config(address);
+        config.proxies[0].id = "tcp-timeout-recovery".to_string();
+        config.proxies[0].auth.username = Some("timeout-user".to_string());
+        config.proxies[0].auth.password = Some("timeout-password".to_string());
+        let upstream = UpstreamProxy::from_config(&config.proxies[0])?;
+        let expected_auth = upstream.auth_header();
+        let retries = metrics::CONNECTION_RETRIES.with_label_values(&["tcp-timeout-recovery"]);
+        let retry_config = RetryConfig::default();
+        let establishment = try_proxy_connect(
+            &upstream,
+            "timeout-recovery.invalid",
+            443,
+            &retry_config,
+        );
+        tokio::pin!(establishment);
+        let started = Instant::now();
+        // Keep the kernel's accept queue full until the product reports its
+        // first retry. Only the five-second application deadline can make
+        // progress; the listener never closes or rejects the pending SYN.
+        tokio::select! {
+            outcome = &mut establishment => {
+                let error = outcome.expect_err("a full accept queue must not establish a tunnel");
+                return Err(error).context("TCP timeout ended establishment instead of retrying");
+            }
+            waited = tokio::time::timeout(Duration::from_secs(7), async {
+                while retries.get() == 0.0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => {
+                waited.context("TCP timeout did not reach the configured retry")?;
+            }
+        }
+        assert!(started.elapsed() >= Duration::from_secs(5));
+        full_listener.set_nonblocking(true)?;
+        let listener = TcpListener::from_std(std::net::TcpListener::from(full_listener))?;
+        for _ in &queued {
+            let (socket, _) = listener.accept().await?;
+            drop(socket);
+        }
+        drop(queued);
+        let serving = async {
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).await?;
+                request.push(byte[0]);
+            }
+            assert!(request.starts_with(b"CONNECT timeout-recovery.invalid:443 HTTP/1.1\r\n"));
+            assert!(String::from_utf8(request)?.contains(&expected_auth));
+            socket
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nrecovered")
+                .await?;
+            Ok::<(), anyhow::Error>(())
+        };
+        // Both futures are owned by this test. A timeout or error drops every
+        // pending socket; no detached server or connection task survives it.
+        let ((mut socket, mut response), ()) =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::try_join!(&mut establishment, serving)
+            })
+            .await??;
+        tokio::time::timeout(Duration::from_secs(1), socket.read_to_end(&mut response)).await??;
+        assert_eq!(response, b"recovered");
+        assert_eq!(retries.get(), 1.0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn full_tcp_accept_queue_expires_connect_before_the_os_timeout() {
         let (_listener, _queued, addr) = saturated_listener().await;
         let config = single_proxy_config(addr);
@@ -2434,12 +2552,44 @@ mod tests {
         let started = Instant::now();
         let result = tokio::time::timeout(
             Duration::from_secs(7),
-            try_proxy_connect(&upstream, "target.invalid", 443, &RetryConfig::default()),
+            try_proxy_connect(
+                &upstream,
+                "target.invalid",
+                443,
+                &RetryConfig {
+                    max_retries: 0,
+                    ..RetryConfig::default()
+                },
+            ),
         )
         .await
         .expect("TCP connect must expire before the kernel's SYN retries");
         assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
         assert!(started.elapsed() >= Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn tcp_retry_timeouts_still_share_the_total_establishment_deadline() {
+        let (_listener, _queued, address) = saturated_listener().await;
+        let mut config = single_proxy_config(address);
+        config.proxies[0].id = "tcp-retry-total-budget".to_string();
+        let upstream = UpstreamProxy::from_config(&config.proxies[0]).unwrap();
+        let started = Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(12),
+            try_proxy_connect(&upstream, "target.invalid", 443, &RetryConfig::default()),
+        )
+        .await
+        .expect("configured retries must not multiply the overall CONNECT deadline")
+        .expect_err("the accept queue stays full throughout every attempt");
+        assert!(is_timeout(&error), "{error:#}");
+        assert!(started.elapsed() >= Duration::from_secs(10));
+        assert_eq!(
+            metrics::CONNECTION_RETRIES
+                .with_label_values(&["tcp-retry-total-budget"])
+                .get(),
+            1.0
+        );
     }
 
     #[test]
