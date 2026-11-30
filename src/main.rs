@@ -666,8 +666,22 @@ fn proxy_cmd(cmd: ProxyCmd, _output: &OutputDispatcher) -> Result<()> {
             if config.active_proxy.as_deref() == Some(&id) {
                 config.active_proxy = None;
             }
+            // Removing the selected upstream must not leave an enabled,
+            // unusable generation that hot-reload rejects while continuing
+            // to send traffic through the proxy the operator just removed.
+            // Use the same explicit shutdown intent as `deactivate`; a
+            // multi-proxy strategy can keep serving through its remaining peers.
+            let disable_routing = config.proxies.is_empty()
+                || (config.settings.load_balance_strategy == config::LoadBalanceStrategy::Single
+                    && config.active_proxy.is_none());
+            if disable_routing {
+                config.settings.routing_enabled = false;
+            }
             config.save()?;
             println!("Proxy removed.");
+            if disable_routing {
+                println!("Routing disabled because no usable proxy selection remains; a running daemon will stop when it applies this change.");
+            }
         }
         ProxyCmd::List => {
             for proxy in &config.proxies {
@@ -4288,22 +4302,27 @@ fn prepare_config_reload(
         }
     };
 
-    let report = validation::validate_config(&new_config, path);
-    if report.has_errors() {
-        tracing::warn!(
-            errors = report.error_count(),
-            warnings = report.warning_count(),
-            "Rejected invalid config on hot-reload; keeping last-known-good configuration"
-        );
-        return None;
-    }
+    // A typed disable request must remain usable even when other pending
+    // settings are invalid. The routing owner confirms that intent under the
+    // mutation lock and exits before DNS, firewall, or config publication.
+    if new_config.settings.routing_enabled {
+        let report = validation::validate_config(&new_config, path);
+        if report.has_errors() {
+            tracing::warn!(
+                errors = report.error_count(),
+                warnings = report.warning_count(),
+                "Rejected invalid config on hot-reload; keeping last-known-good configuration"
+            );
+            return None;
+        }
 
-    if let Err(error) = validate_daemon_proxy_selection(&new_config) {
-        tracing::warn!(
-            %error,
-            "Rejected unusable proxy selection on hot-reload; keeping last-known-good configuration"
-        );
-        return None;
+        if let Err(error) = validate_daemon_proxy_selection(&new_config) {
+            tracing::warn!(
+                %error,
+                "Rejected unusable proxy selection on hot-reload; keeping last-known-good configuration"
+            );
+            return None;
+        }
     }
 
     let pending = changed_restart_required_settings(&old.settings, &new_config.settings);

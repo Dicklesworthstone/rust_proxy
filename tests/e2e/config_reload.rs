@@ -1600,6 +1600,205 @@ async fn incomplete_proxy_selections_retain_traffic_until_repaired_or_disabled()
     Ok(())
 }
 
+fn remove_proxy_with_cli(home: &ReloadHome, id: &str) -> Result<toml::Value> {
+    let output = Command::new(env!("CARGO_BIN_EXE_rust_proxy"))
+        .args(["proxy", "remove", id])
+        .env("RUST_PROXY_CONFIG", &home.config_path)
+        .env(
+            "RUST_PROXY_STATE_DIR",
+            home.temp.path().join(".state/rust_proxy"),
+        )
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "proxy remove {id} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let config: toml::Value = toml::from_str(&std::fs::read_to_string(&home.config_path)?)?;
+    assert!(config["proxies"]
+        .as_array()
+        .context("saved proxy array")?
+        .iter()
+        .all(|proxy| proxy["id"].as_str() != Some(id)));
+    Ok(config)
+}
+
+async fn wait_for_proxy_removal_shutdown(
+    child: &mut ChildGuard,
+    addr: std::net::SocketAddr,
+) -> Result<()> {
+    tokio::time::timeout(RELOAD_BUDGET, async {
+        loop {
+            if let Some(status) = child.0.try_wait()? {
+                anyhow::ensure!(
+                    status.success(),
+                    "removed-proxy daemon exited with {status}"
+                );
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("daemon kept running after its usable proxy selection was removed")??;
+    assert!(TcpStream::connect(addr).await.is_err());
+    Ok(())
+}
+
+/// A successful remove must not become a rejected reload that keeps using
+/// the deleted upstream. An unrelated removal must keep the selected route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_proxy_remove_stops_single_mode_only_when_its_selection_is_removed() -> Result<()> {
+    require_non_root();
+    let alpha = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let beta = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let gamma = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    let addr = ([127, 0, 0, 1], port).into();
+    let home = write_test_config(alpha.port, port, "alpha")?;
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&home.config_path)?)?;
+    reload_fields_add_proxy(&mut config, "beta", beta.port, 1)?;
+    reload_fields_add_proxy(&mut config, "gamma", gamma.port, 2)?;
+    std::fs::write(&home.config_path, toml::to_string(&config)?)?;
+    let mut child = reload_fields_spawn(&home)?;
+    let applied = reload_fields_wait(&home, &mut child, |_| true).await?;
+    reload_fields_traffic(
+        addr,
+        &[(&alpha, 2), (&beta, 0), (&gamma, 0)],
+        "before removal",
+    )
+    .await?;
+
+    let generation = reload_fields_generation(&applied)?;
+    let saved = remove_proxy_with_cli(&home, "gamma")?;
+    assert_eq!(saved["active_proxy"].as_str(), Some("alpha"));
+    assert_eq!(saved["settings"]["routing_enabled"].as_bool(), Some(true));
+    reload_fields_wait(&home, &mut child, |status| {
+        reload_fields_generation(status).is_ok_and(|next| next > generation)
+    })
+    .await?;
+    reload_fields_traffic(
+        addr,
+        &[(&alpha, 2), (&beta, 0), (&gamma, 0)],
+        "inactive removal",
+    )
+    .await?;
+
+    let saved = remove_proxy_with_cli(&home, "alpha")?;
+    assert!(saved.get("active_proxy").is_none());
+    assert_eq!(saved["settings"]["routing_enabled"].as_bool(), Some(false));
+    assert_eq!(
+        saved["proxies"]
+            .as_array()
+            .context("remaining proxy")?
+            .len(),
+        1
+    );
+    wait_for_proxy_removal_shutdown(&mut child, addr).await?;
+    assert_eq!(reload_fields_client_count(&beta), 0);
+    assert_eq!(reload_fields_client_count(&gamma), 0);
+    Ok(())
+}
+
+/// Balanced routing can lose its active hint and continue through retained
+/// peers, but removing its final upstream must explicitly stop the daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_proxy_remove_keeps_balanced_peers_until_the_last_proxy_is_removed() -> Result<()> {
+    require_non_root();
+    let alpha = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let beta = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    let addr = ([127, 0, 0, 1], port).into();
+    let home = write_test_config(alpha.port, port, "alpha")?;
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&home.config_path)?)?;
+    reload_fields_add_proxy(&mut config, "beta", beta.port, 1)?;
+    config["settings"]
+        .as_table_mut()
+        .context("settings")?
+        .insert("load_balance_strategy".into(), "round_robin".into());
+    std::fs::write(&home.config_path, toml::to_string(&config)?)?;
+    let mut child = reload_fields_spawn(&home)?;
+    let applied = reload_fields_wait(&home, &mut child, |_| true).await?;
+    reload_fields_traffic(addr, &[(&alpha, 2), (&beta, 2)], "balanced baseline").await?;
+
+    let generation = reload_fields_generation(&applied)?;
+    let saved = remove_proxy_with_cli(&home, "alpha")?;
+    assert!(saved.get("active_proxy").is_none());
+    assert_eq!(saved["settings"]["routing_enabled"].as_bool(), Some(true));
+    reload_fields_wait(&home, &mut child, |status| {
+        reload_fields_generation(status).is_ok_and(|next| next > generation)
+    })
+    .await?;
+    reload_fields_traffic(addr, &[(&alpha, 0), (&beta, 3)], "retained balanced peer").await?;
+
+    let saved = remove_proxy_with_cli(&home, "beta")?;
+    assert_eq!(saved["settings"]["routing_enabled"].as_bool(), Some(false));
+    assert!(saved["proxies"]
+        .as_array()
+        .context("empty proxy list")?
+        .is_empty());
+    wait_for_proxy_removal_shutdown(&mut child, addr).await?;
+    Ok(())
+}
+
+/// Rejected settings must never prevent an explicit stop request. The disabled
+/// generation is control intent only; its invalid fields must not become live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_proxy_remove_honors_shutdown_despite_rejected_pending_settings() -> Result<()> {
+    require_non_root();
+    let alpha = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let beta = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    let addr = ([127, 0, 0, 1], port).into();
+    let home = write_test_config(alpha.port, port, "alpha")?;
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&home.config_path)?)?;
+    reload_fields_add_proxy(&mut config, "beta", beta.port, 1)?;
+    std::fs::write(&home.config_path, toml::to_string(&config)?)?;
+    let mut child = reload_fields_spawn(&home)?;
+    let initial = reload_fields_wait(&home, &mut child, |_| true).await?;
+    let generation = reload_fields_generation(&initial)?;
+    reload_fields_traffic(addr, &[(&alpha, 2), (&beta, 0)], "valid baseline").await?;
+
+    // Both values deserialize successfully but are invalid for an enabled
+    // daemon. Include a restart-only field and a live scheduling field.
+    config["settings"]["listen_port"] = 0.into();
+    config["settings"]
+        .as_table_mut()
+        .context("settings table")?
+        .insert("health_check_interval_secs".into(), 0.into());
+    let staged = home.config_path.with_extension("new");
+    std::fs::write(&staged, toml::to_string(&config)?)?;
+    std::fs::rename(&staged, &home.config_path)?;
+    let rejected = reload_fields_wait(&home, &mut child, |status| {
+        status["daemon"]["snapshot"]["applied"]["last_reload_result"] == "rejected"
+    })
+    .await?;
+    assert_eq!(reload_fields_generation(&rejected)?, generation);
+    assert_eq!(
+        rejected["daemon"]["snapshot"]["applied"]["config"]["settings"]["listen_port"],
+        port
+    );
+    assert_eq!(rejected["effective_proxy"], "alpha");
+    reload_fields_traffic(
+        addr,
+        &[(&alpha, 2), (&beta, 0)],
+        "invalid edit retained baseline",
+    )
+    .await?;
+
+    let saved = remove_proxy_with_cli(&home, "alpha")?;
+    assert!(saved.get("active_proxy").is_none());
+    assert_eq!(saved["settings"]["routing_enabled"].as_bool(), Some(false));
+    assert_eq!(saved["settings"]["listen_port"].as_integer(), Some(0));
+    assert_eq!(
+        saved["settings"]["health_check_interval_secs"].as_integer(),
+        Some(0)
+    );
+    wait_for_proxy_removal_shutdown(&mut child, addr).await?;
+    assert_eq!(reload_fields_client_count(&beta), 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn invalid_config_edit_keeps_last_known_good() -> Result<()> {
     require_non_root();

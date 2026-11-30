@@ -151,7 +151,11 @@ rust_proxy proxy add mesh-us us-wa.proxymesh.com:31280 \
 ```
 
 ### `rust_proxy proxy remove`
-Remove a proxy definition.
+Remove a proxy definition. Removing the active proxy in `single` mode disables
+routing and requests a clean daemon shutdown when the configuration change is
+applied. Balanced strategies continue through their remaining proxies; removing
+the final proxy disables routing in every strategy. Use `activate <id>` to
+select a replacement and re-enable routing.
 
 ```bash
 rust_proxy proxy remove mesh-us
