@@ -1155,37 +1155,48 @@ async fn connect_tunnel_once(
     Ok((upstream_socket, trailer))
 }
 
-/// Read one bounded HTTP/1.x response head, preserving tunnel/body bytes that
-/// arrive in the same read. The cap applies to the head, not those early bytes.
+/// Read through informational responses to the final HTTP/1.x head. Limit
+/// the cumulative header bytes; bytes after the final head belong to the
+/// established tunnel or GET response body and must be preserved verbatim.
 pub(crate) async fn read_response_head<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
 ) -> Result<(u16, Vec<u8>)> {
     let mut header_buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 512];
-    let header_end = loop {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            return Err(anyhow!("Upstream proxy closed connection during CONNECT"));
-        }
-        let search_start = header_buf.len().saturating_sub(3);
-        header_buf.extend_from_slice(&tmp[..n]);
+    let mut head_start = 0;
+    let mut search_start = 0;
+    loop {
         if let Some(pos) = header_buf[search_start..]
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
         {
-            let pos = search_start + pos;
-            let end = pos + 4;
+            let end = search_start + pos + 4;
             if end > CONNECT_HEADER_LIMIT {
                 return Err(anyhow!("Proxy response header too large"));
             }
-            break end;
+            let status = parse_response_head(&header_buf[head_start..end])?;
+            if status == 101 || status >= 200 {
+                // A protocol switch has no subsequent HTTP response. Return
+                // 101 immediately so CONNECT and health GET reject it.
+                return Ok((status, header_buf.split_off(end)));
+            }
+            head_start = end;
+            search_start = end;
+            continue;
         }
         if header_buf.len() >= CONNECT_HEADER_LIMIT {
             return Err(anyhow!("Proxy response header too large"));
         }
-    };
+        search_start = head_start.max(header_buf.len().saturating_sub(3));
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Err(anyhow!("Upstream proxy closed connection during CONNECT"));
+        }
+        header_buf.extend_from_slice(&tmp[..n]);
+    }
+}
 
-    let header_bytes = &header_buf[..header_end];
+fn parse_response_head(header_bytes: &[u8]) -> Result<u16> {
     let status_end = header_bytes
         .windows(2)
         .position(|w| w == b"\r\n")
@@ -1213,7 +1224,7 @@ pub(crate) async fn read_response_head<S: tokio::io::AsyncRead + Unpin>(
     if !(100..600).contains(&status_code) {
         return Err(anyhow!("Proxy response invalid status code: {status_code}"));
     }
-    for line in header_bytes[status_end + 2..header_end - 2].split(|b| *b == b'\n') {
+    for line in header_bytes[status_end + 2..header_bytes.len() - 2].split(|b| *b == b'\n') {
         if line.is_empty() {
             continue;
         }
@@ -1236,8 +1247,7 @@ pub(crate) async fn read_response_head<S: tokio::io::AsyncRead + Unpin>(
             return Err(anyhow!("Proxy response has invalid header name"));
         }
     }
-    let trailer = header_buf[header_end..].to_vec();
-    Ok((status_code, trailer))
+    Ok(status_code)
 }
 
 /// Forward post-CONNECT-header bytes to the client, mirroring the primary path's
@@ -2188,6 +2198,26 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn informational_responses_preserve_the_final_status_and_tunnel_bytes() -> Result<()> {
+        let addr = spawn_scripted_proxy(
+            &[
+                (0, b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early"),
+                (10, b" Hints\r\nLink: </asset>\r\n\r"),
+                (10, b"\nHTTP/1.1 200 OK\r\n\r\n\x00\xffearly"),
+            ],
+            false,
+        )
+        .await;
+        let config = single_proxy_config(addr);
+        let upstream = UpstreamProxy::from_config(&config.proxies[0])?;
+        let (mut socket, mut payload) =
+            try_proxy_connect(&upstream, "target.invalid", 443, &RetryConfig::default()).await?;
+        tokio::time::timeout(Duration::from_secs(1), socket.read_to_end(&mut payload)).await??;
+        assert_eq!(payload, b"\x00\xffearly");
+        Ok(())
+    }
+
     /// Pins read_response_head's version/status/cap framing and
     /// try_proxy_connect's 2xx gate and post-header byte preservation.
     #[tokio::test]
@@ -2205,6 +2235,26 @@ mod tests {
             (
                 "407",
                 b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n".to_vec(),
+                false,
+            ),
+            (
+                "informational_then_auth_required",
+                b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 407\r\n\r\n".to_vec(),
+                false,
+            ),
+            (
+                "informational_then_eof",
+                b"HTTP/1.1 100 Continue\r\n\r\n".to_vec(),
+                false,
+            ),
+            (
+                "unexpected_switch",
+                b"HTTP/1.1 101 Switching Protocols\r\n\r\nHTTP/1.1 200\r\n\r\n".to_vec(),
+                false,
+            ),
+            (
+                "malformed_informational",
+                b"HTTP/1.1 103 Early Hints\r\nbad header\r\n\r\nHTTP/1.1 200\r\n\r\n".to_vec(),
                 false,
             ),
             ("502", b"HTTP/1.1 502 Bad Gateway\r\n\r\n".to_vec(), false),
@@ -2234,6 +2284,20 @@ mod tests {
             let mut response = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
             response.resize(size - 4, b'x');
             response.extend_from_slice(b"\r\n\r\n");
+            cases.push((name, response, accepted));
+        }
+        for (name, size, accepted) in [
+            ("informational_chain_at_cap", CONNECT_HEADER_LIMIT, true),
+            (
+                "informational_chain_over_cap",
+                CONNECT_HEADER_LIMIT + 1,
+                false,
+            ),
+        ] {
+            let mut response = b"HTTP/1.1 103 Early Hints\r\nX-Pad: ".to_vec();
+            let tail = b"\r\n\r\nHTTP/1.1 200 OK\r\n\r\n";
+            response.resize(size - tail.len(), b'x');
+            response.extend_from_slice(tail);
             cases.push((name, response, accepted));
         }
         for (name, response, accepted) in cases {
