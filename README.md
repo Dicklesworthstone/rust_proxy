@@ -790,7 +790,13 @@ Health checks use the same authenticated, bounded CONNECT parser as forwarding.
 `407` means the proxy is unusable with the configured credentials. A `GET http://...`
 target sends an absolute-form proxy request; `GET https://...` establishes an
 authenticated CONNECT tunnel, validates TLS against native trust, and sends GET
-to the origin without proxy credentials. GET health requires a 2xx response.
+to the origin without proxy credentials. GET health requires a complete 2xx
+response within the probe deadline, including its declared body and chunked
+trailers. Truncated, stalled, or conflicting framing fails the check. Health
+responses are limited to 1 MiB of body and framing bytes, with an 8 KiB limit
+per chunk/trailer line; choose a small health endpoint. Only chunked transfer
+encoding is supported. A 204 needs no body, and a 205 must have a correctly
+terminated empty body. CONNECT checks remain tunnel-establishment probes.
 Each proxy's optional `health_check_url` overrides the global target with a GET.
 Health deadlines are the configured timeout capped at ten seconds, covering the
 entire probe; established forwarding tunnels do not have this idle timeout.

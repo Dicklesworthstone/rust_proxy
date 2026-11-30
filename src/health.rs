@@ -1,18 +1,25 @@
 use crate::config::{AppConfig, HealthCheckTarget, ProxyConfig};
 use crate::metrics;
-use crate::proxy::{read_response_head, try_proxy_connect, RetryConfig, UpstreamProxy};
+use crate::proxy::{
+    read_response_head_with_headers, try_proxy_connect, ResponseHead, RetryConfig, UpstreamProxy,
+};
 use crate::state::{HealthStatus, RuntimeState, StateStore};
 use anyhow::{Context, Result};
 use futures::{stream, FutureExt, StreamExt};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::{timeout, Instant};
 
 /// Bound simultaneous sockets without letting a silent proxy delay its peers.
 pub(crate) const MAX_CONCURRENT_HEALTH_CHECKS: usize = 32;
+
+// Health endpoints should be small. Bound bytes drained, including chunk
+// framing, without buffering a whole response or extending the probe deadline.
+const MAX_HEALTH_BODY_BYTES: u64 = 1024 * 1024;
+const MAX_HEALTH_BODY_LINE_BYTES: u64 = 8192;
 
 type HealthTlsConfig = futures::future::Shared<
     futures::future::BoxFuture<
@@ -262,10 +269,317 @@ async fn send_get<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     let request =
         format!("GET {target} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {user_agent}\r\nConnection: close\r\n{auth}\r\n");
     stream.write_all(request.as_bytes()).await?;
-    let (status, _) = read_response_head(stream).await?;
-    if !(200..300).contains(&status) {
-        anyhow::bail!("Health GET failed: HTTP status {status}");
+    let response = read_response_head_with_headers(stream).await?;
+    if !(200..300).contains(&response.status) {
+        anyhow::bail!("Health GET failed: HTTP status {}", response.status);
     }
+    finish_get_response(stream, response).await
+}
+
+enum HealthBodyFraming {
+    Empty,
+    Length(u64),
+    Chunked,
+    CloseDelimited,
+}
+
+/// RFC 9112 sections 6.3 and 8: a successful status alone does not make an
+/// incomplete GET response usable. CONNECT retains its separate tunnel rules.
+fn health_body_framing(response: &ResponseHead) -> Result<HealthBodyFraming> {
+    if matches!(response.status, 100..=199 | 204 | 304) {
+        return Ok(HealthBodyFraming::Empty);
+    }
+    let mut length = None;
+    let mut has_transfer_encoding = false;
+    let mut chunked_count = 0;
+    for line in response.headers.split(|byte| *byte == b'\n').skip(1) {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        let colon = line
+            .iter()
+            .position(|byte| *byte == b':')
+            .context("Invalid health GET response field")?;
+        let name = &line[..colon];
+        let value = &line[colon + 1..];
+        if name.eq_ignore_ascii_case(b"content-length") {
+            for value in value.split(|byte| *byte == b',') {
+                let value = trim_ows(value);
+                anyhow::ensure!(
+                    !value.is_empty() && value.iter().all(u8::is_ascii_digit),
+                    "Invalid health GET Content-Length"
+                );
+                let parsed = std::str::from_utf8(value)?
+                    .parse::<u64>()
+                    .context("Invalid health GET Content-Length")?;
+                anyhow::ensure!(
+                    length.is_none_or(|previous| previous == parsed),
+                    "Conflicting health GET Content-Length values"
+                );
+                length = Some(parsed);
+            }
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            has_transfer_encoding = true;
+            let mut value = trim_ows(value);
+            loop {
+                let coding = framing_token(&mut value)?;
+                // GET advertises no TE extensions. RFC 9112 section 7.4
+                // therefore permits only chunked; silently ignoring another
+                // coding would claim usable content without decoding it.
+                anyhow::ensure!(
+                    coding.eq_ignore_ascii_case(b"chunked"),
+                    "Unsupported health GET transfer coding"
+                );
+                chunked_count += 1;
+                value = trim_ows(value);
+                anyhow::ensure!(
+                    !value.starts_with(b";"),
+                    "Health GET chunked coding has parameters"
+                );
+                if value.is_empty() {
+                    break;
+                }
+                anyhow::ensure!(value[0] == b',', "Invalid health GET Transfer-Encoding");
+                value = trim_ows(&value[1..]);
+            }
+        }
+    }
+    anyhow::ensure!(
+        !has_transfer_encoding || length.is_none(),
+        "Ambiguous health GET framing: both Transfer-Encoding and Content-Length"
+    );
+    anyhow::ensure!(chunked_count <= 1, "Repeated health GET chunked coding");
+    if has_transfer_encoding {
+        let version = response
+            .headers
+            .split(u8::is_ascii_whitespace)
+            .find(|field| !field.is_empty());
+        anyhow::ensure!(
+            version == Some(b"HTTP/1.1".as_slice()),
+            "Health GET Transfer-Encoding requires HTTP/1.1"
+        );
+        return Ok(HealthBodyFraming::Chunked);
+    }
+    Ok(length.map_or(HealthBodyFraming::CloseDelimited, HealthBodyFraming::Length))
+}
+
+async fn finish_get_response<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    response: ResponseHead,
+) -> Result<()> {
+    let framing = health_body_framing(&response)?;
+    // Unlike 204, 205 still needs an explicitly empty message framing (or
+    // clean EOF), but it must not contain content. Do not skip chunk trailers.
+    let no_content = response.status == 205;
+    // The shared header reader can receive the first body bytes in the same
+    // packet. Consume those before reading the socket, including over TLS.
+    let mut body = BufReader::new(response.body_prefix.as_slice().chain(stream));
+    match framing {
+        HealthBodyFraming::Empty => Ok(()),
+        HealthBodyFraming::Length(length) => {
+            anyhow::ensure!(
+                !no_content || length == 0,
+                "Health GET 205 response contains content"
+            );
+            check_health_body_limit(length)?;
+            drain_exact_body(&mut body, length).await
+        }
+        HealthBodyFraming::CloseDelimited => {
+            let limit = if no_content {
+                1
+            } else {
+                MAX_HEALTH_BODY_BYTES + 1
+            };
+            let size = tokio::io::copy(&mut body.take(limit), &mut tokio::io::sink())
+                .await
+                .context("Health GET response body read failed")?;
+            anyhow::ensure!(
+                !no_content || size == 0,
+                "Health GET 205 response contains content"
+            );
+            check_health_body_limit(size)
+        }
+        HealthBodyFraming::Chunked => {
+            let mut remaining = MAX_HEALTH_BODY_BYTES;
+            loop {
+                let line = read_body_line(&mut body, &mut remaining).await?;
+                let digits = line
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_hexdigit())
+                    .count();
+                anyhow::ensure!(digits > 0, "Invalid health GET chunk size");
+                let length = u64::from_str_radix(std::str::from_utf8(&line[..digits])?, 16)
+                    .context("Invalid health GET chunk size")?;
+                let mut extensions = &line[digits..];
+                chunk_extensions(&mut extensions)?;
+                anyhow::ensure!(extensions.is_empty(), "Invalid health GET chunk extension");
+                anyhow::ensure!(
+                    !no_content || length == 0,
+                    "Health GET 205 response contains content"
+                );
+                if length == 0 {
+                    loop {
+                        let trailer = read_body_line(&mut body, &mut remaining).await?;
+                        if trailer.is_empty() {
+                            return Ok(());
+                        }
+                        validate_body_trailer(&trailer)?;
+                    }
+                }
+                anyhow::ensure!(
+                    length <= remaining,
+                    "Health GET response exceeds 1 MiB limit"
+                );
+                remaining -= length;
+                drain_exact_body(&mut body, length).await?;
+                anyhow::ensure!(remaining >= 2, "Health GET response exceeds 1 MiB limit");
+                remaining -= 2;
+                let mut delimiter = [0; 2];
+                body.read_exact(&mut delimiter)
+                    .await
+                    .context("Incomplete health GET chunk delimiter")?;
+                anyhow::ensure!(delimiter == *b"\r\n", "Invalid health GET chunk delimiter");
+            }
+        }
+    }
+}
+
+fn check_health_body_limit(size: u64) -> Result<()> {
+    anyhow::ensure!(
+        size <= MAX_HEALTH_BODY_BYTES,
+        "Health GET response exceeds 1 MiB limit"
+    );
+    Ok(())
+}
+
+async fn drain_exact_body<R: AsyncRead + Unpin>(body: &mut R, length: u64) -> Result<()> {
+    let received = tokio::io::copy(&mut body.take(length), &mut tokio::io::sink())
+        .await
+        .context("Health GET response body read failed")?;
+    anyhow::ensure!(received == length, "Incomplete health GET response body");
+    Ok(())
+}
+
+async fn read_body_line<R: AsyncBufRead + Unpin>(
+    body: &mut R,
+    remaining: &mut u64,
+) -> Result<Vec<u8>> {
+    let mut line = Vec::new();
+    let read = body
+        .take((*remaining + 1).min(MAX_HEALTH_BODY_LINE_BYTES + 1))
+        .read_until(b'\n', &mut line)
+        .await
+        .context("Health GET framing read failed")? as u64;
+    anyhow::ensure!(
+        read <= *remaining,
+        "Health GET response exceeds 1 MiB limit"
+    );
+    *remaining -= read;
+    anyhow::ensure!(
+        read <= MAX_HEALTH_BODY_LINE_BYTES,
+        "Health GET framing line too large"
+    );
+    anyhow::ensure!(
+        line.ends_with(b"\r\n"),
+        "Incomplete or invalid health GET framing line"
+    );
+    line.truncate(line.len() - 2);
+    Ok(line)
+}
+
+fn trim_ows(value: &[u8]) -> &[u8] {
+    let whitespace = |byte: &u8| matches!(byte, b' ' | b'\t');
+    let start = value.iter().take_while(|byte| whitespace(byte)).count();
+    let value = &value[start..];
+    let end = value.len()
+        - value
+            .iter()
+            .rev()
+            .take_while(|byte| whitespace(byte))
+            .count();
+    &value[..end]
+}
+
+fn is_framing_token(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+}
+
+fn framing_token<'a>(value: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let length = value
+        .iter()
+        .take_while(|byte| is_framing_token(**byte))
+        .count();
+    anyhow::ensure!(length > 0, "Invalid health GET transfer framing token");
+    let (token, rest) = value.split_at(length);
+    *value = rest;
+    Ok(token)
+}
+
+/// Validate chunk extensions' token/quoted-string syntax. Unknown extension
+/// values are ignored without reflecting their bytes in diagnostics.
+fn chunk_extensions(value: &mut &[u8]) -> Result<()> {
+    loop {
+        *value = trim_ows(value);
+        if !value.starts_with(b";") {
+            return Ok(());
+        }
+        *value = trim_ows(&value[1..]);
+        framing_token(value)?;
+        *value = trim_ows(value);
+        if !value.starts_with(b"=") {
+            continue;
+        }
+        *value = trim_ows(&value[1..]);
+        if !value.starts_with(b"\"") {
+            framing_token(value)?;
+            continue;
+        }
+        *value = &value[1..];
+        loop {
+            let (&byte, rest) = value
+                .split_first()
+                .context("Incomplete health GET quoted framing parameter")?;
+            *value = rest;
+            if byte == b'"' {
+                break;
+            }
+            let byte = if byte == b'\\' {
+                let (&escaped, rest) = value
+                    .split_first()
+                    .context("Incomplete health GET framing escape")?;
+                *value = rest;
+                escaped
+            } else {
+                byte
+            };
+            anyhow::ensure!(
+                byte == b'\t' || byte >= b' ' && byte != 127,
+                "Invalid health GET quoted framing parameter"
+            );
+        }
+    }
+}
+
+fn validate_body_trailer(line: &[u8]) -> Result<()> {
+    let colon = line
+        .iter()
+        .position(|byte| *byte == b':')
+        .context("Invalid health GET trailer field")?;
+    let name = &line[..colon];
+    anyhow::ensure!(
+        !name.is_empty()
+            && name.iter().all(|byte| is_framing_token(*byte))
+            && line[colon + 1..]
+                .iter()
+                .all(|byte| *byte == b'\t' || *byte >= b' ' && *byte != 127),
+        "Invalid health GET trailer field"
+    );
+    anyhow::ensure!(
+        !name.eq_ignore_ascii_case(b"content-length")
+            && !name.eq_ignore_ascii_case(b"transfer-encoding"),
+        "Health GET trailer cannot change response framing"
+    );
     Ok(())
 }
 
@@ -653,8 +967,16 @@ mod tests {
             let request = read_request(&mut stream).await?;
             // Force a split status token and split final delimiter over real TCP.
             for chunk in response.chunks(2) {
-                if stream.write_all(chunk).await.is_err() {
-                    break; // Rejection controls may close before the whole oversized head.
+                if let Err(error) = stream.write_all(chunk).await {
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                    ) {
+                        break; // A rejection control can close before the full response.
+                    }
+                    return Err(error).context("Failed writing fragmented health fixture");
                 }
                 tokio::task::yield_now().await;
             }
@@ -1199,6 +1521,202 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_get_requires_complete_framed_responses() -> Result<()> {
+        for response in [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5, 05\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.0 200 OK\r\n\r\nclose-delimited body",
+            b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nsun",
+            b"HTTP/1.1 200 OK\r\ntRaNsFeR-EnCoDiNg: cHuNkEd\r\n\r\n5;ignored=\"semi;comma,quote\\\"\"\r\nhello\r\n0;finished\r\nX-Probe: complete\r\n\r\n",
+            b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Probe: empty\r\n\r\n",
+            b"HTTP/1.1 205 Reset Content\r\n\r\n",
+        ] {
+            let (mut proxy, server) = response_server(response.to_vec()).await?;
+            proxy.health_check_url = Some("http://body.invalid/health".into());
+            let result = check_proxy_health(&proxy, 2000, &HealthCheckTarget::default()).await;
+            assert!(result.success, "{:?}", result.failure_reason);
+            assert!(server.await??.starts_with("GET http://body.invalid/health HTTP/1.1"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_get_rejects_truncation_ambiguous_lengths_and_malformed_chunks() -> Result<()> {
+        for response in [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\nhi",
+            b"HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\nhi",
+            b"HTTP/1.1 200 OK\r\nContent-Length: \r\n\r\nhi",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2, 3\r\n\r\nhi",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nencoded bytes",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\nencoded bytes",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: redaction-body-token\r\n\r\n",
+            b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"HTTP/1.1 205 Reset Content\r\nContent-Length: 1\r\n\r\nx",
+            b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+            b"HTTP/1.1 205 Reset Content\r\n\r\nx",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: \r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked;name=value\r\n\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nz\r\nredaction-body-token\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nheyXX0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Probe: redaction-body-token",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX Invalid: redaction-body-token\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;name=\"redaction-body-token\r\nhello\r\n0\r\n\r\n",
+        ] {
+            let (mut proxy, server) = response_server(response.to_vec()).await?;
+            proxy.health_check_url = Some("http://body.invalid/health".into());
+            let result = check_proxy_health(&proxy, 2000, &HealthCheckTarget::default()).await;
+            assert!(!result.success, "incomplete/malformed GET was reported healthy");
+            assert!(!result.failure_reason.unwrap_or_default().contains("redaction-body-token"));
+            server.await??;
+        }
+        Ok(())
+    }
+
+    async fn get_body_server(
+        response: Vec<u8>,
+        hold_open: bool,
+        allow_early_rejection: bool,
+    ) -> Result<(ProxyConfig, tokio::task::JoinHandle<Result<()>>)> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = ProxyConfig {
+            id: "get-body".into(),
+            url: format!("http://{}", listener.local_addr()?),
+            auth: ProxyAuth::default(),
+            priority: None,
+            health_check_url: Some("http://body.invalid/health".into()),
+            weight: 100,
+        };
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            anyhow::ensure!(read_request(&mut stream).await?.starts_with("GET "));
+            if let Err(error) = stream.write_all(&response).await {
+                if allow_early_rejection
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                    )
+                {
+                    return Ok(());
+                }
+                return Err(error).context("Failed writing health body fixture");
+            }
+            if hold_open {
+                // No fixture timeout/EOF can complete the response for the
+                // client. It must finish the framing or enforce its own budget.
+                let mut byte = [0];
+                anyhow::ensure!(
+                    stream.read(&mut byte).await? == 0,
+                    "probe socket stayed open"
+                );
+            }
+            Ok(())
+        });
+        Ok((proxy, server))
+    }
+
+    #[tokio::test]
+    async fn http_get_completes_fixed_chunked_and_bodyless_responses_without_eof() -> Result<()> {
+        for (response, expected) in [
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".as_slice(), true),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", true),
+            (b"HTTP/1.1 204 No Content\r\n\r\n", true),
+            (b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n", true),
+            (b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Probe: empty\r\n\r\n", true),
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Probe: done\r\n\r\n", true),
+            // Status policy remains 2xx-only, even for a bodyless 304.
+            (b"HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n", false),
+        ] {
+            let (proxy, server) = get_body_server(response.to_vec(), true, false).await?;
+            let result = check_proxy_health(&proxy, 1000, &HealthCheckTarget::default()).await;
+            assert_eq!(result.success, expected, "{:?}", result.failure_reason);
+            assert_ne!(result.failure_reason.as_deref(), Some("Connection timeout"));
+            timeout(Duration::from_secs(1), server).await???;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_get_bodies_use_the_existing_probe_deadline_and_release_sockets() -> Result<()>
+    {
+        for response in [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi".as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Probe: unfinished",
+            b"HTTP/1.1 200 OK\r\n\r\nclose-delimited without close",
+            b"HTTP/1.1 205 Reset Content\r\n\r\n",
+            b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n",
+        ] {
+            let (proxy, server) = get_body_server(response.to_vec(), true, false).await?;
+            let start = Instant::now();
+            let result = check_proxy_health(&proxy, 200, &HealthCheckTarget::default()).await;
+            assert!(!result.success, "headers alone passed a stalled GET");
+            assert_eq!(result.failure_reason.as_deref(), Some("Connection timeout"));
+            assert!(start.elapsed() < Duration::from_secs(2));
+            timeout(Duration::from_secs(1), server).await???;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_get_bounds_body_bytes_and_chunk_metadata() -> Result<()> {
+        let mut complete =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {MAX_HEALTH_BODY_BYTES}\r\n\r\n")
+                .into_bytes();
+        complete.extend(std::iter::repeat_n(b'x', MAX_HEALTH_BODY_BYTES as usize));
+        let (proxy, server) = get_body_server(complete, true, false).await?;
+        let result = check_proxy_health(&proxy, 2000, &HealthCheckTarget::default()).await;
+        assert!(result.success, "body at the exact byte limit must pass");
+        timeout(Duration::from_secs(1), server).await???;
+
+        let mut excessive_close = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        excessive_close.extend(std::iter::repeat_n(
+            b'x',
+            MAX_HEALTH_BODY_BYTES as usize + 1,
+        ));
+        for response in [
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                MAX_HEALTH_BODY_BYTES + 1
+            )
+            .into_bytes(),
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                MAX_HEALTH_BODY_BYTES + 1
+            )
+            .into_bytes(),
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;name={}\r\nx\r\n0\r\n\r\n",
+                "x".repeat(MAX_HEALTH_BODY_LINE_BYTES as usize)
+            )
+            .into_bytes(),
+            excessive_close,
+        ] {
+            let (proxy, server) = get_body_server(response, false, true).await?;
+            let result = check_proxy_health(&proxy, 2000, &HealthCheckTarget::default()).await;
+            assert!(!result.success);
+            assert!(result
+                .failure_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("limit") || reason.contains("too large")));
+            server.await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn https_get_requires_validated_tls_and_origin_get_without_proxy_auth() -> Result<()> {
         use tokio_rustls::rustls::{
             pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
@@ -1218,10 +1736,42 @@ mod tests {
         );
         let mut roots = RootCertStore::empty();
         roots.add(cert)?;
-        for (host, trust, expected) in [
-            ("localhost", true, true),
-            ("wrong.invalid", true, false),
-            ("localhost", false, false),
+        for (host, trust, response, expected, get_observed) in [
+            (
+                "localhost",
+                true,
+                b"HTTP/1.1 204 Healthy\r\n\r\n".as_slice(),
+                true,
+                true,
+            ),
+            (
+                "localhost",
+                true,
+                b"HTTP/1.1 200 Healthy\r\nContent-Length: 5\r\n\r\nhello",
+                true,
+                true,
+            ),
+            (
+                "localhost",
+                true,
+                b"HTTP/1.1 200 Truncated\r\nContent-Length: 5\r\n\r\nhi",
+                false,
+                true,
+            ),
+            (
+                "wrong.invalid",
+                true,
+                b"HTTP/1.1 204 Healthy\r\n\r\n",
+                false,
+                false,
+            ),
+            (
+                "localhost",
+                false,
+                b"HTTP/1.1 204 Healthy\r\n\r\n",
+                false,
+                false,
+            ),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let port = listener.local_addr()?.port();
@@ -1255,7 +1805,7 @@ mod tests {
                     !request.contains("Proxy-Authorization"),
                     "proxy auth leaked to origin"
                 );
-                tls.write_all(b"HTTP/1.1 204 Healthy\r\n\r\n").await?;
+                tls.write_all(response).await?;
                 Ok::<_, anyhow::Error>(true)
             });
             let proxy = ProxyConfig {
@@ -1295,7 +1845,7 @@ mod tests {
             assert_eq!(result.is_ok(), expected, "TLS trust/name outcome");
             assert_eq!(
                 timeout(Duration::from_secs(2), server).await???,
-                expected,
+                get_observed,
                 "GET observed only on validated TLS"
             );
         }

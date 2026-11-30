@@ -1161,6 +1161,21 @@ async fn connect_tunnel_once(
 pub(crate) async fn read_response_head<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
 ) -> Result<(u16, Vec<u8>)> {
+    let response = read_response_head_with_headers(stream).await?;
+    Ok((response.status, response.body_prefix))
+}
+
+/// Keep the validated final head for HTTP consumers that must determine body
+/// framing. CONNECT consumers deliberately ignore these fields after a 2xx.
+pub(crate) struct ResponseHead {
+    pub status: u16,
+    pub headers: Vec<u8>,
+    pub body_prefix: Vec<u8>,
+}
+
+pub(crate) async fn read_response_head_with_headers<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<ResponseHead> {
     let mut header_buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 512];
     let mut head_start = 0;
@@ -1178,7 +1193,13 @@ pub(crate) async fn read_response_head<S: tokio::io::AsyncRead + Unpin>(
             if status == 101 || status >= 200 {
                 // A protocol switch has no subsequent HTTP response. Return
                 // 101 immediately so CONNECT and health GET reject it.
-                return Ok((status, header_buf.split_off(end)));
+                let body_prefix = header_buf.split_off(end);
+                header_buf.drain(..head_start);
+                return Ok(ResponseHead {
+                    status,
+                    headers: header_buf,
+                    body_prefix,
+                });
             }
             head_start = end;
             search_start = end;
