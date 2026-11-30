@@ -4790,6 +4790,25 @@ impl Drop for DaemonResources {
     }
 }
 
+/// DNS and provider requests may outlive a CLI mutation made during startup.
+/// Admit the captured generation only while holding the same transaction lock
+/// as those writers, and retain that lock through its firewall publication.
+fn startup_publication_lock(
+    config: &AppConfig,
+    config_path: &std::path::Path,
+) -> Result<Option<util::PersistenceLock>> {
+    let mutation = util::PersistenceLock::acquire(config_path)?;
+    let latest = load_config_for_reload(config_path)?;
+    if !latest.settings.routing_enabled {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        toml::to_string(&latest)? == toml::to_string(config)?,
+        "Configuration changed during startup; refusing to publish stale routing. Retry starting the daemon with the updated configuration"
+    );
+    Ok(Some(mutation))
+}
+
 async fn run_daemon() -> Result<()> {
     // Runtime-gated test mode: the production binary behaves identically unless
     // the operator explicitly opts in via RUST_PROXY_TEST_MODE=1.
@@ -4939,12 +4958,39 @@ async fn run_daemon() -> Result<()> {
     } else {
         None
     };
+    // Complete all network discovery before taking the configuration lock.
+    // A disable or proxy/target edit during these awaits must win admission;
+    // no new receipt or firewall resource exists yet that could be recreated
+    // after a successful concurrent deactivate command.
+    let target_outcomes = if test_mode {
+        None
+    } else {
+        Some(tokio::select! {
+            outcomes = target_source_outcomes(&config) => outcomes,
+            _ = sigint.recv() => return Ok(()),
+            _ = sigterm.recv() => return Ok(()),
+        })
+    };
     // Binding is an awaited startup step: a live REDIRECT can never precede a
     // successfully bound local listener. OUTPUT interception needs loopback only.
     let listen_addr = std::net::SocketAddr::from(([127, 0, 0, 1], config.settings.listen_port));
     let listener = tokio::net::TcpListener::bind(listen_addr)
         .await
         .with_context(|| format!("Failed to bind to {listen_addr}"))?;
+    let admission_path = watch_config_path.clone();
+    let admission_config = config.clone();
+    let admission = tokio::task::spawn_blocking(move || {
+        startup_publication_lock(&admission_config, &admission_path)
+    });
+    let publication = tokio::select! {
+        result = admission => result??,
+        _ = sigint.recv() => return Ok(()),
+        _ = sigterm.recv() => return Ok(()),
+    };
+    let Some(publication) = publication else {
+        tracing::info!("Routing deactivated during startup; no new routing generation published");
+        return Ok(());
+    };
     let mut target_inventory = RouteInventory::default();
     let mut routing_self_exempt = None;
     if test_mode {
@@ -4955,12 +5001,11 @@ async fn run_daemon() -> Result<()> {
         let receipt = state::FirewallReceipt::new(&watch_config_path, &config.settings)?;
         resources.prepare_firewall(receipt)?;
 
-        let outcomes = tokio::select! {
-            outcomes = target_source_outcomes(&config) => outcomes,
-            _ = sigint.recv() => return resources.cleanup(),
-            _ = sigterm.recv() => return resources.cleanup(),
-        };
-        commit_target_outcomes(&config, &mut target_inventory, outcomes)?;
+        commit_target_outcomes(
+            &config,
+            &mut target_inventory,
+            target_outcomes.context("Target outcomes missing during firewall publication")?,
+        )?;
 
         // Self-exemption: without it the daemon's own direct connections
         // (Direct degradation policy) are REDIRECTed back into this listener
@@ -5025,6 +5070,9 @@ async fn run_daemon() -> Result<()> {
             (!test_mode).then(|| target_inventory.snapshot_inventory(&upstream_inventory)),
         )
         .await;
+    // No network work occurs under this lock. A subsequent CLI transaction
+    // observes the published receipt and can remove this generation normally.
+    drop(publication);
     let identity = state::ProcessIdentity::current()?;
     let observation_config_path = watch_config_path.clone();
     let flush_task = state.clone().start_flush_loop(Duration::from_secs(5));
@@ -7138,6 +7186,164 @@ mod tests {
                 "changing {expected} must be classified restart-required"
             );
         }
+    }
+
+    fn startup_admission_config() -> AppConfig {
+        AppConfig {
+            active_proxy: Some("startup-upstream".into()),
+            proxies: vec![ProxyConfig {
+                id: "startup-upstream".into(),
+                url: "http://127.0.0.1:3128".into(),
+                auth: ProxyAuth::default(),
+                priority: None,
+                health_check_url: None,
+                weight: 100,
+            }],
+            targets: vec![TargetSpec::Simple("startup-target.invalid".into())],
+            settings: Settings {
+                health_check_enabled: false,
+                metrics_enabled: false,
+                ..Settings::default()
+            },
+        }
+    }
+
+    #[test]
+    fn startup_admission_rechecks_after_a_competing_config_transaction() -> Result<()> {
+        for case in [
+            "disabled",
+            "proxy_changed",
+            "target_changed",
+            "listen_changed",
+            "format_only",
+            "invalid",
+        ] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("config.toml");
+            let pid_path = dir.path().join("daemon.pid");
+            let captured = startup_admission_config();
+            std::fs::write(&path, toml::to_string(&captured)?)?;
+            // A CLI owns the transaction while startup is ready to publish
+            // its older discovery results. Force the mutation to commit first.
+            let mutation = util::PersistenceLock::acquire(&path)?;
+            let worker_path = path.clone();
+            let worker_pid_path = pid_path.clone();
+            let worker_config = captured.clone();
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+            let startup = std::thread::spawn(move || -> Result<bool> {
+                started_tx.send(())?;
+                let result = (|| {
+                    let Some(_publication) =
+                        startup_publication_lock(&worker_config, &worker_path)?
+                    else {
+                        return Ok(false);
+                    };
+                    // The production PID publication follows the same guard;
+                    // a rejected generation must never reach even this write.
+                    state::write_pidfile(&worker_pid_path, std::process::id())?;
+                    Ok(true)
+                })();
+                let _ = finished_tx.send(());
+                result
+            });
+            started_rx.recv_timeout(Duration::from_secs(2))?;
+            assert!(
+                matches!(
+                    finished_rx.recv_timeout(Duration::from_millis(50)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ),
+                "startup escaped the held config transaction for {case}"
+            );
+
+            let mut latest = captured.clone();
+            match case {
+                "disabled" => latest.settings.routing_enabled = false,
+                "proxy_changed" => {
+                    latest.proxies[0].url = "http://replacement.invalid:3128".into();
+                    latest.proxies[0].auth.username = Some("changed-user".into());
+                    latest.proxies[0].auth.password = Some("startup-secret-must-not-leak".into());
+                }
+                "target_changed" => {
+                    latest.targets = vec![TargetSpec::Simple("replacement.invalid".into())]
+                }
+                "listen_changed" => latest.settings.listen_port += 1,
+                _ => {}
+            }
+            let contents = match case {
+                "invalid" => "[proxies\npassword = 'startup-secret-must-not-leak'".to_owned(),
+                "format_only" => format!(
+                    "{}\n# Nonsemantic editor change\n",
+                    toml::to_string_pretty(&latest)?
+                ),
+                _ => toml::to_string(&latest)?,
+            };
+            util::atomic_write(&path, contents.as_bytes())?;
+            drop(mutation);
+            let result = startup
+                .join()
+                .map_err(|_| anyhow::anyhow!("startup worker panicked"))?;
+            match case {
+                "disabled" => assert!(!result?, "disabled routing was published"),
+                "format_only" => assert!(result?, "equivalent configuration was rejected"),
+                _ => {
+                    let error = result.unwrap_err();
+                    let message = format!("{error:#}");
+                    assert!(!message.contains("startup-secret-must-not-leak"));
+                    if case != "invalid" {
+                        assert!(
+                            message.contains("Configuration changed during startup"),
+                            "{message}"
+                        );
+                        assert!(message.contains("Retry starting the daemon"), "{message}");
+                    }
+                }
+            }
+            assert_eq!(pid_path.exists(), case == "format_only", "{case}");
+            assert_eq!(std::fs::read_to_string(&path)?, contents);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn startup_admission_keeps_writers_excluded_until_publication_finishes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let pid_path = dir.path().join("daemon.pid");
+        let config = startup_admission_config();
+        std::fs::write(&path, toml::to_string(&config)?)?;
+        let publication = startup_publication_lock(&config, &path)?
+            .context("unchanged startup generation was not admitted")?;
+
+        let writer_path = path.clone();
+        let writer_pid_path = pid_path.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || -> Result<()> {
+            started_tx.send(())?;
+            let _mutation = util::PersistenceLock::acquire(&writer_path)?;
+            anyhow::ensure!(
+                state::read_pidfile(&writer_pid_path) == Some(std::process::id()),
+                "writer was admitted before startup publication finished"
+            );
+            let mut latest = load_config_for_reload(&writer_path)?;
+            latest.settings.routing_enabled = false;
+            util::atomic_write(&writer_path, toml::to_string(&latest)?.as_bytes())?;
+            finished_tx.send(())?;
+            Ok(())
+        });
+        started_rx.recv_timeout(Duration::from_secs(2))?;
+        assert!(matches!(
+            finished_rx.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        state::write_pidfile(&pid_path, std::process::id())?;
+        drop(publication);
+        writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("config writer panicked"))??;
+        assert!(!load_config_for_reload(&path)?.settings.routing_enabled);
+        Ok(())
     }
 
     #[tokio::test]
