@@ -1009,6 +1009,8 @@ Group={group}
 # Config file read by the daemon and cleanup command
 Environment={config}
 Environment={state}
+# Optional credentials used by --username-env and --password-env
+EnvironmentFile=-/etc/rust_proxy.env
 
 # Logging
 StandardOutput=journal
@@ -1037,6 +1039,60 @@ WantedBy=multi-user.target
     );
 
     Ok(service)
+}
+
+/// Publish only the bytes checked by systemd-analyze. A hard link installs the
+/// complete unit atomically and cannot replace an existing unit or symlink.
+pub(crate) fn install_service_unit(unit: &str, unit_dir: &Path) -> Result<()> {
+    let dest = publish_verified_unit(unit, unit_dir)?;
+    let reload = std::process::Command::new("systemctl")
+        .arg("daemon-reload")
+        .output()
+        .with_context(|| {
+            format!(
+                "Unit installed at {}, but systemctl daemon-reload could not run",
+                dest.display()
+            )
+        })?;
+    if !reload.status.success() {
+        bail!("Unit installed at {}, but systemctl daemon-reload failed ({}): {}. Rerun the install command to retry.",
+            dest.display(), reload.status, String::from_utf8_lossy(&reload.stderr).trim());
+    }
+    Ok(())
+}
+
+fn publish_verified_unit(unit: &str, unit_dir: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let staging = tempfile::Builder::new()
+        .prefix(".rust_proxy-")
+        .tempdir_in(unit_dir)
+        .context("Failed staging a unit in the systemd unit directory")?;
+    let staged = staging.path().join("rust_proxy.service");
+    std::fs::write(&staged, unit)?;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o644))?;
+    let verification = std::process::Command::new("systemd-analyze")
+        .arg("verify")
+        .arg(&staged)
+        .output()
+        .context("Failed to run systemd-analyze verify")?;
+    if !verification.status.success() {
+        bail!(
+            "systemd rejected the generated unit ({}): {}",
+            verification.status,
+            String::from_utf8_lossy(&verification.stderr).trim()
+        );
+    }
+    let dest = unit_dir.join("rust_proxy.service");
+    match std::fs::hard_link(&staged, &dest) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !dest.symlink_metadata()?.is_file() || std::fs::read(&dest)? != unit.as_bytes() {
+                bail!("{} already contains another unit. Review it with 'systemctl cat rust_proxy' before replacing it.", dest.display());
+            }
+        }
+        Err(error) => return Err(error).context("Failed to install the verified systemd unit"),
+    }
+    Ok(dest)
 }
 
 fn validate_service_account(account: &str, label: &str) -> Result<()> {
@@ -1474,6 +1530,42 @@ mod tests {
     }
 
     #[test]
+    fn install_verifies_unit_and_preserves_existing_systemd_configuration() -> Result<()> {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        if matches!(
+            std::process::Command::new("systemd-analyze").arg("--version").output(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ) {
+            return Ok(());
+        }
+        let directory = tempfile::tempdir()?;
+        let dest = directory.path().join("rust_proxy.service");
+        let _env_guard = crate::config::tests::CONFIG_ENV_LOCK.lock();
+        let unit = generate_service_file(
+            Path::new("/bin/true"),
+            Path::new("/etc/rust_proxy/config.toml"),
+            "root",
+            "root",
+            true,
+        )?;
+        assert!(publish_verified_unit("[Service]\nExecStart=\n", directory.path()).is_err());
+        assert!(!dest.exists());
+        assert_eq!(publish_verified_unit(&unit, directory.path())?, dest);
+        let inode = dest.metadata()?.ino();
+        publish_verified_unit(&unit, directory.path())?;
+        assert_eq!(dest.metadata()?.ino(), inode);
+        assert_eq!(std::fs::read_to_string(&dest)?, unit);
+        let edited = unit.replace("RestartSec=5", "RestartSec=20");
+        std::fs::write(&dest, &edited)?;
+        assert!(publish_verified_unit(&unit, directory.path()).is_err());
+        assert_eq!(std::fs::read_to_string(&dest)?, edited);
+        let linked = tempfile::tempdir()?;
+        symlink(&dest, linked.path().join("rust_proxy.service"))?;
+        assert!(publish_verified_unit(&edited, linked.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn test_generate_service_file_basic() -> Result<()> {
         let _env_guard = crate::config::tests::CONFIG_ENV_LOCK.lock();
         let binary = std::path::Path::new("/usr/local/bin/rust_proxy");
@@ -1487,6 +1579,7 @@ mod tests {
             "ExecStartPre=\":/usr/local/bin/rust_proxy\" cleanup-stale",
             "ExecStart=\":/usr/local/bin/rust_proxy\" daemon",
             "ExecReload=/bin/kill -HUP $MAINPID",
+            "EnvironmentFile=-/etc/rust_proxy.env",
             "Environment=\"RUST_PROXY_CONFIG=/etc/rust_proxy/config.toml\"",
             "User=root",
             "Group=root",

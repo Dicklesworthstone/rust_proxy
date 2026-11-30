@@ -305,6 +305,15 @@ impl RangeProviderArg {
 
 #[derive(Subcommand)]
 enum ServiceAction {
+    /// Verify and install a hardened systemd unit, then reload systemd
+    Install {
+        /// Config used by the installed daemon (defaults to the standard config path)
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Show the unit and installation steps without changing the system
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Generate systemd service file
     Generate {
         /// Output path (default: /tmp/rust_proxy.service)
@@ -3702,6 +3711,22 @@ fn completions_cmd(shell: Shell) {
 
 fn service_cmd(action: ServiceAction, output: &OutputDispatcher) -> Result<()> {
     match action {
+        ServiceAction::Install { config, dry_run } => {
+            let unit_dir = std::path::Path::new("/etc/systemd/system");
+            let unit = render_service(config, "root", "root", true)?;
+            if dry_run {
+                println!("{unit}");
+                println!("Would verify and install {}/rust_proxy.service, then run systemctl daemon-reload.", unit_dir.display());
+                return Ok(());
+            }
+            iptables::require_root().context("Service installation requires root (use sudo)")?;
+            util::install_service_unit(&unit, unit_dir)?;
+            output.print_plain(
+                "Installed /etc/systemd/system/rust_proxy.service and reloaded systemd.",
+            );
+            output.print_plain("To enable and start it: sudo systemctl enable --now rust_proxy");
+            Ok(())
+        }
         ServiceAction::Generate {
             output: output_path,
             user,
@@ -3712,6 +3737,22 @@ fn service_cmd(action: ServiceAction, output: &OutputDispatcher) -> Result<()> {
     }
 }
 
+fn render_service(
+    config: Option<PathBuf>,
+    user: &str,
+    group: &str,
+    hardened: bool,
+) -> Result<String> {
+    let binary_path =
+        std::env::current_exe().context("Failed to resolve current executable path")?;
+    let config_path = match config {
+        Some(path) => path,
+        None => config::config_path()?,
+    };
+
+    util::generate_service_file(&binary_path, &config_path, user, group, hardened)
+}
+
 fn service_generate(
     output_path: PathBuf,
     user: String,
@@ -3720,15 +3761,7 @@ fn service_generate(
     hardened: bool,
     output: &OutputDispatcher,
 ) -> Result<()> {
-    let binary_path =
-        std::env::current_exe().context("Failed to resolve current executable path")?;
-    let config_path = match config {
-        Some(path) => path,
-        None => config::config_path()?,
-    };
-
-    let service_content =
-        util::generate_service_file(&binary_path, &config_path, &user, &group, hardened)?;
+    let service_content = render_service(config, &user, &group, hardened)?;
     std::fs::write(&output_path, service_content)
         .with_context(|| format!("Failed to write {}", output_path.display()))?;
 

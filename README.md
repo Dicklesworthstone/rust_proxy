@@ -502,36 +502,30 @@ For production deployments, run rust_proxy as a systemd service for automatic st
 
 ### Installation
 
-The bundled unit uses the root config and state paths below. For custom paths,
-generate a unit from the installed executable with explicit absolute paths:
+Run the installer from the executable you intend systemd to start. This example
+uses an existing config in `/etc/rust_proxy` and a state directory in `/var/lib`:
 
 ```bash
-sudo env RUST_PROXY_CONFIG=/etc/rust_proxy/config.toml \
-  RUST_PROXY_STATE_DIR=/var/lib/rust_proxy \
-  rust_proxy service generate --hardened --output rust_proxy.service
+sudo install -d -m 0750 /var/lib/rust_proxy
+sudo env RUST_PROXY_STATE_DIR=/var/lib/rust_proxy \
+  rust_proxy service install --config /etc/rust_proxy/config.toml
 ```
 
-Create the selected config and state directories before starting the service;
-root must be able to read the config and write the state directory. The generated
-unit records both paths. Hardening bounds capabilities to network administration,
-raw sockets, and privileged ports, prevents privilege gains, and places the
-xtables lock in the writable state directory.
+Add `--dry-run` to preview the unit and installation steps. Installation verifies
+the hardened unit with `systemd-analyze verify`, publishes it at
+`/etc/systemd/system/rust_proxy.service`, and runs `systemctl daemon-reload`.
+Repeating the command accepts an identical unit and preserves any differing
+unit for manual review. To customize the file before installing it, use
+`service generate --hardened --output rust_proxy.service`.
 
 ```bash
-# Copy the service file
-sudo cp rust_proxy.service /etc/systemd/system/
-
 # (Optional) Set up proxy credentials
 sudo cp rust_proxy.env.example /etc/rust_proxy.env
 sudo chmod 600 /etc/rust_proxy.env
 sudo nano /etc/rust_proxy.env  # Edit with your credentials
 
-# Reload systemd and enable the service
-sudo systemctl daemon-reload
-sudo systemctl enable rust_proxy
-
-# Start the service
-sudo systemctl start rust_proxy
+# Enable the installed unit at boot and start it now
+sudo systemctl enable --now rust_proxy
 ```
 
 ### Managing the Service
@@ -556,10 +550,9 @@ sudo systemctl stop rust_proxy
 ### Configuration Notes
 
 - The systemd service runs as root (required for iptables/ipset)
-- Config is read from `/root/.config/rust_proxy/config.toml`
-- State is stored in `/root/.local/state/rust_proxy/state.json`
+- The installer records the selected config and state paths. The bundled example unit uses `/root/.config/rust_proxy/config.toml` and `/root/.local/state/rust_proxy/state.json`.
 - Proxy credentials can be set in `/etc/rust_proxy.env`
-- The service restarts automatically on failure with exponential backoff
+- The installed unit asks systemd to restart a failed daemon after five seconds.
 
 ## Architecture
 
