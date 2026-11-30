@@ -5636,6 +5636,45 @@ fn equivalent_route_entries(left: &HashSet<String>, right: &HashSet<String>) -> 
     canonical(left) == canonical(right)
 }
 
+/// Publishing an applied generation requires its complete live kernel state,
+/// even when DNS returned the same addresses and no NAT command was needed.
+/// Unknown drift is fatal: the supervisor must clean up and recover through
+/// startup instead of leaving a ready daemon attached to missing/changed rules.
+fn verify_owned_routing_generation(
+    config: &AppConfig,
+    target_entries: &HashSet<String>,
+    upstream_exclusions: &HashSet<String>,
+    self_exempt: Option<iptables::SelfExemption>,
+) -> Result<()> {
+    let observed = iptables::owned_routing_generation(
+        &config.settings.chain_name,
+        &config.settings.ipset_name,
+        config.settings.listen_port,
+        self_exempt,
+    )
+    .map_err(|error| {
+        RoutingCommitFatal(format!(
+            "Cannot verify the complete live routing generation: {error}"
+        ))
+    })?;
+    let Some(observed) = observed else {
+        return Err(RoutingCommitFatal(
+            "Live routing no longer has its complete owned chain, reserved sets, and OUTPUT link"
+                .into(),
+        )
+        .into());
+    };
+    if observed.upstream_exclusions != *upstream_exclusions
+        || !equivalent_route_entries(&observed.target_entries, target_entries)
+    {
+        return Err(RoutingCommitFatal(
+            "Live routing exclusions or target members differ from the known generation".into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn commit_owned_routing_generation(
     config: &AppConfig,
     targets: &mut RouteInventory,
@@ -5644,9 +5683,14 @@ fn commit_owned_routing_generation(
     upstream_outcomes: Vec<SourceOutcome>,
     self_exempt: Option<iptables::SelfExemption>,
 ) -> Result<()> {
+    let old_entries = targets.entries();
+    let old_excluded = upstreams.entries();
+    // A firewall manager can detach OUTPUT or remove a REDIRECT while leaving
+    // our ownership marker and sets intact. Check before any writes, including
+    // refreshes whose unchanged source results would otherwise short-circuit.
+    verify_owned_routing_generation(config, &old_entries, &old_excluded, self_exempt)?;
     let (next_targets, entries) = stage_target_outcomes(config, targets, target_outcomes)?;
     let (next_upstreams, excluded) = stage_upstream_outcomes(upstreams, upstream_outcomes)?;
-    let old_excluded = upstreams.entries();
     let changed_exclusions = excluded != old_excluded;
     if changed_exclusions && self_exempt.is_none() && !old_excluded.is_subset(&excluded) {
         bail!("Removing upstream exclusions requires SO_MARK for in-flight configurations; restart the daemon with that capability");
@@ -5662,7 +5706,7 @@ fn commit_owned_routing_generation(
             // A helper can time out or fail after COMMIT. Keep the old
             // generation only when its complete live chain is still proven;
             // a changed exemption list with the old published config is unsafe.
-            let observed = iptables::owned_routing_exclusions(
+            let observed = iptables::owned_routing_generation(
                 &config.settings.chain_name,
                 &config.settings.ipset_name,
                 config.settings.listen_port,
@@ -5674,10 +5718,15 @@ fn commit_owned_routing_generation(
                 ))
             })?;
             match observed {
-                Some(observed) if observed == excluded => {
+                Some(observed) if observed.upstream_exclusions == excluded => {
                     tracing::warn!(%error, "NAT generation committed despite command failure");
                 }
-                Some(observed) if observed == old_excluded => return Err(error),
+                Some(observed)
+                    if observed.upstream_exclusions == old_excluded
+                        && equivalent_route_entries(&observed.target_entries, &old_entries) =>
+                {
+                    return Err(error);
+                }
                 _ => {
                     return Err(RoutingCommitFatal(format!(
                         "Live NAT chain differs from both complete known generations after {error}"
@@ -5704,7 +5753,7 @@ fn commit_owned_routing_generation(
         if equivalent_route_entries(&observed, &entries) {
             tracing::warn!(%error, "Owned routing set contains the requested generation despite the sync error");
         } else {
-            if !equivalent_route_entries(&observed, &targets.entries()) {
+            if !equivalent_route_entries(&observed, &old_entries) {
                 return Err(RoutingCommitFatal(format!(
                     "Live ipset differs from both known generations after {error}"
                 ))
@@ -5718,7 +5767,7 @@ fn commit_owned_routing_generation(
                     self_exempt,
                     &old_excluded,
                 ) {
-                    let restored = iptables::owned_routing_exclusions(
+                    let restored = iptables::owned_routing_generation(
                         &config.settings.chain_name,
                         &config.settings.ipset_name,
                         config.settings.listen_port,
@@ -5729,7 +5778,10 @@ fn commit_owned_routing_generation(
                             "Routing publication failed: {error}; exclusion rollback failed: {rollback}; cannot inspect rollback: {inspection}"
                         ))
                     })?;
-                    if restored.as_ref() != Some(&old_excluded) {
+                    if !restored.as_ref().is_some_and(|restored| {
+                        restored.upstream_exclusions == old_excluded
+                            && equivalent_route_entries(&restored.target_entries, &old_entries)
+                    }) {
                         return Err(RoutingCommitFatal(format!(
                             "Routing publication failed: {error}; exclusion rollback did not restore the complete previous generation: {rollback}"
                         ))
@@ -5738,9 +5790,16 @@ fn commit_owned_routing_generation(
                     tracing::warn!(%rollback, "NAT rollback committed despite command failure");
                 }
             }
+            // A rejected target swap may retain the previous generation only
+            // if its full routing path survived the failed command/rollback.
+            verify_owned_routing_generation(config, &old_entries, &old_excluded, self_exempt)?;
             return Err(error);
         }
     }
+    // Successful helper exit status is not proof that another firewall writer
+    // left the committed generation intact. Verify before exposing new config,
+    // freshness metrics, or inventory to the rest of the daemon.
+    verify_owned_routing_generation(config, &entries, &excluded, self_exempt)?;
     next_targets.publish_metrics(targets);
     next_upstreams.publish_metrics(upstreams);
     metrics::IPSET_SIZE.set(entries.len() as f64);
@@ -5900,6 +5959,17 @@ mod tests {
         entries.iter().map(|entry| entry.to_string()).collect()
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RoutingDrift {
+        Output,
+        Redirect,
+        Mark,
+        ExtraRule,
+        Exclusions,
+        Members,
+        TemporarySet,
+    }
+
     #[derive(Default)]
     struct RoutingBackend {
         members: HashSet<String>,
@@ -5910,9 +5980,51 @@ mod tests {
         unreadable_chain: bool,
         unknown_chain: bool,
         missing_output: bool,
+        missing_output_after_chain: bool,
+        missing_temporary: bool,
         reject_set: bool,
         post_swap_error: bool,
         unreadable: bool,
+        set_restores: usize,
+        drift_after_swap: Option<RoutingDrift>,
+        drift_after_rejection: Option<RoutingDrift>,
+    }
+
+    impl RoutingBackend {
+        fn drift(&mut self, fault: RoutingDrift) {
+            match fault {
+                RoutingDrift::Output => self.missing_output = true,
+                RoutingDrift::Redirect | RoutingDrift::Mark => {
+                    let removed = if fault == RoutingDrift::Redirect {
+                        "-j REDIRECT"
+                    } else {
+                        "-m mark"
+                    };
+                    self.chain_rules = self
+                        .chain_rules
+                        .lines()
+                        .filter(|line| !line.contains(removed))
+                        .map(|line| format!("{line}\n"))
+                        .collect();
+                }
+                RoutingDrift::ExtraRule => self.chain_rules.push_str("-A OWNER_CHAIN -j DROP\n"),
+                RoutingDrift::Exclusions => {
+                    self.chain_rules = self
+                        .chain_rules
+                        .lines()
+                        .map(|line| {
+                            if line.contains("-p tcp") && line.contains("-j RETURN") {
+                                "-A OWNER_CHAIN -p tcp -d 192.0.2.99 -j RETURN\n".to_string()
+                            } else {
+                                format!("{line}\n")
+                            }
+                        })
+                        .collect();
+                }
+                RoutingDrift::Members => self.members = route_set(&["203.0.113.99"]),
+                RoutingDrift::TemporarySet => self.missing_temporary = true,
+            }
+        }
     }
     thread_local! {
         static ROUTING_BACKEND: std::cell::RefCell<RoutingBackend> = std::cell::RefCell::new(RoutingBackend::default());
@@ -5937,7 +6049,9 @@ mod tests {
                 ("iptables", "-t")
                     if args == ["-t", "nat", "-C", "OUTPUT", "-j", "OWNER_CHAIN"] =>
                 {
-                    if backend.missing_output {
+                    if backend.missing_output
+                        || backend.missing_output_after_chain && !backend.chains.is_empty()
+                    {
                         return Err(iptables::test_command_failure(
                             "iptables",
                             1,
@@ -5965,6 +6079,13 @@ mod tests {
                     if backend.unreadable {
                         bail!("controlled inspection refusal");
                     }
+                    if backend.missing_temporary && args[1] == "owner_routes_tmp" {
+                        return Err(iptables::test_command_failure(
+                            "ipset",
+                            1,
+                            "The set with the given name does not exist",
+                        ));
+                    }
                     Ok(format!(
                         "Name: {}\nType: hash:net\nHeader: family inet hashsize 1024 maxelem 65536\nMembers:\n{}",
                         args[1],
@@ -5977,7 +6098,11 @@ mod tests {
                     ))
                 }
                 ("ipset", "restore") => {
+                    backend.set_restores += 1;
                     if backend.reject_set {
+                        if let Some(fault) = backend.drift_after_rejection {
+                            backend.drift(fault);
+                        }
                         bail!("controlled pre-swap refusal");
                     }
                     backend.members = stdin
@@ -5986,6 +6111,9 @@ mod tests {
                         .filter(|line| line.starts_with("add "))
                         .map(|line| line.split_whitespace().nth(2).unwrap().to_string())
                         .collect();
+                    if let Some(fault) = backend.drift_after_swap {
+                        backend.drift(fault);
+                    }
                     if backend.post_swap_error {
                         bail!("controlled post-swap destroy failure");
                     }
@@ -6044,6 +6172,208 @@ mod tests {
                 Ok(route_set(&["192.0.2.2"])),
             )],
         )
+    }
+
+    #[test]
+    fn routing_owner_refuses_live_drift_even_when_exclusions_do_not_change() -> Result<()> {
+        for fault in [
+            RoutingDrift::Output,
+            RoutingDrift::Redirect,
+            RoutingDrift::Mark,
+            RoutingDrift::ExtraRule,
+            RoutingDrift::Exclusions,
+            RoutingDrift::Members,
+            RoutingDrift::TemporarySet,
+        ] {
+            for changed_targets in [false, true] {
+                let (config, mut targets, mut upstreams) = owner_fixture();
+                let published = serde_json::to_value(targets.snapshot_inventory(&upstreams))?;
+                let (live_chain, live_members) = ROUTING_BACKEND.with(|backend| {
+                    let mut backend = backend.borrow_mut();
+                    backend.drift(fault);
+                    (backend.chain_rules.clone(), backend.members.clone())
+                });
+                let target_outcomes = vec![(
+                    RouteSource::Domain("owner-target.invalid".into()),
+                    Ok(route_set(&[if changed_targets {
+                        "198.51.100.2"
+                    } else {
+                        "198.51.100.1"
+                    }])),
+                )];
+                let upstream_outcomes = vec![(
+                    RouteSource::Upstream("old.invalid".into()),
+                    Ok(route_set(&["192.0.2.1"])),
+                )];
+                let error = iptables::with_test_spawn(routing_backend, || {
+                    commit_owned_routing_generation(
+                        &config,
+                        &mut targets,
+                        &mut upstreams,
+                        target_outcomes,
+                        upstream_outcomes,
+                        Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+                    )
+                })
+                .unwrap_err();
+                assert!(
+                    error.is::<RoutingCommitFatal>(),
+                    "{fault:?}, changed_targets={changed_targets}: {error:#}"
+                );
+                assert_eq!(
+                    serde_json::to_value(targets.snapshot_inventory(&upstreams))?,
+                    published
+                );
+                ROUTING_BACKEND.with(|backend| {
+                    let backend = backend.borrow();
+                    assert!(backend.chains.is_empty());
+                    assert_eq!(backend.set_restores, 0);
+                    assert_eq!(backend.chain_rules, live_chain);
+                    assert_eq!(backend.members, live_members);
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn routing_owner_verifies_complete_generation_after_successful_commands() -> Result<()> {
+        for fault in [
+            RoutingDrift::Output,
+            RoutingDrift::Redirect,
+            RoutingDrift::Mark,
+            RoutingDrift::ExtraRule,
+            RoutingDrift::Exclusions,
+            RoutingDrift::Members,
+            RoutingDrift::TemporarySet,
+        ] {
+            for changed_exclusions in [false, true] {
+                let (config, mut targets, mut upstreams) = owner_fixture();
+                let published = serde_json::to_value(targets.snapshot_inventory(&upstreams))?;
+                ROUTING_BACKEND.with(|backend| {
+                    backend.borrow_mut().drift_after_swap = Some(fault);
+                });
+                let (target_outcomes, mut upstream_outcomes) = next_owner_outcomes();
+                if !changed_exclusions {
+                    upstream_outcomes = vec![(
+                        RouteSource::Upstream("old.invalid".into()),
+                        Ok(route_set(&["192.0.2.1"])),
+                    )];
+                }
+                let error = iptables::with_test_spawn(routing_backend, || {
+                    commit_owned_routing_generation(
+                        &config,
+                        &mut targets,
+                        &mut upstreams,
+                        target_outcomes,
+                        upstream_outcomes,
+                        Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+                    )
+                })
+                .unwrap_err();
+                assert!(
+                    error.is::<RoutingCommitFatal>(),
+                    "{fault:?}, changed_exclusions={changed_exclusions}: {error:#}"
+                );
+                assert_eq!(
+                    serde_json::to_value(targets.snapshot_inventory(&upstreams))?,
+                    published,
+                    "a successful helper must not publish an unverified generation"
+                );
+                ROUTING_BACKEND.with(|backend| {
+                    let backend = backend.borrow();
+                    assert_eq!(backend.chains.len(), usize::from(changed_exclusions));
+                    assert_eq!(backend.set_restores, 1);
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn routing_owner_retains_only_verified_generations_after_a_rejected_swap() -> Result<()> {
+        for fault in [RoutingDrift::Output, RoutingDrift::Redirect] {
+            for changed_exclusions in [false, true] {
+                let (config, mut targets, mut upstreams) = owner_fixture();
+                let published = serde_json::to_value(targets.snapshot_inventory(&upstreams))?;
+                ROUTING_BACKEND.with(|backend| {
+                    let mut backend = backend.borrow_mut();
+                    backend.reject_set = true;
+                    backend.drift_after_rejection = Some(fault);
+                });
+                let (target_outcomes, mut upstream_outcomes) = next_owner_outcomes();
+                if !changed_exclusions {
+                    upstream_outcomes = vec![(
+                        RouteSource::Upstream("old.invalid".into()),
+                        Ok(route_set(&["192.0.2.1"])),
+                    )];
+                }
+                let error = iptables::with_test_spawn(routing_backend, || {
+                    commit_owned_routing_generation(
+                        &config,
+                        &mut targets,
+                        &mut upstreams,
+                        target_outcomes,
+                        upstream_outcomes,
+                        Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+                    )
+                })
+                .unwrap_err();
+                // Rolling back a changed NAT generation restores its REDIRECT.
+                // It never silently reattaches a detached OUTPUT chain.
+                let recovered = changed_exclusions && fault == RoutingDrift::Redirect;
+                assert_eq!(
+                    error.is::<RoutingCommitFatal>(),
+                    !recovered,
+                    "{fault:?}, changed_exclusions={changed_exclusions}: {error:#}"
+                );
+                assert_eq!(
+                    serde_json::to_value(targets.snapshot_inventory(&upstreams))?,
+                    published
+                );
+                ROUTING_BACKEND.with(|backend| {
+                    let backend = backend.borrow();
+                    assert_eq!(backend.chains.len(), if changed_exclusions { 2 } else { 0 });
+                    assert_eq!(backend.set_restores, 1);
+                    assert_eq!(backend.members, targets.entries());
+                    if recovered {
+                        assert!(backend.chain_rules.contains("-j REDIRECT"));
+                        assert!(backend.chain_rules.contains("192.0.2.1"));
+                        assert!(!backend.missing_output);
+                    }
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn routing_owner_accepts_an_unchanged_complete_generation_without_writes() -> Result<()> {
+        let (config, mut targets, mut upstreams) = owner_fixture();
+        iptables::with_test_spawn(routing_backend, || {
+            commit_owned_routing_generation(
+                &config,
+                &mut targets,
+                &mut upstreams,
+                vec![(
+                    RouteSource::Domain("owner-target.invalid".into()),
+                    Ok(route_set(&["198.51.100.1"])),
+                )],
+                vec![(
+                    RouteSource::Upstream("old.invalid".into()),
+                    Ok(route_set(&["192.0.2.1"])),
+                )],
+                Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+            )
+        })?;
+        assert_eq!(targets.entries(), route_set(&["198.51.100.1"]));
+        assert_eq!(upstreams.entries(), route_set(&["192.0.2.1"]));
+        ROUTING_BACKEND.with(|backend| {
+            let backend = backend.borrow();
+            assert!(backend.chains.is_empty());
+            assert_eq!(backend.set_restores, 0);
+        });
+        Ok(())
     }
 
     #[test]
@@ -6254,7 +6584,7 @@ mod tests {
                     backend.reject_set = rollback;
                     backend.unreadable_chain = fault == "unreadable";
                     backend.unknown_chain = fault == "unknown-rule";
-                    backend.missing_output = fault == "missing-output";
+                    backend.missing_output_after_chain = fault == "missing-output";
                 });
                 let (target_outcomes, upstream_outcomes) = next_owner_outcomes();
                 let error = iptables::with_test_spawn(routing_backend, || {
@@ -6288,6 +6618,10 @@ mod tests {
                     backend.unreadable = true;
                     backend.reject_set = true;
                 });
+            } else {
+                // The retirement policy is tested against an actually
+                // unmarked applied generation, not a mismatched fixture.
+                ROUTING_BACKEND.with(|backend| backend.borrow_mut().drift(RoutingDrift::Mark));
             }
             let (target_outcomes, upstream_outcomes) = next_owner_outcomes();
             let exemption =

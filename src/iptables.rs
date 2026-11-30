@@ -1168,16 +1168,22 @@ pub fn routing_rules_active(chain: &str, ipset: &str, port: u16) -> Result<bool>
     Ok(true)
 }
 
-/// Reconcile an ambiguous NAT transaction against a complete owned generation.
+#[derive(Debug, PartialEq, Eq)]
+pub struct OwnedRoutingGeneration {
+    pub upstream_exclusions: HashSet<String>,
+    pub target_entries: HashSet<String>,
+}
+
+/// Inspect a complete live owned generation, including its target membership.
 /// A matching destination list alone is insufficient: a missing bypass mark,
 /// extra rule, misplaced REDIRECT or foreign set must never count as a commit.
 /// `None` means that the observed routing is not a complete known shape.
-pub fn owned_routing_exclusions(
+pub fn owned_routing_generation(
     chain: &str,
     ipset: &str,
     port: u16,
     self_exempt: Option<SelfExemption>,
-) -> Result<Option<HashSet<String>>> {
+) -> Result<Option<OwnedRoutingGeneration>> {
     let _deadline = OperationDeadline::within(COMMAND_TIMEOUT);
     validate_chain_name(chain)?;
     validate_ipset_name(ipset)?;
@@ -1192,8 +1198,19 @@ pub fn owned_routing_exclusions(
         return Ok(None);
     };
     require_owned_set_shape(ipset, &set)?;
+    let target_entries = parse_ipset_members(&set)?;
+    // A missing/replaced scratch set cannot be recreated by a live refresh:
+    // its ownership must be acquired again through controlled startup.
+    let temporary_name = format!("{ipset}_tmp");
+    let Some(temporary) = read_ipset(&temporary_name)? else {
+        return Ok(None);
+    };
+    require_owned_set_shape(&temporary_name, &temporary)?;
     match run("iptables", &["-t", "nat", "-C", "OUTPUT", "-j", chain]) {
-        Ok(_) => Ok(Some(excluded)),
+        Ok(_) => Ok(Some(OwnedRoutingGeneration {
+            upstream_exclusions: excluded,
+            target_entries,
+        })),
         Err(error) if is_missing(&error, "iptables", true) => Ok(None),
         Err(error) => Err(error.context("Could not verify routing generation OUTPUT jump")),
     }
@@ -1762,20 +1779,28 @@ wait
                 }
                 Ok(String::new())
             }
-            ("ipset", ["list", "verify_set"]) => {
-                if fault == "set-absent" {
+            ("ipset", ["list", name]) if matches!(*name, "verify_set" | "verify_set_tmp") => {
+                let prefix = if *name == "verify_set_tmp" {
+                    "temporary"
+                } else {
+                    "set"
+                };
+                if fault == format!("{prefix}-absent") {
                     return Err(test_command_failure(
                         "ipset",
                         1,
                         "The set with the given name does not exist",
                     ));
                 }
-                if fault == "set-permission" {
+                if fault == format!("{prefix}-permission") {
                     return Err(test_command_failure("ipset", 1, "Operation not permitted"));
                 }
+                if fault == "set-members" && *name == "verify_set" {
+                    return Ok("Name: verify_set\nType: hash:net\nHeader: family inet\n".into());
+                }
                 Ok(format!(
-                    "Name: verify_set\nType: {}\nHeader: family inet\nMembers:\n",
-                    if fault == "set-shape" {
+                    "Name: {name}\nType: {}\nHeader: family inet\nMembers:\n198.51.100.7\n203.0.113.0/24\n",
+                    if fault == format!("{prefix}-shape") {
                         "hash:ip"
                     } else {
                         "hash:net"
@@ -1795,12 +1820,16 @@ wait
             "set-absent",
             "set-permission",
             "set-shape",
+            "set-members",
+            "temporary-absent",
+            "temporary-permission",
+            "temporary-shape",
             "jump-absent",
             "jump-permission",
         ] {
             GENERATION_INSPECTION_FAULT.with(|value| value.set(fault));
             let result = with_test_spawn(generation_inspection_command, || {
-                owned_routing_exclusions(
+                owned_routing_generation(
                     "VERIFY_CHAIN",
                     "verify_set",
                     12345,
@@ -1810,7 +1839,16 @@ wait
             if fault.is_empty() {
                 assert_eq!(
                     result.unwrap(),
-                    Some(HashSet::from(["192.0.2.1".into(), "192.0.2.2".into()]))
+                    Some(OwnedRoutingGeneration {
+                        upstream_exclusions: HashSet::from([
+                            "192.0.2.1".into(),
+                            "192.0.2.2".into(),
+                        ]),
+                        target_entries: HashSet::from([
+                            "198.51.100.7".into(),
+                            "203.0.113.0/24".into(),
+                        ]),
+                    })
                 );
             } else if fault.ends_with("absent") {
                 assert_eq!(result.unwrap(), None, "{fault}");
