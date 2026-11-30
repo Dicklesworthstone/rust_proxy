@@ -1,6 +1,11 @@
 use anyhow::{bail, Context, Result};
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// Destination exclusion installed before all target matches.
 pub const LOOPBACK_EXCLUSION: &str = "127.0.0.0/8";
@@ -17,9 +22,46 @@ pub fn require_root() -> Result<()> {
 /// returning trimmed stdout. Tests substitute a capturing implementation to
 /// assert argv sequences and stdin payloads without root or a real binary.
 type SpawnFn = fn(&str, &[&str], Option<&str>) -> Result<String>;
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
 thread_local! {
     static SPAWN: Cell<SpawnFn> = const { Cell::new(real_spawn) };
+    static OPERATION_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Synchronous multi-command operations share one budget. A nested operation
+/// may shorten its parent's deadline but must never extend it or erase it on
+/// return. No scope may survive an await or move to another thread.
+struct OperationDeadline {
+    previous: Option<Instant>,
+}
+
+impl OperationDeadline {
+    fn within(timeout: Duration) -> Self {
+        let requested = Instant::now() + timeout;
+        let previous = OPERATION_DEADLINE.with(|slot| {
+            let previous = slot.get();
+            slot.set(Some(
+                previous.map_or(requested, |outer| outer.min(requested)),
+            ));
+            previous
+        });
+        Self { previous }
+    }
+}
+
+impl Drop for OperationDeadline {
+    fn drop(&mut self) {
+        OPERATION_DEADLINE.with(|slot| slot.set(self.previous));
+    }
+}
+
+fn ensure_operation_budget(program: &str, args: &[&str]) -> Result<()> {
+    anyhow::ensure!(
+        OPERATION_DEADLINE.with(|slot| slot.get().is_none_or(|deadline| Instant::now() < deadline)),
+        "Firewall operation deadline exhausted before running {program} {args:?}"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -36,42 +78,278 @@ pub(crate) fn with_test_spawn<T>(spawn: SpawnFn, action: impl FnOnce() -> T) -> 
 }
 
 fn dispatch(program: &str, args: &[&str], stdin_payload: Option<&str>) -> Result<String> {
+    ensure_operation_budget(program, args)?;
     let spawn = SPAWN.with(Cell::get);
     spawn(program, args, stdin_payload)
 }
 
 fn real_spawn(program: &str, args: &[&str], stdin_payload: Option<&str>) -> Result<String> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+    spawn_with_limits(program, args, stdin_payload, CommandLimits::default())
+}
+
+#[derive(Clone, Copy)]
+struct CommandLimits {
+    timeout: Duration,
+    stdout_bytes: usize,
+    stderr_bytes: usize,
+}
+
+impl Default for CommandLimits {
+    fn default() -> Self {
+        Self {
+            timeout: COMMAND_TIMEOUT,
+            // ipset's default maximum is 65,536 entries. Allow ample space for
+            // its full member listing, but never parse truncated output as a
+            // complete routing generation.
+            stdout_bytes: 8 * 1024 * 1024,
+            stderr_bytes: 64 * 1024,
+        }
+    }
+}
+
+/// The command owns a process group so a wrapper's children cannot keep its
+/// pipes open after the wrapper exits. Do not reap the leader until its pipes
+/// have closed: its reserved PID prevents a timeout signal from hitting a
+/// recycled, unrelated process group.
+struct OwnedCommand {
+    child: Child,
+    reaped: bool,
+}
+
+impl Drop for OwnedCommand {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        // SAFETY: process_group(0) made the child the leader of its own group;
+        // it has not been reaped, so this group ID cannot have been reused.
+        let killed = unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) };
+        if killed != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                tracing::warn!(%error, "Failed terminating firewall command process group");
+            }
+        }
+        // Also handle a command which moved itself into a different group,
+        // even if its descendants still occupied the original group.
+        let _ = self.child.kill();
+        if let Err(error) = self.child.wait() {
+            tracing::warn!(%error, "Failed reaping firewall command");
+        }
+    }
+}
+
+fn set_nonblocking(pipe: &impl AsRawFd) -> Result<()> {
+    let fd = pipe.as_raw_fd();
+    // SAFETY: the descriptor belongs to the live child pipe. These fcntl calls
+    // only read/change that pipe's status flags and do not borrow memory.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(std::io::Error::last_os_error()).context("Failed configuring command pipe");
+    }
+    Ok(())
+}
+
+/// Read a bounded amount per turn so a continuously writing child cannot
+/// starve stdin, the other output stream, or the deadline check.
+fn drain_command_pipe<R: Read>(
+    pipe: &mut Option<R>,
+    captured: &mut Vec<u8>,
+    limit: usize,
+) -> Result<()> {
+    let Some(reader) = pipe.as_mut() else {
+        return Ok(());
+    };
+    let mut buffer = [0; 8192];
+    for _ in 0..8 {
+        match reader.read(&mut buffer) {
+            Ok(0) => {
+                *pipe = None;
+                break;
+            }
+            Ok(count) => {
+                let remaining = limit.saturating_sub(captured.len());
+                captured.extend_from_slice(&buffer[..count.min(remaining)]);
+                anyhow::ensure!(
+                    count <= remaining,
+                    "output exceeds {limit}-byte capture limit"
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Pump all three pipes in one bounded loop. Writing an entire restore batch
+/// before reading stderr can deadlock when both pipes fill; waiting for EOF
+/// after the child exits can hang on a descendant which inherited a pipe.
+fn spawn_with_limits(
+    program: &str,
+    args: &[&str],
+    stdin_payload: Option<&str>,
+    limits: CommandLimits,
+) -> Result<String> {
+    let start = Instant::now();
+    let command_deadline = start + limits.timeout;
+    let operation_deadline = OPERATION_DEADLINE.with(Cell::get);
+    let deadline = operation_deadline.map_or(command_deadline, |outer| outer.min(command_deadline));
+    let budget = deadline.saturating_duration_since(start);
+    let shared_budget = operation_deadline.is_some_and(|outer| outer <= command_deadline);
 
     // ubs:ignore[rust.security.command-executable] — private callers choose literal iptables/ipset; config data is passed only as argv.
     let mut command = Command::new(program);
-    command.args(args).env("LC_ALL", "C");
-    if stdin_payload.is_some() {
-        command.stdin(Stdio::piped());
-    }
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+    command.args(args).env("LC_ALL", "C").process_group(0);
+    command.stdin(if stdin_payload.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Recheck at the actual spawn boundary, including direct test calls which
+    // do not pass through dispatch. An exhausted cleanup budget starts no more
+    // helpers even though clear_rules continues collecting removal failures.
+    ensure_operation_budget(program, args)?;
+    anyhow::ensure!(
+        Instant::now() < deadline,
+        "Command deadline exhausted before running {program} {args:?}"
+    );
+    let child = command
         .spawn()
         .with_context(|| format!("Failed running {} {:?}", program, args))?;
-    if let Some(payload) = stdin_payload {
-        let mut stdin = child.stdin.take().context("child stdin already closed")?;
-        stdin
-            .write_all(payload.as_bytes())
-            .with_context(|| format!("Failed writing stdin to {} {:?}", program, args))?;
+    let mut owned = OwnedCommand {
+        child,
+        reaped: false,
+    };
+    let mut stdin = owned.child.stdin.take();
+    let mut stdout = owned.child.stdout.take();
+    let mut stderr = owned.child.stderr.take();
+    if let Some(pipe) = stdin.as_ref() {
+        set_nonblocking(pipe)?;
     }
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if let Some(pipe) = stdout.as_ref() {
+        set_nonblocking(pipe)?;
+    }
+    if let Some(pipe) = stderr.as_ref() {
+        set_nonblocking(pipe)?;
+    }
+    let payload = stdin_payload.unwrap_or("").as_bytes();
+    let mut written = 0;
+    let mut stdin_error = None;
+    let mut captured_stdout = Vec::new();
+    let mut captured_stderr = Vec::new();
+    let outcome = (|| -> Result<std::process::ExitStatus> {
+        loop {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "timed out after {} ms{} (wrote {written}/{} stdin bytes)",
+                budget.as_millis(),
+                if shared_budget {
+                    " at shared firewall operation deadline"
+                } else {
+                    ""
+                },
+                payload.len(),
+            );
+            drain_command_pipe(&mut stdout, &mut captured_stdout, limits.stdout_bytes)
+                .context("Failed reading command stdout")?;
+            drain_command_pipe(&mut stderr, &mut captured_stderr, limits.stderr_bytes)
+                .context("Failed reading command stderr")?;
+            if written == payload.len() {
+                stdin = None; // EOF tells restore that its transaction is complete.
+            } else if let Some(writer) = stdin.as_mut() {
+                let end = written.saturating_add(16 * 1024).min(payload.len());
+                match writer.write(&payload[written..end]) {
+                    Ok(0) => {
+                        stdin_error = Some(std::io::Error::from(std::io::ErrorKind::WriteZero));
+                        stdin = None;
+                    }
+                    Ok(count) => written += count,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(error) => {
+                        // An early rejection normally closes stdin. Preserve
+                        // its actual exit status and stderr instead of hiding
+                        // the useful error behind a BrokenPipe diagnostic.
+                        stdin_error = Some(error);
+                        stdin = None;
+                    }
+                }
+            }
+            if stdin.is_none() && stdout.is_none() && stderr.is_none() {
+                if let Some(status) = owned.child.try_wait()? {
+                    owned.reaped = true;
+                    return Ok(status);
+                }
+            }
+            let mut descriptors = [
+                libc::pollfd {
+                    fd: stdin.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: stdout.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: stderr.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // Recheck child exit even when it closed every pipe while still
+            // running. Negative descriptors are ignored by poll.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait_ms = remaining.as_millis().clamp(1, 20) as libc::c_int;
+            // SAFETY: descriptors is a live, initialized array of the stated
+            // length. poll mutates only its revents fields during this call.
+            let polled = unsafe {
+                libc::poll(
+                    descriptors.as_mut_ptr(),
+                    descriptors.len() as libc::nfds_t,
+                    wait_ms,
+                )
+            };
+            if polled == -1 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(error).context("Failed polling command pipes");
+                }
+            }
+        }
+    })();
+    let status = outcome.map_err(|error| {
+        let stderr = String::from_utf8_lossy(&captured_stderr);
+        anyhow::anyhow!(
+            "Failed running {program} {args:?}: {error:#}; stderr: {}",
+            stderr.trim()
+        )
+    })?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&captured_stderr);
         return Err(CommandFailure {
             program: program.to_string(),
-            code: output.status.code(),
+            code: status.code(),
             stderr: stderr.trim().to_string(),
         }
         .into());
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    if let Some(error) = stdin_error {
+        return Err(error).with_context(|| {
+            format!(
+                "Failed writing stdin to {program} {args:?} ({written}/{} bytes)",
+                payload.len()
+            )
+        });
+    }
+    Ok(String::from_utf8_lossy(&captured_stdout).trim().to_string())
 }
 
 #[derive(Debug)]
@@ -365,6 +643,9 @@ pub fn ipset_members(ipset_name: &str) -> Result<HashSet<String>> {
 }
 
 pub fn clear_rules(chain_name: &str, ipset_name: &str) -> Result<()> {
+    // Teardown must not spend a fresh ten seconds on every duplicate jump and
+    // every removal: service stop has a finite budget for the whole cleanup.
+    let _deadline = OperationDeadline::within(COMMAND_TIMEOUT);
     validate_chain_name(chain_name)?;
     validate_ipset_name(ipset_name)?;
     let mut errors = Vec::new();
@@ -518,6 +799,319 @@ fn parse_destination_exclusions(rules: &str) -> HashSet<String> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    thread_local! {
+        static DEADLINE_HELPER_LOG: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
+    }
+
+    fn delayed_cleanup_command(
+        program: &str,
+        args: &[&str],
+        stdin_payload: Option<&str>,
+    ) -> Result<String> {
+        let log = DEADLINE_HELPER_LOG.with(|path| path.borrow().clone().unwrap());
+        let invocation = format!("{program} {}", args.join(" "));
+        let script = r#"
+printf '%s\n' "$2" >> "$1"
+if [ "$3" = absent ]; then
+    sleep 0.15
+    printf 'Bad rule (does a matching rule exist in that chain?)' >&2
+    exit 1
+fi
+sleep 60
+"#;
+        let outcome = real_spawn(
+            "/bin/sh",
+            &[
+                "-c",
+                script,
+                "rust-proxy-cleanup-test",
+                log.to_str().unwrap(),
+                &invocation,
+                if args.contains(&"-D") {
+                    "absent"
+                } else {
+                    "hang"
+                },
+            ],
+            stdin_payload,
+        );
+        // The shell is a real process standing in for the named firewall
+        // executable; preserve its real status/stderr for absence detection.
+        outcome.map_err(|error| match error.downcast::<CommandFailure>() {
+            Ok(mut failure) => {
+                failure.program = program.to_string();
+                failure.into()
+            }
+            Err(error) => error,
+        })
+    }
+
+    #[test]
+    fn command_cleanup_shares_deadline_and_starts_no_helpers_after_expiry() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("cleanup-commands");
+        DEADLINE_HELPER_LOG.with(|path| *path.borrow_mut() = Some(log.clone()));
+
+        // clear_rules opens its own ten-second scope. It must honor this
+        // shorter caller budget and restore it afterward, including on error.
+        let outer = OperationDeadline::within(Duration::from_millis(600));
+        let started = Instant::now();
+        let error = with_test_spawn(delayed_cleanup_command, || {
+            clear_rules("deadline_chain", "deadline_set")
+        })
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2), "{error:#}");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("shared firewall operation deadline"),
+            "{message}"
+        );
+        assert!(
+            message.contains("deadline exhausted before running"),
+            "{message}"
+        );
+        let launched = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            launched,
+            "iptables -t nat -D OUTPUT -j deadline_chain\niptables -t nat -F deadline_chain\n",
+            "the first probe spends part of the budget; later removals must not launch"
+        );
+
+        let script = "printf 'unexpected-child\\n' >> \"$1\"";
+        let rejected = real_spawn(
+            "/bin/sh",
+            &[
+                "-c",
+                script,
+                "rust-proxy-cleanup-test",
+                log.to_str().unwrap(),
+            ],
+            None,
+        )
+        .unwrap_err();
+        assert!(rejected
+            .to_string()
+            .contains("deadline exhausted before running"));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), launched);
+
+        drop(outer);
+        assert_eq!(
+            real_spawn("/bin/sh", &["-c", "printf recovered"], None).unwrap(),
+            "recovered",
+            "leaving the outer scope must restore unrelated commands' budgets"
+        );
+    }
+
+    #[test]
+    fn command_concurrent_pipes_preserve_large_restore_payload() {
+        let chunk = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789AB";
+        // The child fills BOTH output pipes before reading any stdin. The old
+        // write_all-then-wait runner deadlocks on this ordinary pipe cycle.
+        let script = r#"
+chunk=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789AB
+i=0
+while [ "$i" -lt 4096 ]; do
+    printf '%s' "$chunk"
+    printf '%s' "$chunk" >&2
+    i=$((i + 1))
+done
+cat
+"#;
+        let payload = "restore-entry\n".repeat(131_072);
+        let output = spawn_with_limits(
+            "/bin/sh",
+            &["-c", script],
+            Some(&payload),
+            CommandLimits {
+                stderr_bytes: 512 * 1024,
+                ..CommandLimits::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            output,
+            format!("{}{}", chunk.repeat(4096), payload.trim_end())
+        );
+    }
+
+    #[test]
+    fn command_rejection_preserves_exit_and_stderr_when_stdin_closes() {
+        let payload = "restore-entry\n".repeat(131_072);
+        let error = real_spawn(
+            "/bin/sh",
+            &[
+                "-c",
+                "printf 'Permission denied by firewall tool' >&2; exit 4",
+            ],
+            Some(&payload),
+        )
+        .unwrap_err();
+        let failure = error.downcast_ref::<CommandFailure>().unwrap();
+        assert_eq!(failure.code, Some(4));
+        assert_eq!(failure.stderr, "Permission denied by firewall tool");
+        assert!(!format!("{error:#}").contains("Broken pipe"));
+    }
+
+    #[test]
+    fn command_empty_or_missing_payload_supplies_eof() {
+        for payload in [None, Some("")] {
+            assert_eq!(
+                real_spawn("/bin/sh", &["-c", "cat; printf 'eof'"], payload).unwrap(),
+                "eof"
+            );
+        }
+    }
+
+    fn assert_reaped(pid: libc::pid_t) {
+        let mut status = 0;
+        // SAFETY: the test only inspects the known command child. WNOHANG
+        // cannot block, and status points to a live initialized integer.
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD),
+            "command child must already be reaped"
+        );
+    }
+
+    fn assert_process_stopped(pid: libc::pid_t) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Ok(stat)
+                    if stat.rsplit_once(')').is_some_and(|(_, fields)| {
+                        matches!(fields.split_whitespace().next(), Some("Z" | "X"))
+                    }) =>
+                {
+                    // A killed descendant can remain a zombie until its new
+                    // parent reaps it. It cannot execute or retain pipe ends.
+                    return;
+                }
+                result => assert!(
+                    Instant::now() < deadline,
+                    "command descendant {pid} remained running: {result:?}"
+                ),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn command_timeout_kills_and_reaps_blocked_process_group() {
+        let directory = tempfile::tempdir().unwrap();
+        let pids = directory.path().join("command-pids");
+        let script = r#"
+printf '%s\n' "$$" > "$1"
+sleep 60 &
+printf '%s\n' "$!" >> "$1"
+printf 'blocked-firewall-marker' >&2
+wait
+"#;
+        let payload = "restore-entry\n".repeat(131_072);
+        let started = Instant::now();
+        let error = spawn_with_limits(
+            "/bin/sh",
+            &[
+                "-c",
+                script,
+                "rust-proxy-command-test",
+                pids.to_str().unwrap(),
+            ],
+            Some(&payload),
+            CommandLimits {
+                timeout: Duration::from_millis(250),
+                ..CommandLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2), "{error:#}");
+        let message = format!("{error:#}");
+        assert!(message.contains("timed out after 250 ms"), "{message}");
+        assert!(message.contains("blocked-firewall-marker"), "{message}");
+        let pids: Vec<libc::pid_t> = std::fs::read_to_string(pids)
+            .unwrap()
+            .lines()
+            .map(|line| line.parse().unwrap())
+            .collect();
+        assert_eq!(pids.len(), 2);
+        assert_reaped(pids[0]);
+        assert_process_stopped(pids[1]);
+        assert_eq!(
+            real_spawn("/bin/sh", &["-c", "printf 'recovered'"], None).unwrap(),
+            "recovered"
+        );
+    }
+
+    #[test]
+    fn command_deadline_includes_inherited_pipes_and_exit_after_pipe_close() {
+        for script in [
+            // The wrapper exits, but its background child retains both pipes.
+            "printf '%s\\n' \"$$\" > \"$1\"; sleep 60 & printf '%s\\n' \"$!\" >> \"$1\"; exit 0",
+            // All pipes reach EOF while the command itself remains alive.
+            "printf '%s\\n' \"$$\" > \"$1\"; exec 1>&- 2>&-; exec sleep 60",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let pids = directory.path().join("command-pids");
+            let started = Instant::now();
+            let error = spawn_with_limits(
+                "/bin/sh",
+                &[
+                    "-c",
+                    script,
+                    "rust-proxy-command-test",
+                    pids.to_str().unwrap(),
+                ],
+                None,
+                CommandLimits {
+                    timeout: Duration::from_millis(250),
+                    ..CommandLimits::default()
+                },
+            )
+            .unwrap_err();
+            assert!(started.elapsed() < Duration::from_secs(2), "{error:#}");
+            assert!(error.to_string().contains("timed out after 250 ms"));
+            let pids: Vec<libc::pid_t> = std::fs::read_to_string(pids)
+                .unwrap()
+                .lines()
+                .map(|line| line.parse().unwrap())
+                .collect();
+            assert_reaped(pids[0]);
+            for pid in &pids[1..] {
+                assert_process_stopped(*pid);
+            }
+        }
+    }
+
+    #[test]
+    fn command_capture_limit_never_returns_partial_success() {
+        let script =
+            "i=0; while [ \"$i\" -lt 4096 ]; do printf '0123456789abcdef'; i=$((i + 1)); done";
+        for (script, stream) in [
+            (script.to_string(), "stdout"),
+            (format!("exec 1>&2; {script}"), "stderr"),
+        ] {
+            let error = spawn_with_limits(
+                "/bin/sh",
+                &["-c", &script],
+                None,
+                CommandLimits {
+                    stdout_bytes: 1024,
+                    stderr_bytes: 1024,
+                    ..CommandLimits::default()
+                },
+            )
+            .unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains(&format!("command {stream}")), "{message}");
+            assert!(message.contains("1024-byte capture limit"), "{message}");
+            assert!(error.downcast_ref::<CommandFailure>().is_none());
+        }
+    }
 
     #[test]
     fn diagnostic_exclusions_respect_destination_returns_before_redirect() {
