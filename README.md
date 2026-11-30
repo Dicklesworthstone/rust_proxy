@@ -337,6 +337,13 @@ If an older version left unmarked rules, stop that version cleanly before
 upgrading; otherwise inspect those rules and resolve the name collision
 explicitly. `cleanup-stale` does not claim unmarked objects by name alone.
 
+A startup rejected during read-only ownership checks leaves no new recovery
+receipt, so correcting the configured names allows a retry. Once acquisition
+can change kernel resources, its receipt is published first and retained after
+an incomplete acquisition or rollback. Previously retained ambiguous receipts
+still require inspection; a name change alone does not authorize deleting the
+recorded resources.
+
 ### `rust_proxy list`
 Show proxy stats table.
 

@@ -4490,15 +4490,25 @@ struct DaemonResources {
 }
 
 impl DaemonResources {
-    fn prepare_firewall(&mut self) -> Result<()> {
+    fn prepare_firewall(&mut self, receipt: state::FirewallReceipt) -> Result<()> {
         // Matching configured names are not ownership. Preparation refuses
         // foreign objects and rolls back its own partial acquisition before
         // this guard is allowed to clean anything up.
-        let receipt = self
-            .firewall
-            .as_ref()
-            .context("Missing firewall ownership receipt before acquisition")?;
-        iptables::prepare_owned_routing(&receipt.chain_name, &receipt.ipset_name)?;
+        let chain_name = receipt.chain_name.clone();
+        let ipset_name = receipt.ipset_name.clone();
+        iptables::prepare_owned_routing(&chain_name, &ipset_name, || {
+            receipt.publish(
+                &self.receipt_path,
+                self.ownership
+                    .as_ref()
+                    .context("Missing daemon ownership lock")?,
+            )?;
+            // The receipt becomes recovery evidence only after ownership
+            // preflight. A refused foreign name must not pin future startups to
+            // resources this process never attempted to acquire.
+            self.firewall = Some(receipt);
+            Ok(())
+        })?;
         self.firewall_started = true;
         Ok(())
     }
@@ -4700,15 +4710,7 @@ async fn run_daemon() -> Result<()> {
         state::write_pidfile(&resources.pid_path, std::process::id())?;
         resources.pid_written = true;
         let receipt = state::FirewallReceipt::new(&watch_config_path, &config.settings)?;
-        receipt.publish(
-            &resources.receipt_path,
-            resources
-                .ownership
-                .as_ref()
-                .context("Missing daemon ownership lock")?,
-        )?;
-        resources.firewall = Some(receipt);
-        resources.prepare_firewall()?;
+        resources.prepare_firewall(receipt)?;
 
         let outcomes = tokio::select! {
             outcomes = target_source_outcomes(&config) => outcomes,
@@ -6576,6 +6578,7 @@ mod tests {
     thread_local! {
         static CLEANUP_LOCK_PATH: std::cell::RefCell<PathBuf> = const { std::cell::RefCell::new(PathBuf::new()) };
         static CLEANUP_COMMANDS: std::cell::RefCell<Vec<(String, Vec<String>)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static ACQUISITION_RECEIPT_PATH: std::cell::RefCell<PathBuf> = const { std::cell::RefCell::new(PathBuf::new()) };
     }
 
     fn cleanup_owned_backend(program: &str, args: &[&str], _: Option<&str>) -> Result<String> {
@@ -6638,36 +6641,139 @@ mod tests {
         });
     }
 
+    fn partial_firewall_acquisition_backend(
+        program: &str,
+        args: &[&str],
+        _: Option<&str>,
+    ) -> Result<String> {
+        CLEANUP_LOCK_PATH.with(|path| {
+            assert!(
+                state::DaemonOwnership::acquire(&path.borrow()).is_err(),
+                "a competing daemon acquired ownership during preparation"
+            );
+        });
+        CLEANUP_COMMANDS.with(|commands| {
+            commands.borrow_mut().push((
+                program.into(),
+                args.iter().map(|value| (*value).into()).collect(),
+            ));
+        });
+        match (program, args) {
+            ("iptables", ["-t", "nat", "-S", "RETRY_PROXY"]) => {
+                return Err(iptables::test_command_failure(
+                    "iptables",
+                    1,
+                    "No chain/target/match by that name",
+                ));
+            }
+            ("ipset", ["list", "retry_targets" | "retry_targets_tmp"]) => {
+                return Err(iptables::test_command_failure(
+                    "ipset",
+                    1,
+                    "The set with the given name does not exist",
+                ));
+            }
+            _ => {}
+        }
+        let receipt = ACQUISITION_RECEIPT_PATH
+            .with(|path| state::FirewallReceipt::load(&path.borrow()))?
+            .context("kernel mutation preceded recovery receipt publication")?;
+        assert_eq!(receipt.chain_name, "RETRY_PROXY");
+        assert_eq!(receipt.ipset_name, "retry_targets");
+        assert_eq!(receipt.identity.pid, std::process::id());
+        match (program, args) {
+            ("iptables", ["-t", "nat", "-N", "RETRY_PROXY"])
+            | ("iptables", ["-t", "nat", "-A", "RETRY_PROXY", ..])
+            | ("ipset", ["create", "retry_targets", ..]) => Ok(String::new()),
+            ("ipset", ["create", "retry_targets_tmp", ..]) => {
+                bail!("controlled temporary-set acquisition failure")
+            }
+            ("ipset", ["destroy", "retry_targets"]) => {
+                bail!("controlled acquired-set rollback failure")
+            }
+            _ => bail!("unexpected acquisition command: {program} {args:?}"),
+        }
+    }
+
     #[test]
-    fn refused_firewall_acquisition_never_arms_startup_cleanup() -> Result<()> {
+    fn foreign_preflight_can_retry_without_losing_partial_acquisition_evidence() -> Result<()> {
         let work = tempfile::tempdir()?;
         let config_path = work.path().join("config.toml");
-        let config = AppConfig::default();
+        let mut config = AppConfig::default();
         std::fs::write(&config_path, toml::to_string(&config)?)?;
         let receipt = state::FirewallReceipt::new(&config_path, &config.settings)?;
         let receipt_path = work.path().join("firewall.json");
         let pid_path = work.path().join("daemon.pid");
-        let ownership = state::DaemonOwnership::acquire(&work.path().join("daemon.lock"))?;
-        receipt.publish(&receipt_path, &ownership)?;
+        let lock_path = work.path().join("daemon.lock");
+        let ownership = state::DaemonOwnership::acquire(&lock_path)?;
         state::write_pidfile(&pid_path, std::process::id())?;
         CLEANUP_COMMANDS.with(|commands| commands.borrow_mut().clear());
         iptables::with_test_spawn(foreign_firewall_backend, || {
             let mut resources = DaemonResources {
                 ownership: Some(ownership),
-                firewall: Some(receipt.clone()),
+                firewall: None,
                 receipt_path: receipt_path.clone(),
                 pid_path: pid_path.clone(),
                 firewall_started: false,
                 pid_written: true,
             };
-            assert!(resources.prepare_firewall().is_err());
+            assert!(resources.prepare_firewall(receipt.clone()).is_err());
             assert!(!resources.firewall_started);
+            assert!(resources.firewall.is_none());
             // Exercise the actual startup rollback guard, including Drop.
-            assert!(resources.cleanup().is_err());
+            assert!(resources.cleanup().is_ok());
         });
         assert_only_foreign_firewall_inspections();
-        assert_eq!(state::FirewallReceipt::load(&receipt_path)?, Some(receipt));
+        assert!(state::FirewallReceipt::load(&receipt_path)?.is_none());
+        assert_eq!(state::read_pidfile(&pid_path), None);
+
+        // Correcting the collision must allow another startup at the same
+        // recovery paths. Inject a later failure after confirmed acquisition
+        // to verify that this attempt does preserve its recovery evidence.
+        config.settings.chain_name = "RETRY_PROXY".into();
+        config.settings.ipset_name = "retry_targets".into();
+        std::fs::write(&config_path, toml::to_string(&config)?)?;
+        let retry_receipt = state::FirewallReceipt::new(&config_path, &config.settings)?;
+        let ownership = state::DaemonOwnership::acquire(&lock_path)?;
+        state::write_pidfile(&pid_path, std::process::id())?;
+        CLEANUP_LOCK_PATH.with(|path| *path.borrow_mut() = lock_path);
+        ACQUISITION_RECEIPT_PATH.with(|path| *path.borrow_mut() = receipt_path.clone());
+        CLEANUP_COMMANDS.with(|commands| commands.borrow_mut().clear());
+        iptables::with_test_spawn(partial_firewall_acquisition_backend, || {
+            let mut resources = DaemonResources {
+                ownership: Some(ownership),
+                firewall: None,
+                receipt_path: receipt_path.clone(),
+                pid_path: pid_path.clone(),
+                firewall_started: false,
+                pid_written: true,
+            };
+            let error = resources
+                .prepare_firewall(retry_receipt.clone())
+                .unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("controlled temporary-set acquisition failure"));
+            assert!(message.contains("controlled acquired-set rollback failure"));
+            assert!(!resources.firewall_started);
+            assert_eq!(resources.firewall.as_ref(), Some(&retry_receipt));
+            assert!(resources.cleanup().is_err());
+        });
+        assert_eq!(
+            state::FirewallReceipt::load(&receipt_path)?,
+            Some(retry_receipt)
+        );
         assert_eq!(state::read_pidfile(&pid_path), Some(std::process::id()));
+        CLEANUP_COMMANDS.with(|commands| {
+            let commands = commands.borrow();
+            assert!(commands.iter().any(|(program, args)| {
+                program == "ipset" && args == &["destroy", "retry_targets"]
+            }));
+            assert!(commands.iter().all(|(_, args)| {
+                !args
+                    .iter()
+                    .any(|arg| arg == "RUST_PROXY" || arg == "rust_proxy_targets")
+            }));
+        });
         Ok(())
     }
 

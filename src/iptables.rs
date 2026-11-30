@@ -533,7 +533,13 @@ fn require_owned_chain(chain_name: &str, ipset_name: &str) -> Result<()> {
 /// written. Names in configuration are not evidence of resource ownership.
 /// A marker binds this chain to its primary and temporary sets across crashes;
 /// an unmarked preexisting object is never silently adopted.
-pub fn prepare_owned_routing(chain_name: &str, ipset_name: &str) -> Result<()> {
+/// The caller publishes its recovery receipt after read-only preflight succeeds
+/// and before this function can mutate or return ownership of kernel resources.
+pub fn prepare_owned_routing(
+    chain_name: &str,
+    ipset_name: &str,
+    before_acquisition: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let _deadline = OperationDeadline::within(COMMAND_TIMEOUT);
     validate_chain_name(chain_name)?;
     validate_ipset_name(ipset_name)?;
@@ -559,12 +565,14 @@ pub fn prepare_owned_routing(chain_name: &str, ipset_name: &str) -> Result<()> {
             primary.is_some() && temporary.is_some(),
             "Owned routing set '{ipset_name}' or '{temporary_name}' is missing. Run `rust_proxy cleanup-stale` to finish interrupted teardown before restarting; refusing to acquire a new set under an existing ownership marker"
         );
+        before_acquisition()?;
         return Ok(());
     }
     anyhow::ensure!(
         primary.is_none() && temporary.is_none(),
         "Refusing to adopt unowned ipset '{ipset_name}' or '{temporary_name}' without a matching rust_proxy chain marker. Inspect and explicitly remove legacy/foreign resources before retrying"
     );
+    before_acquisition()?;
 
     // Exclusive creation also rejects a name claimed between the probes and
     // this command. Do not use -exist or a restore declaration to acquire it.
@@ -2030,8 +2038,13 @@ wait
                 }
             }
             FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
+            let publication = std::cell::Cell::new(false);
             with_test_spawn(model_spawn, || {
-                assert!(prepare_owned_routing("OWNED", "owned_targets").is_err());
+                assert!(prepare_owned_routing("OWNED", "owned_targets", || {
+                    publication.set(true);
+                    Ok(())
+                })
+                .is_err());
                 assert!(clear_rules("OWNED", "owned_targets").is_err());
                 assert!(
                     apply_rules("OWNED", "owned_targets", 12345, None, &HashSet::new()).is_err()
@@ -2046,6 +2059,10 @@ wait
                 .is_err());
                 assert!(sync_ipset("OWNED", "owned_targets", &set_of(&["192.0.2.3"])).is_err());
             });
+            assert!(
+                !publication.get(),
+                "collision {collision} must not publish recovery ownership"
+            );
             FIREWALL_MODEL.with(|model| {
                 assert_eq!(
                     *model.borrow(),
@@ -2054,6 +2071,35 @@ wait
                 )
             });
         }
+    }
+
+    #[test]
+    fn receipt_publication_failure_prevents_new_and_existing_acquisition() -> Result<()> {
+        FIREWALL_MODEL.with(|model| *model.borrow_mut() = model_fixture());
+        with_test_spawn(model_spawn, || -> Result<()> {
+            for already_owned in [false, true] {
+                if already_owned {
+                    prepare_owned_routing("OWNED", "owned_targets", || Ok(()))?;
+                    FIREWALL_MODEL.with(|model| model.borrow_mut().mutations.clear());
+                }
+                let snapshot = FIREWALL_MODEL.with(|model| model.borrow().clone());
+                let error = prepare_owned_routing("OWNED", "owned_targets", || {
+                    bail!("controlled receipt publication failure")
+                })
+                .unwrap_err();
+                assert!(error
+                    .to_string()
+                    .contains("controlled receipt publication failure"));
+                FIREWALL_MODEL.with(|model| {
+                    assert_eq!(
+                        *model.borrow(),
+                        snapshot,
+                        "failed publication changed resources (already owned: {already_owned})"
+                    );
+                });
+            }
+            Ok(())
+        })
     }
 
     #[test]
@@ -2086,7 +2132,7 @@ wait
             fixture.fault = Some(fault);
             FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
             with_test_spawn(model_spawn, || {
-                assert!(prepare_owned_routing("OWNED", "owned_targets").is_err())
+                assert!(prepare_owned_routing("OWNED", "owned_targets", || Ok(())).is_err())
             });
             FIREWALL_MODEL.with(|model| {
                 let model = model.borrow();
@@ -2115,9 +2161,9 @@ wait
     fn owned_refresh_retains_scratch_and_failed_cleanup_can_be_retried() -> Result<()> {
         FIREWALL_MODEL.with(|model| *model.borrow_mut() = model_fixture());
         with_test_spawn(model_spawn, || -> Result<()> {
-            prepare_owned_routing("OWNED", "owned_targets")?;
+            prepare_owned_routing("OWNED", "owned_targets", || Ok(()))?;
             FIREWALL_MODEL.with(|model| model.borrow_mut().mutations.clear());
-            prepare_owned_routing("OWNED", "owned_targets")?;
+            prepare_owned_routing("OWNED", "owned_targets", || Ok(()))?;
             FIREWALL_MODEL.with(|model| {
                 assert!(
                     model.borrow().mutations.is_empty(),
@@ -2144,7 +2190,7 @@ wait
                 model.mutations.clear();
             });
             assert!(
-                prepare_owned_routing("OWNED", "owned_targets").is_err(),
+                prepare_owned_routing("OWNED", "owned_targets", || Ok(())).is_err(),
                 "missing sets cannot be reacquired under an existing final marker"
             );
             assert!(
