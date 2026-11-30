@@ -211,6 +211,8 @@ pub struct AppliedRoutingSnapshot {
     pub last_reload_at: Option<DateTime<Utc>>,
     pub ipset_entry_count: usize,
     pub sources: Vec<RoutingSourceSnapshot>,
+    #[serde(default)]
+    pub route_inventory_available: bool,
 }
 
 fn display_health_origin(raw: &str) -> String {
@@ -307,6 +309,10 @@ pub struct LiveRuntimeSnapshot {
     pub runtime: RuntimeStateSnapshot,
     pub proxy_health: HashMap<String, ProxyStats>,
     pub selections: crate::load_balancer::SelectionStats,
+    // Shared internally, published separately once per routing generation.
+    // Heartbeats and per-connection snapshots never clone the CIDR strings.
+    #[serde(skip)]
+    pub routing_inventory: Option<Arc<crate::routing::AppliedRouteInventory>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -326,23 +332,143 @@ pub fn runtime_snapshot_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("runtime.json"))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublishedRoutingInventory {
+    pub schema_version: u32,
+    pub identity: ProcessIdentity,
+    pub config_path: PathBuf,
+    pub config_generation: u64,
+    pub routing_generation: u64,
+    pub published_at: DateTime<Utc>,
+    pub routes: crate::routing::AppliedRouteInventory,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RoutingInventoryObservation {
+    pub status: String,
+    pub snapshot: Option<PublishedRoutingInventory>,
+}
+
+fn routing_inventory_path(runtime_path: &Path) -> PathBuf {
+    runtime_path.with_file_name("routing.json")
+}
+
 pub fn publish_runtime_snapshot(path: &Path, snapshot: &LiveRuntimeSnapshot) -> Result<()> {
     let _lock = crate::util::PersistenceLock::acquire(path)?;
-    if let Ok(bytes) = fs::read(path) {
-        if let Ok(previous) = serde_json::from_slice::<LiveRuntimeSnapshot>(&bytes) {
-            // A cancelled old worker must not overwrite a newer process or a
-            // stopped snapshot. Process start ticks and sequence are ordered
-            // within one boot; wall-clock corrections cannot invert them.
-            if previous.identity.boot_id == snapshot.identity.boot_id
-                && (previous.identity.start_ticks > snapshot.identity.start_ticks
-                    || previous.identity == snapshot.identity
-                        && previous.sequence >= snapshot.sequence)
-            {
-                return Ok(());
-            }
+    let previous = fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<LiveRuntimeSnapshot>(&bytes).ok());
+    if let Some(previous) = &previous {
+        // A cancelled old worker must not overwrite a newer process or a
+        // stopped snapshot. Process start ticks and sequence are ordered
+        // within one boot; wall-clock corrections cannot invert them.
+        if previous.identity.boot_id == snapshot.identity.boot_id
+            && (previous.identity.start_ticks > snapshot.identity.start_ticks
+                || previous.identity == snapshot.identity && previous.sequence >= snapshot.sequence)
+        {
+            return Ok(());
+        }
+    }
+
+    if snapshot.applied.route_inventory_available {
+        let routes_path = routing_inventory_path(path);
+        let same_generation = previous.as_ref().is_some_and(|previous| {
+            previous.identity == snapshot.identity
+                && previous.config_path == snapshot.config_path
+                && previous.applied.config_generation == snapshot.applied.config_generation
+                && previous.applied.routing_generation == snapshot.applied.routing_generation
+                && previous.applied.route_inventory_available
+        });
+        if !same_generation || !routes_path.is_file() {
+            let routes = snapshot
+                .routing_inventory
+                .as_ref()
+                .context("Applied routing inventory is missing from publication")?;
+            let publication = PublishedRoutingInventory {
+                schema_version: 1,
+                identity: snapshot.identity.clone(),
+                config_path: snapshot.config_path.clone(),
+                config_generation: snapshot.applied.config_generation,
+                routing_generation: snapshot.applied.routing_generation,
+                published_at: snapshot.captured_at,
+                routes: routes.as_ref().clone(),
+            };
+            // Publish the inventory before the small heartbeat under the same
+            // directory lock. A racing reader refuses mismatched generations.
+            crate::util::atomic_write(
+                &routes_path,
+                serde_json::to_string_pretty(&publication)?.as_bytes(),
+            )?;
         }
     }
     crate::util::atomic_write(path, serde_json::to_string_pretty(snapshot)?.as_bytes())
+}
+
+pub fn observe_routing_inventory(runtime: &RuntimeObservation) -> RoutingInventoryObservation {
+    match runtime_snapshot_path() {
+        Ok(path) => observe_routing_inventory_at(runtime, &routing_inventory_path(&path)),
+        Err(_) => RoutingInventoryObservation {
+            status: "unavailable".into(),
+            snapshot: None,
+        },
+    }
+}
+
+fn observe_routing_inventory_at(
+    runtime: &RuntimeObservation,
+    path: &Path,
+) -> RoutingInventoryObservation {
+    let unavailable = |status: &str| RoutingInventoryObservation {
+        status: status.into(),
+        snapshot: None,
+    };
+    if !runtime.ready() {
+        return unavailable("runtime_unavailable");
+    }
+    let Some(live) = runtime.snapshot.as_ref() else {
+        return unavailable("runtime_unavailable");
+    };
+    if live.test_mode {
+        return unavailable("test_mode");
+    }
+    // DNS may have taken time since the caller observed the heartbeat. Never
+    // revive a stale or exited daemon merely because its inventory remains.
+    let fresh = boot_time_nanos()
+        .ok()
+        .and_then(|now| now.checked_sub(live.captured_boot_nanos))
+        .is_some_and(|age| age <= 5_000_000_000);
+    if !fresh || !live.identity.matches_live_process().unwrap_or(false) {
+        return unavailable("runtime_unavailable");
+    }
+    if !live.applied.route_inventory_available {
+        return unavailable("not_published");
+    }
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return unavailable("missing")
+        }
+        Err(_) => return unavailable("unavailable"),
+    };
+    let inventory: PublishedRoutingInventory = match serde_json::from_slice(&bytes) {
+        Ok(inventory) => inventory,
+        Err(_) => return unavailable("invalid"),
+    };
+    if inventory.schema_version != 1 {
+        return unavailable("unsupported");
+    }
+    if inventory.identity != live.identity || inventory.config_path != live.config_path {
+        return unavailable("foreign");
+    }
+    if inventory.config_generation != live.applied.config_generation
+        || inventory.routing_generation != live.applied.routing_generation
+    {
+        return unavailable("generation_mismatch");
+    }
+    RoutingInventoryObservation {
+        status: "available".into(),
+        snapshot: Some(inventory),
+    }
 }
 
 pub fn observe_runtime(config_path: &Path) -> RuntimeObservation {
@@ -803,6 +929,7 @@ impl StateStore {
 #[derive(Debug, Clone)]
 struct RuntimeStateInner {
     applied: Option<AppliedRoutingSnapshot>,
+    routing_inventory: Option<Arc<crate::routing::AppliedRouteInventory>>,
     ready: bool,
     observation_sequence: u64,
     /// Currently effective proxy (may differ from config during failover)
@@ -850,6 +977,7 @@ impl RuntimeState {
             emit_degradation_events: true,
             inner: Arc::new(RwLock::new(RuntimeStateInner {
                 applied: None,
+                routing_inventory: None,
                 ready: false,
                 observation_sequence: 0,
                 effective_proxy: active_proxy.clone(),
@@ -878,6 +1006,7 @@ impl RuntimeState {
         sources: Vec<RoutingSourceSnapshot>,
         ipset_entry_count: usize,
         reload: bool,
+        routing_inventory: Option<crate::routing::AppliedRouteInventory>,
     ) {
         let mut projected = config.clone();
         for proxy in &mut projected.proxies {
@@ -917,7 +1046,9 @@ impl RuntimeState {
             },
             ipset_entry_count,
             sources,
+            route_inventory_available: routing_inventory.is_some(),
         });
+        inner.routing_inventory = routing_inventory.map(Arc::new);
     }
 
     pub async fn record_reload_rejected(&self) {
@@ -976,6 +1107,7 @@ impl RuntimeState {
             runtime: runtime_status_snapshot(&inner),
             proxy_health: health,
             selections,
+            routing_inventory: inner.routing_inventory.clone(),
         })
     }
 
@@ -1434,7 +1566,7 @@ mod tests {
             ..crate::config::AppConfig::default()
         };
         runtime
-            .record_applied_config(&config, Vec::new(), Vec::new(), 0, false)
+            .record_applied_config(&config, Vec::new(), Vec::new(), 0, false, None)
             .await;
         runtime.set_ready(true).await;
         runtime
@@ -1530,7 +1662,14 @@ mod tests {
             ..crate::config::AppConfig::default()
         };
         runtime
-            .record_applied_config(&config, vec!["listen_port".into()], Vec::new(), 1, false)
+            .record_applied_config(
+                &config,
+                vec!["listen_port".into()],
+                Vec::new(),
+                1,
+                false,
+                None,
+            )
             .await;
         runtime.record_reload_rejected().await;
         let state = StateStore::new_for_testing();
@@ -1583,7 +1722,7 @@ mod tests {
         assert_eq!(snapshot.applied.routing_generation, 1);
         assert_eq!(snapshot.applied.last_reload_result, "rejected");
         runtime
-            .record_applied_config(&config, Vec::new(), Vec::new(), 2, true)
+            .record_applied_config(&config, Vec::new(), Vec::new(), 2, true, None)
             .await;
         let next = runtime
             .capture_live_snapshot(
@@ -1797,6 +1936,7 @@ mod tests {
                 Vec::new(),
                 0,
                 false,
+                None,
             )
             .await;
         assert!(!runtime.update_degradation_state(&[], 1).await);
@@ -1901,7 +2041,7 @@ mod tests {
             ..crate::config::AppConfig::default()
         };
         runtime
-            .record_applied_config(&config, Vec::new(), Vec::new(), 0, true)
+            .record_applied_config(&config, Vec::new(), Vec::new(), 0, true, None)
             .await;
         assert!(!runtime.is_degraded().await);
         assert!(runtime.get_degradation_status().await.is_none());
@@ -2582,5 +2722,331 @@ mod tests {
         assert!(DaemonOwnership::acquire(&path).is_err());
         drop(second);
         assert!(path.exists(), "the ownership inode must never be unlinked");
+    }
+
+    fn inventory_fixture(entries: &[&str]) -> crate::routing::AppliedRouteInventory {
+        crate::routing::AppliedRouteInventory {
+            sources: vec![crate::routing::RouteSourceInventory {
+                source: "dns:inventory-fixture.invalid".into(),
+                kind: crate::routing::RouteSourceKind::Dns,
+                entries: entries.iter().map(|entry| (*entry).to_string()).collect(),
+                last_success_at: Some(Utc::now()),
+                stale: false,
+            }],
+        }
+    }
+
+    // Model an already-applied generation with a real process/listener identity.
+    // These tests exercise publication and observation, not kernel interception.
+    fn snapshot_with_inventory(
+        mut snapshot: LiveRuntimeSnapshot,
+        entries: &[&str],
+    ) -> LiveRuntimeSnapshot {
+        let inventory = inventory_fixture(entries);
+        snapshot.applied.sources = inventory
+            .sources
+            .iter()
+            .map(|source| RoutingSourceSnapshot {
+                source: source.source.clone(),
+                entry_count: source.entries.len(),
+                last_success_at: source.last_success_at,
+                stale: source.stale,
+            })
+            .collect();
+        snapshot.applied.ipset_entry_count = entries.len();
+        snapshot.applied.route_inventory_available = true;
+        snapshot.routing_inventory = Some(Arc::new(inventory));
+        snapshot.test_mode = false;
+        snapshot
+    }
+
+    #[tokio::test]
+    async fn routing_inventory_publication_changes_only_with_its_generation() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let config = work.join("config.toml");
+        let path = work.join("runtime.json");
+        let routes_path = routing_inventory_path(&path);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let initial = snapshot_with_inventory(
+            live_fixture(&config, listener.local_addr()?.port()).await?,
+            &["192.0.2.7"],
+        );
+        publish_runtime_snapshot(&path, &initial)?;
+        let original = fs::read(&routes_path)?;
+        let modified = fs::metadata(&routes_path)?.modified()?;
+        let observed = observe_runtime_at(&config, &path);
+        assert!(observed.ready());
+        let inventory = observe_routing_inventory_at(&observed, &routes_path);
+        assert_eq!(inventory.status, "available");
+        assert_eq!(
+            inventory
+                .snapshot
+                .context("missing inventory")?
+                .routes
+                .sources[0]
+                .entries,
+            vec!["192.0.2.7"]
+        );
+
+        let mut heartbeat = initial.clone();
+        heartbeat.sequence += 1;
+        heartbeat.captured_at += chrono::Duration::seconds(1);
+        heartbeat.captured_boot_nanos = boot_time_nanos()?;
+        publish_runtime_snapshot(&path, &heartbeat)?;
+        assert_eq!(fs::read(&routes_path)?, original);
+        assert_eq!(fs::metadata(&routes_path)?.modified()?, modified);
+        let published: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(published["sequence"], heartbeat.sequence);
+        assert!(published.get("routing_inventory").is_none());
+        assert_eq!(published["applied"]["route_inventory_available"], true);
+
+        // The set size stays equal; publication must follow the generation,
+        // not entry count, and replace the old address rather than append it.
+        let mut next = snapshot_with_inventory(heartbeat, &["198.51.100.19"]);
+        next.sequence += 1;
+        next.applied.config_generation += 1;
+        next.applied.routing_generation += 1;
+        next.captured_at += chrono::Duration::seconds(1);
+        next.captured_boot_nanos = boot_time_nanos()?;
+        publish_runtime_snapshot(&path, &next)?;
+        assert_ne!(fs::read(&routes_path)?, original);
+        let observed = observe_runtime_at(&config, &path);
+        assert!(observed.ready());
+        let inventory = observe_routing_inventory_at(&observed, &routes_path);
+        assert_eq!(inventory.status, "available");
+        let inventory = inventory
+            .snapshot
+            .context("missing replacement inventory")?;
+        assert_eq!(inventory.config_generation, next.applied.config_generation);
+        assert_eq!(
+            inventory.routing_generation,
+            next.applied.routing_generation
+        );
+        assert_eq!(inventory.routes.sources[0].entries, vec!["198.51.100.19"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn routing_inventory_refuses_foreign_paths_and_mismatched_generations() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let config = work.join("config.toml");
+        let path = work.join("runtime.json");
+        let routes_path = routing_inventory_path(&path);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let snapshot = snapshot_with_inventory(
+            live_fixture(&config, listener.local_addr()?.port()).await?,
+            &["192.0.2.7"],
+        );
+        publish_runtime_snapshot(&path, &snapshot)?;
+        let observed = observe_runtime_at(&config, &path);
+        assert!(observed.ready());
+        let original: PublishedRoutingInventory = serde_json::from_slice(&fs::read(&routes_path)?)?;
+        let mut foreign_process = original.clone();
+        foreign_process.identity.boot_id = "another-boot".into();
+        let mut foreign_config = original.clone();
+        foreign_config.config_path = work.join("different.toml");
+        let mut wrong_config_generation = original.clone();
+        wrong_config_generation.config_generation += 1;
+        let mut wrong_routing_generation = original.clone();
+        wrong_routing_generation.routing_generation += 1;
+        for (label, changed, expected) in [
+            ("identity", foreign_process, "foreign"),
+            ("config", foreign_config, "foreign"),
+            (
+                "config generation",
+                wrong_config_generation,
+                "generation_mismatch",
+            ),
+            (
+                "routing generation",
+                wrong_routing_generation,
+                "generation_mismatch",
+            ),
+        ] {
+            fs::write(&routes_path, serde_json::to_vec(&changed)?)?;
+            let rejected = observe_routing_inventory_at(&observed, &routes_path);
+            assert_eq!(rejected.status, expected, "accepted mismatched {label}");
+            assert!(rejected.snapshot.is_none(), "exposed mismatched {label}");
+        }
+        fs::write(&routes_path, serde_json::to_vec(&original)?)?;
+        assert_eq!(
+            observe_routing_inventory_at(&observed, &routes_path).status,
+            "available"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn routing_inventory_rechecks_cached_observation_age_and_process_birth() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let config = work.join("config.toml");
+        let path = work.join("runtime.json");
+        let routes_path = routing_inventory_path(&path);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let snapshot = snapshot_with_inventory(
+            live_fixture(&config, listener.local_addr()?.port()).await?,
+            &["192.0.2.7"],
+        );
+        publish_runtime_snapshot(&path, &snapshot)?;
+        let observed = observe_runtime_at(&config, &path);
+        assert!(observed.ready());
+        let mut stale = observed.clone();
+        stale
+            .snapshot
+            .as_mut()
+            .context("missing live snapshot")?
+            .captured_boot_nanos = boot_time_nanos()?
+            .checked_sub(6_000_000_000)
+            .unwrap_or(u64::MAX);
+        assert!(
+            stale.ready(),
+            "the cached status must still claim readiness"
+        );
+        let rejected = observe_routing_inventory_at(&stale, &routes_path);
+        assert_eq!(rejected.status, "runtime_unavailable");
+        assert!(rejected.snapshot.is_none());
+
+        // Make both artifacts agree on a reused birth identity. Rejecting
+        // this requires rechecking the real process, not comparing the files.
+        let mut reused = observed;
+        let live = reused.snapshot.as_mut().context("missing live snapshot")?;
+        live.identity.start_ticks += 1;
+        live.captured_boot_nanos = boot_time_nanos()?;
+        let mut inventory: PublishedRoutingInventory =
+            serde_json::from_slice(&fs::read(&routes_path)?)?;
+        inventory.identity = live.identity.clone();
+        fs::write(&routes_path, serde_json::to_vec(&inventory)?)?;
+        let rejected = observe_routing_inventory_at(&reused, &routes_path);
+        assert_eq!(rejected.status, "runtime_unavailable");
+        assert!(rejected.snapshot.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_publisher_cannot_replace_a_newer_routing_inventory() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let config = work.join("config.toml");
+        let path = work.join("runtime.json");
+        let routes_path = routing_inventory_path(&path);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let initial = snapshot_with_inventory(
+            live_fixture(&config, listener.local_addr()?.port()).await?,
+            &["192.0.2.7"],
+        );
+        publish_runtime_snapshot(&path, &initial)?;
+        let old = initial.clone();
+        let old_path = path.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        let caller = tokio::spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                let _ = started_tx.send(());
+                let result = resume_rx
+                    .recv()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|()| publish_runtime_snapshot(&old_path, &old));
+                let _ = finished_tx.send(result);
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started_rx).await??;
+        // A running blocking worker survives cancellation of its async caller.
+        // Release it only after a later generation has reached both files.
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        let mut latest = snapshot_with_inventory(initial, &["198.51.100.19"]);
+        latest.sequence += 1;
+        latest.applied.config_generation += 1;
+        latest.applied.routing_generation += 1;
+        latest.captured_boot_nanos = boot_time_nanos()?;
+        publish_runtime_snapshot(&path, &latest)?;
+        let expected_routes = fs::read(&routes_path)?;
+        let expected_runtime = fs::read(&path)?;
+        resume_tx.send(())?;
+        tokio::time::timeout(Duration::from_secs(5), finished_rx).await???;
+        assert_eq!(fs::read(&routes_path)?, expected_routes);
+        assert_eq!(fs::read(&path)?, expected_runtime);
+        let inventory: PublishedRoutingInventory = serde_json::from_slice(&expected_routes)?;
+        assert_eq!(
+            inventory.routing_generation,
+            latest.applied.routing_generation
+        );
+        assert_eq!(inventory.routes.sources[0].entries, vec!["198.51.100.19"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn admitted_connections_and_heartbeats_share_immutable_route_entries() -> Result<()> {
+        let runtime = RuntimeState::new(None);
+        let config = crate::config::AppConfig::default();
+        runtime
+            .record_applied_config(
+                &config,
+                Vec::new(),
+                Vec::new(),
+                1,
+                false,
+                Some(inventory_fixture(&["192.0.2.7"])),
+            )
+            .await;
+        let owner = runtime
+            .inner
+            .read()
+            .await
+            .routing_inventory
+            .clone()
+            .context("missing owner inventory")?;
+        let connection = runtime.routing_snapshot().await;
+        let admitted = connection
+            .inner
+            .read()
+            .await
+            .routing_inventory
+            .clone()
+            .context("missing admitted inventory")?;
+        let heartbeat = runtime
+            .capture_live_snapshot(
+                ProcessIdentity::current()?,
+                PathBuf::from("/tmp/inventory-sharing-config"),
+                &StateStore::new_for_testing(),
+                crate::load_balancer::LoadBalancer::new().get_stats(),
+                false,
+            )
+            .await?;
+        assert!(Arc::ptr_eq(&owner, &admitted));
+        assert!(Arc::ptr_eq(
+            &owner,
+            heartbeat
+                .routing_inventory
+                .as_ref()
+                .context("missing heartbeat inventory")?
+        ));
+        assert!(heartbeat.applied.route_inventory_available);
+        assert!(serde_json::to_value(&heartbeat)?
+            .get("routing_inventory")
+            .is_none());
+
+        runtime
+            .record_applied_config(
+                &config,
+                Vec::new(),
+                Vec::new(),
+                1,
+                true,
+                Some(inventory_fixture(&["198.51.100.19"])),
+            )
+            .await;
+        let replacement = runtime
+            .inner
+            .read()
+            .await
+            .routing_inventory
+            .clone()
+            .context("missing replacement inventory")?;
+        assert!(!Arc::ptr_eq(&owner, &replacement));
+        assert_eq!(admitted.sources[0].entries, vec!["192.0.2.7"]);
+        assert_eq!(replacement.sources[0].entries, vec!["198.51.100.19"]);
+        Ok(())
     }
 }

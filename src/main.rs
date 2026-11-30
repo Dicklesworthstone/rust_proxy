@@ -29,6 +29,7 @@ mod metrics;
 mod metrics_server;
 mod output;
 mod proxy;
+mod routing;
 mod state;
 mod util;
 mod validation;
@@ -255,6 +256,14 @@ enum TargetCmd {
     Remove { domain: String },
     /// List target domains
     List(OutputArgs),
+    /// Inspect the daemon's applied IPv4 routes, source provenance, and exclusions
+    Routes {
+        /// Explain these IPv4 addresses instead of listing the full inventory
+        #[arg(long = "address", value_delimiter = ',')]
+        addresses: Vec<std::net::Ipv4Addr>,
+        #[command(flatten)]
+        output: OutputArgs,
+    },
     /// View or change whole-provider IPv4 range expansion (opt-in)
     Ranges {
         /// Provider feeds to enable, separated by commas
@@ -410,7 +419,9 @@ async fn async_main() -> Result<()> {
         }
         Commands::Targets { command } => {
             let output = match &command {
-                TargetCmd::List(args) | TargetCmd::Ranges { output: args, .. } => {
+                TargetCmd::List(args)
+                | TargetCmd::Ranges { output: args, .. }
+                | TargetCmd::Routes { output: args, .. } => {
                     OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into))
                 }
                 _ => OutputDispatcher::from_flags(false, false, None),
@@ -634,10 +645,15 @@ fn proxy_cmd(cmd: ProxyCmd, _output: &OutputDispatcher) -> Result<()> {
 }
 
 fn targets_cmd(cmd: TargetCmd, output: &OutputDispatcher) -> Result<()> {
+    // Applied routes remain inspectable even if an editor has left the on-disk
+    // configuration invalid. This read path never locks or rewrites config.
+    if let TargetCmd::Routes { addresses, .. } = &cmd {
+        return targets_routes_cmd(addresses, output);
+    }
     // Reject contradictory intent before acquiring a mutation lock or loading
     // a config. A view never creates lock files or rewrites configuration.
     let mutates = match &cmd {
-        TargetCmd::List(_) => false,
+        TargetCmd::List(_) | TargetCmd::Routes { .. } => false,
         TargetCmd::Ranges {
             enable, disable, ..
         } => {
@@ -759,6 +775,7 @@ fn targets_cmd(cmd: TargetCmd, output: &OutputDispatcher) -> Result<()> {
                 );
             }
         }
+        TargetCmd::Routes { addresses, .. } => targets_routes_cmd(&addresses, output)?,
         TargetCmd::List(_) => {
             if output.mode().is_json() {
                 let targets: Vec<_> = config
@@ -811,6 +828,103 @@ fn list_cmd(output: &OutputDispatcher) -> Result<()> {
     let mut table = Table::new(rows);
     table.with(Style::ascii());
     println!("{}", table);
+    Ok(())
+}
+
+fn targets_routes_cmd(addresses: &[std::net::Ipv4Addr], output: &OutputDispatcher) -> Result<()> {
+    let runtime = state::observe_runtime(&config::config_path()?);
+    let observed = state::observe_routing_inventory(&runtime);
+    let inventory = observed.snapshot.as_ref();
+    let address_routes = inventory.map(|snapshot| snapshot.routes.inspect(addresses));
+    if output.mode().is_json() {
+        output.print_json(&serde_json::json!({
+            "status": observed.status,
+            "daemon_status": runtime.status,
+            "inventory_available": inventory.is_some(),
+            "basis": "published_applied_inventory",
+            "kernel_verified": false,
+            "routing_scope": "destination_ipv4_tcp",
+            "exact_hostname_isolation": false,
+            "config_generation": inventory.map(|snapshot| snapshot.config_generation),
+            "routing_generation": inventory.map(|snapshot| snapshot.routing_generation),
+            "published_at": inventory.map(|snapshot| snapshot.published_at),
+            "summary": inventory.map(|snapshot| snapshot.routes.summary()),
+            "sources": inventory.filter(|_| addresses.is_empty()).map(|snapshot| &snapshot.routes.sources),
+            "addresses": address_routes,
+        }));
+        return Ok(());
+    }
+    let Some(inventory) = inventory else {
+        output.print_plain(&format!(
+            "Applied routing inventory unavailable: {} (daemon: {}).",
+            observed.status, runtime.status
+        ));
+        return Ok(());
+    };
+    let summary = inventory.routes.summary();
+    output.print_plain(&format!(
+        "Applied routing generation {} (configuration {}), published {}",
+        inventory.routing_generation, inventory.config_generation, inventory.published_at
+    ));
+    output.print_plain(&format!(
+        "DNS entries: {}; provider entries: {}; upstream exclusions: {}; system exclusions: {}; stale sources: {}",
+        summary.dns_entries,
+        summary.provider_entries,
+        summary.upstream_exclusion_entries,
+        summary.system_exclusion_entries,
+        summary.stale_sources
+    ));
+    if addresses.is_empty() {
+        for source in &inventory.routes.sources {
+            output.print_plain(&format!(
+                "{}: {} entries; {}; last success {}",
+                source.source,
+                source.entries.len(),
+                if source.stale {
+                    "retained last-good data"
+                } else {
+                    "last refresh succeeded"
+                },
+                source
+                    .last_success_at
+                    .map_or_else(|| "never".into(), |at| at.to_rfc3339())
+            ));
+            for entry in &source.entries {
+                output.print_plain(&format!("  {entry}"));
+            }
+        }
+    } else if let Some(reports) = address_routes {
+        for report in reports {
+            output.print_plain(&format!(
+                "{}: {}",
+                report.address,
+                if report.would_proxy {
+                    "would match proxy routing"
+                } else {
+                    "would stay direct"
+                }
+            ));
+            for matched in &report.matches {
+                output.print_plain(&format!(
+                    "  matched {} entry {}{}",
+                    matched.source,
+                    matched.entry,
+                    if matched.stale {
+                        " (retained last-good data)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            for excluded in &report.exclusions {
+                output.print_plain(&format!(
+                    "  excluded by {} entry {}",
+                    excluded.source, excluded.entry
+                ));
+            }
+        }
+    }
+    output.print_plain("This is the daemon's published applied inventory; current kernel rules are not re-inspected. Matching is by destination IPv4 address for TCP, including other hostnames sharing that address.");
     Ok(())
 }
 
@@ -2372,7 +2486,7 @@ struct RoutingDecision {
     domain: String,
     resolved_ips: Vec<String>,
     dns_error: Option<String>,
-    would_proxy: bool,
+    would_proxy: Option<bool>,
     domain_in_targets: bool,
     target_provider: Option<String>,
     provider_range_matches: Vec<ProviderMatch>,
@@ -2612,14 +2726,6 @@ async fn find_provider_match(
 
 async fn test_cmd(url: &str, verbose: bool, no_dns: bool, output: &OutputDispatcher) -> Result<()> {
     let config_path = config::config_path()?;
-    let observed = state::observe_runtime(&config_path);
-    let live = observed.snapshot.as_ref().filter(|_| observed.ready());
-    let config = if let Some(snapshot) = live {
-        snapshot.applied.config.clone()
-    } else {
-        load_config_for_reload(&config_path)?
-    };
-
     let domain = config::canonical_target_domain(&extract_domain(url)?)?;
     let verbose = verbose && !output.mode().is_json();
     let displayed_input = util::redact_target_input(url);
@@ -2631,54 +2737,17 @@ async fn test_cmd(url: &str, verbose: bool, no_dns: bool, output: &OutputDispatc
         println!();
     }
 
-    // Check if domain is in targets
-    let (domain_in_targets, target_provider) = {
-        let mut found = false;
-        let mut provider: Option<String> = None;
-        for target in &config.targets {
-            if config::canonical_target_domain(target.domain())
-                .ok()
-                .as_deref()
-                == Some(domain.as_str())
-            {
-                found = true;
-                provider = target.provider().map(|p| p.as_str().to_string());
-                break;
-            }
-        }
-        (found, provider)
-    };
-
-    if verbose {
-        println!("[2/5] Checking targets list...");
-        println!(
-            "      Searching {} configured targets",
-            config.targets.len()
-        );
-        if domain_in_targets {
-            println!(
-                "      {} Found: {} (provider: {})",
-                "✓".green(),
-                domain,
-                target_provider.as_deref().unwrap_or("unknown")
-            );
-        } else {
-            println!("      {} Not found: {}", "✗".red(), domain);
-        }
-        println!();
-    }
-
     // Resolve DNS
     let (resolved_ips, dns_error) = if no_dns {
         if verbose {
-            println!("[3/5] Resolving DNS...");
+            println!("[2/5] Resolving DNS...");
             println!("      Skipped (--no-dns flag)");
             println!();
         }
         (Vec::new(), None)
     } else {
         if verbose {
-            println!("[3/5] Resolving DNS...");
+            println!("[2/5] Resolving DNS...");
             println!("      Query: {} A", domain);
         }
         let start = std::time::Instant::now();
@@ -2709,6 +2778,50 @@ async fn test_cmd(url: &str, verbose: bool, no_dns: bool, output: &OutputDispatc
         }
     };
 
+    // Observe after DNS: a lookup can outlive a heartbeat or an entire daemon
+    // process. All routing evidence below must use this fresh applied context.
+    let observed = state::observe_runtime(&config_path);
+    let live = observed.snapshot.as_ref().filter(|_| observed.ready());
+    let config = if let Some(snapshot) = live {
+        snapshot.applied.config.clone()
+    } else {
+        load_config_for_reload(&config_path)?
+    };
+    let (domain_in_targets, target_provider) = {
+        let mut found = false;
+        let mut provider: Option<String> = None;
+        for target in &config.targets {
+            if config::canonical_target_domain(target.domain())
+                .ok()
+                .as_deref()
+                == Some(domain.as_str())
+            {
+                found = true;
+                provider = target.provider().map(|p| p.as_str().to_string());
+                break;
+            }
+        }
+        (found, provider)
+    };
+    if verbose {
+        println!("[3/5] Checking targets list...");
+        println!(
+            "      Searching {} configured targets",
+            config.targets.len()
+        );
+        if domain_in_targets {
+            println!(
+                "      {} Found: {} (provider: {})",
+                "✓".green(),
+                domain,
+                target_provider.as_deref().unwrap_or("unknown")
+            );
+        } else {
+            println!("      {} Not found: {}", "✗".red(), domain);
+        }
+        println!();
+    }
+
     // Check daemon status
     let daemon_running = observed.ready();
 
@@ -2722,8 +2835,41 @@ async fn test_cmd(url: &str, verbose: bool, no_dns: bool, output: &OutputDispatc
         println!();
     }
 
-    // Check provider IP ranges
-    let mut provider_range_matches = Vec::new();
+    // Use the generation that the daemon actually published. Fresh provider
+    // fetches cannot reconstruct retained last-good routes or shared-IP DNS
+    // matches, and a generation mismatch is unavailable evidence.
+    let applied_inventory = state::observe_routing_inventory(&observed);
+    let addresses: Vec<std::net::Ipv4Addr> = resolved_ips
+        .iter()
+        .filter_map(|ip| ip.parse().ok())
+        .collect();
+    let address_routes = applied_inventory
+        .snapshot
+        .as_ref()
+        .filter(|_| !addresses.is_empty())
+        .map(|inventory| inventory.routes.inspect(&addresses));
+    let applied_inventory_match = address_routes
+        .as_ref()
+        .map(|reports| reports.iter().any(|report| report.would_proxy));
+    let mut provider_range_matches: Vec<_> = address_routes
+        .iter()
+        .flatten()
+        .flat_map(|report| {
+            report
+                .matches
+                .iter()
+                .filter(|matched| matched.kind == routing::RouteSourceKind::Provider)
+                .map(move |matched| ProviderMatch {
+                    ip: report.address.to_string(),
+                    provider: matched
+                        .source
+                        .strip_prefix("provider:")
+                        .unwrap_or(&matched.source)
+                        .into(),
+                    cidr: matched.entry.clone(),
+                })
+        })
+        .collect();
     if live.is_none() && !no_dns && !resolved_ips.is_empty() {
         if verbose {
             println!("[5/5] Checking provider IP ranges...");
@@ -2801,14 +2947,28 @@ async fn test_cmd(url: &str, verbose: bool, no_dns: bool, output: &OutputDispatc
                         .any(|entry| ip == entry || ip_in_cidr(ip, entry))
             }))
         });
-    let would_proxy =
-        live_ipset_match.unwrap_or(domain_in_targets || !provider_range_matches.is_empty());
-    let prediction_basis = if live_ipset_match.is_some() {
-        "live_ipset"
-    } else if daemon_running {
-        "applied_config_prediction"
+    let (would_proxy, prediction_basis) = if let Some(matched) = live_ipset_match {
+        (Some(matched), "live_ipset")
+    } else if let Some(matched) = applied_inventory_match {
+        (Some(matched), "applied_inventory")
+    } else if no_dns {
+        (
+            Some(domain_in_targets),
+            if daemon_running {
+                "applied_config_prediction"
+            } else {
+                "configured_config_prediction"
+            },
+        )
+    } else if live.is_none() && !resolved_ips.is_empty() {
+        (
+            Some(domain_in_targets || !provider_range_matches.is_empty()),
+            "configured_config_prediction",
+        )
     } else {
-        "configured_config_prediction"
+        // In particular, a live daemon with inaccessible kernel/retained
+        // inventory cannot certify an unlisted shared-IP destination as direct.
+        (None, "unknown")
     };
 
     let decision = RoutingDecision {
@@ -2830,6 +2990,11 @@ async fn test_cmd(url: &str, verbose: bool, no_dns: bool, output: &OutputDispatc
         payload["daemon"] = serde_json::to_value(&observed)?;
         payload["prediction_basis"] = prediction_basis.into();
         payload["live_ipset_match"] = serde_json::json!(live_ipset_match);
+        payload["applied_inventory_match"] = serde_json::json!(applied_inventory_match);
+        payload["inventory_status"] = applied_inventory.status.clone().into();
+        payload["address_routes"] = serde_json::json!(address_routes);
+        payload["kernel_verified"] = live_ipset_match.is_some().into();
+        payload["exact_hostname_isolation"] = false.into();
         payload["applied_proxy"] = serde_json::json!(live.and_then(|snapshot| snapshot
             .applied
             .config
@@ -2842,6 +3007,30 @@ async fn test_cmd(url: &str, verbose: bool, no_dns: bool, output: &OutputDispatc
         output_test_standard(&decision, verbose);
         println!("Routing basis: {prediction_basis}");
         println!("Daemon observation: {}", observed.status);
+        println!("Applied inventory: {}", applied_inventory.status);
+        if let Some(reports) = address_routes {
+            for report in reports {
+                for matched in &report.matches {
+                    println!(
+                        "  {} matches {} entry {}{}",
+                        report.address,
+                        matched.source,
+                        matched.entry,
+                        if matched.stale {
+                            " (retained last-good data)"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+                for excluded in &report.exclusions {
+                    println!(
+                        "  {} excluded by {} entry {}",
+                        report.address, excluded.source, excluded.entry
+                    );
+                }
+            }
+        }
     }
 
     Ok(())
@@ -2893,7 +3082,13 @@ fn output_test_standard(decision: &RoutingDecision, verbose: bool) {
 
     // Main result
     match (&decision.active_proxy, decision.would_proxy) {
-        (None, true) => {
+        (_, None) => {
+            println!(
+                "{} ROUTING UNKNOWN: no usable address-level observation",
+                "⚠".yellow()
+            );
+        }
+        (None, Some(true)) => {
             println!("{} NO ACTIVE PROXY CONFIGURED", "⚠".yellow());
             println!();
             println!("The domain matches routing rules, but no proxy is activated.");
@@ -2902,7 +3097,7 @@ fn output_test_standard(decision: &RoutingDecision, verbose: bool) {
                 "rust_proxy activate --select".cyan()
             );
         }
-        (Some((id, _url)), true) => {
+        (Some((id, _url)), Some(true)) => {
             if decision.daemon_running {
                 println!("{} WOULD BE PROXIED via '{}'", "✓".green(), id.green());
             } else {
@@ -2913,7 +3108,7 @@ fn output_test_standard(decision: &RoutingDecision, verbose: bool) {
                 );
             }
         }
-        (_, false) => {
+        (_, Some(false)) => {
             println!("{} WOULD NOT BE PROXIED (direct connection)", "✗".red());
         }
     }
@@ -2946,7 +3141,7 @@ fn output_test_standard(decision: &RoutingDecision, verbose: bool) {
             println!("    └─ Matched range: {}", m.cidr);
         }
     } else if !decision.resolved_ips.is_empty() {
-        println!("  {} IPs do not match any provider range", "✗".red());
+        println!("  {} No provider range matches observed", "✗".red());
     }
 
     // Suggestions
@@ -2961,7 +3156,7 @@ fn output_test_standard(decision: &RoutingDecision, verbose: bool) {
     }
 
     // Notes
-    if !decision.daemon_running && decision.would_proxy {
+    if !decision.daemon_running && decision.would_proxy == Some(true) {
         println!();
         println!(
             "Note: Daemon is not running. Run '{}' to activate routing.",
@@ -2973,14 +3168,16 @@ fn output_test_standard(decision: &RoutingDecision, verbose: bool) {
 fn build_suggestions(decision: &RoutingDecision) -> Vec<String> {
     let mut suggestions = Vec::new();
 
-    if !decision.would_proxy {
+    if decision.would_proxy == Some(false) {
         suggestions.push(format!(
             "Add domain to targets: rust_proxy targets add {}",
             decision.domain
         ));
     }
 
-    if decision.active_proxy.is_none() && (decision.domain_in_targets || decision.would_proxy) {
+    if decision.active_proxy.is_none()
+        && (decision.domain_in_targets || decision.would_proxy == Some(true))
+    {
         suggestions.push("Activate a proxy: rust_proxy activate --select".to_string());
     }
 
@@ -4120,6 +4317,7 @@ async fn routing_owner_loop(
                 sources,
                 targets.entries().len(),
                 reload,
+                (!context.test_mode).then(|| targets.snapshot_inventory(&upstreams)),
             )
             .await;
         if reload {
@@ -4484,6 +4682,7 @@ async fn run_daemon() -> Result<()> {
             initial_sources,
             target_inventory.entries().len(),
             false,
+            (!test_mode).then(|| target_inventory.snapshot_inventory(&upstream_inventory)),
         )
         .await;
     let identity = state::ProcessIdentity::current()?;
@@ -4828,6 +5027,38 @@ struct RouteInventory {
 type SourceOutcome = (RouteSource, Result<HashSet<String>>);
 
 impl RouteInventory {
+    fn snapshot_inventory(&self, upstreams: &Self) -> routing::AppliedRouteInventory {
+        let mut sources: Vec<_> = self
+            .sources
+            .iter()
+            .chain(upstreams.sources.iter())
+            .map(|(source, cached)| {
+                let mut entries: Vec<_> = cached.entries.iter().cloned().collect();
+                entries.sort();
+                routing::RouteSourceInventory {
+                    source: source.label(),
+                    kind: match source {
+                        RouteSource::Domain(_) => routing::RouteSourceKind::Dns,
+                        RouteSource::Provider(_) => routing::RouteSourceKind::Provider,
+                        RouteSource::Upstream(_) => routing::RouteSourceKind::Upstream,
+                    },
+                    entries,
+                    last_success_at: cached.last_success_at,
+                    stale: cached.last_error.is_some(),
+                }
+            })
+            .collect();
+        sources.push(routing::RouteSourceInventory {
+            source: "system:loopback".into(),
+            kind: routing::RouteSourceKind::System,
+            entries: vec![iptables::LOOPBACK_EXCLUSION.into()],
+            last_success_at: None,
+            stale: false,
+        });
+        sources.sort_by(|left, right| left.source.cmp(&right.source));
+        routing::AppliedRouteInventory { sources }
+    }
+
     fn snapshot_sources(&self) -> Vec<state::RoutingSourceSnapshot> {
         let mut sources: Vec<_> = self
             .sources
@@ -5531,6 +5762,200 @@ mod tests {
     }
 
     #[test]
+    fn applied_inventory_tracks_committed_refresh_retention_and_feed_removal() -> Result<()> {
+        fn source<'a>(
+            inventory: &'a routing::AppliedRouteInventory,
+            name: &str,
+        ) -> &'a routing::RouteSourceInventory {
+            inventory
+                .sources
+                .iter()
+                .find(|source| source.source == name)
+                .expect("committed source must be published")
+        }
+
+        fn assert_exclusions(inventory: &routing::AppliedRouteInventory) {
+            let upstream = source(inventory, "upstream:inventory-proxy.invalid");
+            assert_eq!(upstream.kind, routing::RouteSourceKind::Upstream);
+            assert_eq!(upstream.entries, ["203.0.113.9"]);
+            assert!(upstream.last_success_at.is_some());
+            assert!(!upstream.stale);
+            let system = source(inventory, "system:loopback");
+            assert_eq!(system.kind, routing::RouteSourceKind::System);
+            assert_eq!(system.entries, [iptables::LOOPBACK_EXCLUSION]);
+            assert!(system.last_success_at.is_none());
+            assert!(!system.stale);
+        }
+
+        let (mut config, mut targets, mut upstreams) = owner_fixture();
+        config.targets = vec![
+            TargetSpec::Simple("inventory-kept.invalid".into()),
+            TargetSpec::Simple("inventory-removed.invalid".into()),
+        ];
+        config.settings.include_aws_ip_ranges = true;
+        let upstream_outcomes = || {
+            vec![(
+                RouteSource::Upstream("inventory-proxy.invalid".into()),
+                Ok(route_set(&["203.0.113.9"])),
+            )]
+        };
+        iptables::with_test_spawn(routing_backend, || {
+            commit_owned_routing_generation(
+                &config,
+                &mut targets,
+                &mut upstreams,
+                vec![
+                    (
+                        RouteSource::Domain("inventory-kept.invalid".into()),
+                        Ok(route_set(&["198.51.100.10"])),
+                    ),
+                    (
+                        RouteSource::Domain("inventory-removed.invalid".into()),
+                        Ok(route_set(&["198.51.100.11"])),
+                    ),
+                    (
+                        RouteSource::Provider("aws"),
+                        Ok(route_set(&["203.0.113.0/24"])),
+                    ),
+                ],
+                upstream_outcomes(),
+                Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+            )
+        })?;
+        let initial = targets.snapshot_inventory(&upstreams);
+        assert_eq!(initial.sources.len(), 5);
+        let provider_last_success = source(&initial, "provider:aws").last_success_at;
+        assert!(provider_last_success.is_some());
+        assert!(!source(&initial, "provider:aws").stale);
+        assert_eq!(initial.summary().dns_entries, 2);
+        assert_exclusions(&initial);
+        ROUTING_BACKEND.with(|backend| {
+            let backend = backend.borrow();
+            assert_eq!(
+                backend.members,
+                route_set(&["198.51.100.10", "198.51.100.11", "203.0.113.0/24"])
+            );
+            assert_eq!(backend.members, targets.entries());
+            assert_eq!(backend.chains.len(), 1);
+            assert!(backend.chains[0].contains("-d 203.0.113.9 -j RETURN"));
+            assert!(backend.chains[0]
+                .contains(&format!("-d {} -j RETURN", iptables::LOOPBACK_EXCLUSION)));
+        });
+
+        // A successful DNS replacement and removal must be published together
+        // with a failed provider's retained coverage and original freshness.
+        config.targets.truncate(1);
+        iptables::with_test_spawn(routing_backend, || {
+            commit_owned_routing_generation(
+                &config,
+                &mut targets,
+                &mut upstreams,
+                vec![
+                    (
+                        RouteSource::Domain("inventory-kept.invalid".into()),
+                        Ok(route_set(&["198.51.100.12"])),
+                    ),
+                    (
+                        RouteSource::Provider("aws"),
+                        Err(anyhow::anyhow!("controlled provider outage")),
+                    ),
+                ],
+                upstream_outcomes(),
+                Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+            )
+        })?;
+        let retained = targets.snapshot_inventory(&upstreams);
+        assert_eq!(retained.sources.len(), 4);
+        assert!(!retained
+            .sources
+            .iter()
+            .any(|source| source.source == "dns:inventory-removed.invalid"));
+        let dns = source(&retained, "dns:inventory-kept.invalid");
+        assert_eq!(dns.kind, routing::RouteSourceKind::Dns);
+        assert_eq!(dns.entries, ["198.51.100.12"]);
+        assert!(!dns.stale);
+        let provider = source(&retained, "provider:aws");
+        assert_eq!(provider.kind, routing::RouteSourceKind::Provider);
+        assert_eq!(provider.entries, ["203.0.113.0/24"]);
+        assert!(provider.stale);
+        assert_eq!(provider.last_success_at, provider_last_success);
+        assert_exclusions(&retained);
+        let reports = retained.inspect(&[
+            "127.0.0.1".parse()?,
+            "203.0.113.8".parse()?,
+            "203.0.113.9".parse()?,
+        ]);
+        assert!(!reports[0].would_proxy);
+        assert_eq!(reports[0].exclusions[0].source, "system:loopback");
+        assert!(reports[1].would_proxy);
+        assert_eq!(reports[1].matches[0].source, "provider:aws");
+        assert!(reports[1].matches[0].stale);
+        assert!(!reports[2].would_proxy);
+        assert_eq!(reports[2].matches[0].source, "provider:aws");
+        assert_eq!(
+            reports[2].exclusions[0].source,
+            "upstream:inventory-proxy.invalid"
+        );
+        ROUTING_BACKEND.with(|backend| {
+            assert_eq!(
+                backend.borrow().members,
+                route_set(&["198.51.100.12", "203.0.113.0/24"])
+            );
+        });
+
+        config.settings.include_aws_ip_ranges = false;
+        iptables::with_test_spawn(routing_backend, || {
+            commit_owned_routing_generation(
+                &config,
+                &mut targets,
+                &mut upstreams,
+                vec![(
+                    RouteSource::Domain("inventory-kept.invalid".into()),
+                    Ok(route_set(&["198.51.100.12"])),
+                )],
+                upstream_outcomes(),
+                Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+            )
+        })?;
+        let disabled = targets.snapshot_inventory(&upstreams);
+        assert_eq!(disabled.sources.len(), 3);
+        assert!(!disabled
+            .sources
+            .iter()
+            .any(|source| source.kind == routing::RouteSourceKind::Provider));
+        assert_eq!(
+            source(&disabled, "dns:inventory-kept.invalid").entries,
+            ["198.51.100.12"]
+        );
+        assert_exclusions(&disabled);
+        assert_eq!(
+            disabled.summary(),
+            routing::RouteInventorySummary {
+                dns_entries: 1,
+                provider_entries: 0,
+                upstream_exclusion_entries: 1,
+                system_exclusion_entries: 1,
+                distinct_target_entries: 1,
+                stale_sources: 0,
+            }
+        );
+        let reports = disabled.inspect(&["203.0.113.8".parse()?, "203.0.113.9".parse()?]);
+        assert!(reports.iter().all(|report| !report.would_proxy));
+        assert!(reports.iter().all(|report| report.matches.is_empty()));
+        assert_eq!(
+            reports[1].exclusions[0].source,
+            "upstream:inventory-proxy.invalid"
+        );
+        ROUTING_BACKEND.with(|backend| {
+            let backend = backend.borrow();
+            assert_eq!(backend.members, route_set(&["198.51.100.12"]));
+            assert_eq!(backend.members, targets.entries());
+            assert_eq!(backend.chains.len(), 1);
+        });
+        Ok(())
+    }
+
+    #[test]
     fn per_source_failures_keep_coverage_and_explicit_removal_drops_only_that_source() {
         let a = RouteSource::Domain("a.invalid".into());
         let b = RouteSource::Domain("b.invalid".into());
@@ -5655,7 +6080,7 @@ mod tests {
             domain: "api.anthropic.com".to_string(),
             resolved_ips: vec!["104.18.32.47".to_string()],
             dns_error: None,
-            would_proxy: false,
+            would_proxy: Some(false),
             domain_in_targets: true,
             target_provider: None,
             provider_range_matches: vec![ProviderMatch {

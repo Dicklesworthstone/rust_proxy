@@ -2,6 +2,9 @@ use anyhow::{bail, Context, Result};
 use std::cell::Cell;
 use std::collections::HashSet;
 
+/// Destination exclusion installed before all target matches.
+pub const LOOPBACK_EXCLUSION: &str = "127.0.0.0/8";
+
 pub fn require_root() -> Result<()> {
     let uid = unsafe { libc::geteuid() };
     if uid != 0 {
@@ -332,7 +335,7 @@ fn restore_chain(
         .collect::<Result<Vec<_>>>()?;
     excluded.sort();
     let mut payload = format!(
-        "*nat\n:{chain_name} - [0:0]\n-F {chain_name}\n-A {chain_name} -d 127.0.0.0/8 -j RETURN\n"
+        "*nat\n:{chain_name} - [0:0]\n-F {chain_name}\n-A {chain_name} -d {LOOPBACK_EXCLUSION} -j RETURN\n"
     );
     if let Some(SelfExemption::Mark(mark)) = self_exempt {
         payload.push_str(&format!(

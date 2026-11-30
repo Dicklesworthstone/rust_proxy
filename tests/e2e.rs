@@ -25,3 +25,6 @@ mod config_reload;
 
 #[path = "e2e/metrics.rs"]
 mod metrics;
+
+#[path = "e2e/routing_inventory.rs"]
+mod routing_inventory;

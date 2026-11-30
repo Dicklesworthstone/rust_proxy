@@ -1427,11 +1427,17 @@ async fn incomplete_proxy_selections_retain_traffic_until_repaired_or_disabled()
 
         if !empty {
             // A balanced strategy with beta configured needs no active ID.
-            edit["settings"]["load_balance_strategy"] = "round_robin".into();
+            edit["settings"]
+                .as_table_mut()
+                .context("settings table")?
+                .insert("load_balance_strategy".into(), "round_robin".into());
             applied = reload_fields_apply(&home, &mut child, &edit, generation, "repair").await?;
         }
     }
-    edit["settings"]["routing_enabled"] = false.into();
+    edit["settings"]
+        .as_table_mut()
+        .context("settings table")?
+        .insert("routing_enabled".into(), false.into());
     std::fs::write(&home.config_path, toml::to_string(&edit)?)?;
     tokio::time::timeout(RELOAD_BUDGET, async {
         loop {

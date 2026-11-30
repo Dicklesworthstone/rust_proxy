@@ -215,6 +215,31 @@ all of that provider's advertised IPv4 ranges independently of target provider
 hints; it does not implement wildcard DNS or exact hostname isolation. IPv6,
 UDP, and HTTP/3 traffic remain outside this interception path.
 
+### `rust_proxy targets routes`
+
+Inspect the IPv4 addresses and CIDRs from the daemon's last successfully applied
+routing generation, with DNS or provider provenance and upstream exclusions.
+
+```bash
+rust_proxy targets routes --json
+rust_proxy targets routes --address 192.0.2.7,203.0.113.9 --json
+rust_proxy targets routes --address 192.0.2.7 --format toon
+```
+
+Without `--address`, the command lists every source and its retained entries.
+With one or more addresses, it explains matching sources and exclusions;
+upstream addresses and the loopback range stay excluded even if a target or
+provider feed also matches. Stale sources retain their last good entries and
+last successful refresh time. Summary counts describe entries, not the number
+of individual addresses covered by a CIDR.
+
+The inventory is published separately from the runtime heartbeat and matched
+to its process identity, configuration path, and configuration/routing
+generations. Missing, stale, foreign, or mismatched observations report explicit
+unavailability. Reading it does not fetch new DNS/provider data or require a
+valid on-disk configuration. `kernel_verified` remains `false`: this is the
+daemon's applied inventory, not a new inspection of current firewall rules.
+
 ### `rust_proxy activate`
 Set the active proxy.
 
@@ -328,10 +353,20 @@ rust_proxy test api.openai.com --no-dns --verbose
 ```
 
 With a verified live daemon and successful DNS resolution, the command inspects
-the applied ipset and destination exclusions. The `prediction_basis` field
-distinguishes that observation from an applied or configured prediction.
-`--no-dns` uses configuration and cannot establish actual IP membership.
-This command predicts interception; it does not establish an application tunnel.
+the applied ipset and destination exclusions. If kernel inspection is unavailable,
+it uses the matching published inventory, including retained provider ranges and
+addresses shared with other target hostnames. `address_routes` explains source
+matches and exclusions, while `prediction_basis` distinguishes `live_ipset`,
+`applied_inventory`, and configuration-only predictions. `kernel_verified` is
+true only for a successful live inspection.
+
+When a live daemon has neither usable kernel evidence nor a matching inventory,
+`would_proxy` is `null` and the basis is `unknown`; missing evidence cannot prove
+that an unlisted shared-IP destination will stay direct. Failed or IPv6-only DNS
+lookups also report their cause instead of an empty successful resolution.
+`--no-dns` uses hostname configuration and cannot establish actual IP membership.
+This command predicts IPv4 TCP interception; it does not establish an
+application tunnel or promise exact hostname isolation.
 
 ### `rust_proxy check --validate-health-target`
 
