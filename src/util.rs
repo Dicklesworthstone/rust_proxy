@@ -10,8 +10,6 @@ use url::Url;
 // =============================================================================
 
 /// Supported shell types for completion installation.
-/// Note: Currently unused as main.rs uses clap_complete::Shell directly.
-/// Kept for potential future shell detection/installation features.
 #[allow(dead_code)]
 #[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,9 +111,7 @@ impl Shell {
         match self {
             Self::Bash => {
                 // XDG spec: ~/.local/share/bash-completion/completions/
-                let xdg_data = std::env::var("XDG_DATA_HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| home.join(".local").join("share"));
+                let xdg_data = base_dirs.data_dir();
                 Ok(xdg_data
                     .join("bash-completion")
                     .join("completions")
@@ -128,9 +124,7 @@ impl Shell {
             }
             Self::Fish => {
                 // Fish XDG: ~/.config/fish/completions/
-                let xdg_config = std::env::var("XDG_CONFIG_HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| home.join(".config"));
+                let xdg_config = base_dirs.config_dir();
                 Ok(xdg_config
                     .join("fish")
                     .join("completions")
@@ -138,9 +132,7 @@ impl Shell {
             }
             Self::PowerShell => {
                 // PowerShell completions in config directory
-                let xdg_config = std::env::var("XDG_CONFIG_HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| home.join(".config"));
+                let xdg_config = base_dirs.config_dir();
                 Ok(xdg_config
                     .join("powershell")
                     .join("completions")
@@ -148,9 +140,7 @@ impl Shell {
             }
             Self::Elvish => {
                 // Elvish lib directory for modules
-                let xdg_config = std::env::var("XDG_CONFIG_HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| home.join(".config"));
+                let xdg_config = base_dirs.config_dir();
                 Ok(xdg_config.join("elvish").join("lib").join("rust_proxy.elv"))
             }
             Self::Unknown => {
@@ -246,6 +236,12 @@ pub struct InstallResult {
     pub warning: Option<String>,
 }
 
+#[derive(Debug)]
+pub struct CompletionRemoval {
+    pub path: PathBuf,
+    pub removed: bool,
+}
+
 /// Install shell completions to the standard location for the given shell.
 ///
 /// Creates parent directories as needed and writes the completion script.
@@ -302,8 +298,7 @@ pub fn install_completions(
 
     if dry_run {
         println!(
-            "{} Install {} completions to {}",
-            "Would:".yellow().bold(),
+            "Would install {} completions to {}",
             shell.display_name(),
             path.display()
         );
@@ -327,8 +322,10 @@ pub fn install_completions(
         false
     };
 
-    // Write the completion script
-    std::fs::write(&path, &script)
+    // Publish the entire script atomically so another shell cannot source a
+    // partially written file. Retain existing permissions and managed symlinks.
+    let _mutation = PersistenceLock::acquire(&path)?;
+    atomic_write(&path, script.as_bytes())
         .with_context(|| format!("Failed to write completions to {}", path.display()))?;
 
     Ok(InstallResult {
@@ -347,7 +344,7 @@ pub fn install_completions(
 ///
 /// # Returns
 ///
-/// Returns the path that was removed (or would be removed in dry-run mode).
+/// Returns the selected path and whether a file was actually removed.
 ///
 /// # Errors
 ///
@@ -356,25 +353,40 @@ pub fn install_completions(
 /// - Home directory cannot be determined
 /// - File removal fails (except for file not found, which is ok)
 #[allow(dead_code)]
-pub fn uninstall_completions(shell: Shell, dry_run: bool) -> Result<PathBuf> {
+pub fn uninstall_completions(shell: Shell, dry_run: bool) -> Result<CompletionRemoval> {
     let path = shell.completion_path()?;
 
     if dry_run {
         println!(
-            "{} Remove {} completions from {}",
-            "Would:".yellow().bold(),
+            "Would remove {} completions from {} if present",
             shell.display_name(),
             path.display()
         );
-        return Ok(path);
+        return Ok(CompletionRemoval {
+            path,
+            removed: false,
+        });
     }
 
-    if path.exists() {
-        std::fs::remove_file(&path)
-            .with_context(|| format!("Failed to remove completions from {}", path.display()))?;
-    }
+    // Do not create a missing installation directory merely to uninstall.
+    // Removing the directory entry also removes a dangling completion symlink
+    // without following it or deleting its managed target.
+    let parent = nonempty_parent(&path);
+    let _mutation = if parent.is_dir() {
+        Some(PersistenceLock::acquire_directory(parent)?)
+    } else {
+        None
+    };
+    let removed = match std::fs::remove_file(&path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Failed to remove completions from {}", path.display()))
+        }
+    };
 
-    Ok(path)
+    Ok(CompletionRemoval { path, removed })
 }
 
 /// Check if the zsh completion directory is in the user's fpath.
@@ -2932,7 +2944,7 @@ mod tests {
 
         // Should return a path
         assert!(
-            result.to_string_lossy().contains("rust_proxy"),
+            result.path.to_string_lossy().contains("rust_proxy"),
             "Uninstall result should contain rust_proxy in path"
         );
     }

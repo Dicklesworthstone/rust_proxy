@@ -436,26 +436,33 @@ rust_proxy diagnose
 ```
 
 ### `rust_proxy completions`
-Generate shell completions for bash, zsh, fish, PowerShell, or elvish.
+Generate, install, or remove completions for Bash, Zsh, Fish, PowerShell, or
+Elvish. Installation detects your shell, or accepts an explicit `--shell`.
+Run it as the user who will use the completions.
 
 ```bash
-# Bash (add to ~/.bashrc)
-rust_proxy completions bash >> ~/.bashrc
-source ~/.bashrc
+rust_proxy completions install
+rust_proxy completions install --shell bash --dry-run
+rust_proxy completions install --shell fish
 
-# Zsh (add to ~/.zshrc or use fpath)
-rust_proxy completions zsh > ~/.zfunc/_rust_proxy
-# Then add to ~/.zshrc: fpath=(~/.zfunc $fpath)
+rust_proxy completions uninstall --shell fish
+rust_proxy completions uninstall --all --dry-run
+rust_proxy completions uninstall --all
 
-# Fish
-rust_proxy completions fish > ~/.config/fish/completions/rust_proxy.fish
-
-# PowerShell (add to profile)
-rust_proxy completions powershell >> $PROFILE
-
-# Elvish
-rust_proxy completions elvish >> ~/.elvish/rc.elv
+# Generate a script for a custom installation location
+rust_proxy completions generate zsh > _rust_proxy
+rust_proxy completions bash > rust_proxy.bash
 ```
+
+Installation creates the standard user completion directory and atomically
+updates its script. Bash uses `XDG_DATA_HOME`; Fish, PowerShell, and Elvish use
+`XDG_CONFIG_HOME`. Zsh uses `~/.zsh/completions/_rust_proxy` and reports the
+required `fpath`/`compinit` setup. The command prints shell-specific activation
+instructions, including the actual installed path for Bash and PowerShell.
+Existing file permissions and managed symlinks are preserved during installation.
+Uninstall removes only the selected completion file or symlink; an external
+symlink target and shell startup files remain intact. Both installation and
+removal support `--dry-run` without creating or changing files.
 
 ## Configuration
 

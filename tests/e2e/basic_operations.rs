@@ -2085,3 +2085,194 @@ async fn service_install_replacement_dry_run_never_executes_systemd_or_changes_c
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn completion_install_and_uninstall_publish_real_scripts_in_xdg_locations(
+) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let harness = TestHarness::new().await?;
+    let data = harness.temp_dir.path().join("completion-data");
+    let config = harness.temp_dir.path().join("completion-config");
+    let missing_config = harness.temp_dir.path().join("unused/config.toml");
+    let environment = [
+        ("XDG_DATA_HOME", data.to_str().unwrap()),
+        ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+        ("RUST_PROXY_CONFIG", missing_config.to_str().unwrap()),
+        ("SHELL", "/bin/fish"),
+    ];
+    for (shell, path) in [
+        ("bash", data.join("bash-completion/completions/rust_proxy")),
+        ("fish", config.join("fish/completions/rust_proxy.fish")),
+        (
+            "powershell",
+            config.join("powershell/completions/rust_proxy.ps1"),
+        ),
+        ("elvish", config.join("elvish/lib/rust_proxy.elv")),
+    ] {
+        let generated = cli_8bnf_run(&harness, &["completions", shell], &environment)?;
+        let explicit = cli_8bnf_run(&harness, &["completions", "generate", shell], &environment)?;
+        assert!(generated.status.success());
+        assert!(explicit.status.success());
+        assert!(!generated.stdout.is_empty());
+        assert_eq!(generated.stdout, explicit.stdout);
+
+        let preview = cli_8bnf_run(
+            &harness,
+            &["completions", "install", "--shell", shell, "--dry-run"],
+            &environment,
+        )?;
+        assert!(preview.status.success());
+        cli_8bnf_clean_output(&preview);
+        assert!(String::from_utf8_lossy(&preview.stdout).contains(path.to_str().unwrap()));
+        assert!(!path.parent().unwrap().exists());
+
+        // Detection is exercised by a real child; the other shells exercise
+        // an explicit override of the inherited fish preference.
+        let install_args = if shell == "fish" {
+            vec!["completions", "install"]
+        } else {
+            vec!["completions", "install", "--shell", shell]
+        };
+        let installed = cli_8bnf_run(&harness, &install_args, &environment)?;
+        assert!(installed.status.success());
+        cli_8bnf_clean_output(&installed);
+        if shell == "elvish" {
+            assert!(
+                String::from_utf8_lossy(&installed.stdout).contains(&format!(
+                    "Add to {}: use rust_proxy",
+                    config.join("elvish/rc.elv").display()
+                ))
+            );
+        }
+        assert_eq!(std::fs::read(&path)?, generated.stdout);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))?;
+        let repeated = cli_8bnf_run(&harness, &install_args, &environment)?;
+        assert!(repeated.status.success());
+        assert_eq!(std::fs::read(&path)?, generated.stdout);
+        assert_eq!(
+            std::fs::metadata(&path)?.permissions().mode() & 0o777,
+            0o640
+        );
+
+        for removed in [true, false] {
+            let uninstalled = cli_8bnf_run(
+                &harness,
+                &["completions", "uninstall", "--shell", shell],
+                &environment,
+            )?;
+            assert!(uninstalled.status.success());
+            cli_8bnf_clean_output(&uninstalled);
+            let text = String::from_utf8(uninstalled.stdout)?;
+            assert!(text.starts_with(if removed {
+                "Removed "
+            } else {
+                "No completion file at "
+            }));
+            assert!(!path.exists());
+        }
+    }
+    assert!(!missing_config.parent().unwrap().exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn completion_previews_preserve_files_and_uninstall_does_not_follow_symlinks(
+) -> anyhow::Result<()> {
+    let harness = TestHarness::new().await?;
+    let data = harness.temp_dir.path().join("preview-data");
+    let config = harness.temp_dir.path().join("preview-config");
+    let environment = [
+        ("XDG_DATA_HOME", data.to_str().unwrap()),
+        ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+    ];
+    let preview = cli_8bnf_run(
+        &harness,
+        &["completions", "uninstall", "--all", "--dry-run"],
+        &environment,
+    )?;
+    assert!(preview.status.success());
+    cli_8bnf_clean_output(&preview);
+    let text = String::from_utf8(preview.stdout)?;
+    for shell in ["Bash", "Zsh", "Fish", "PowerShell", "Elvish"] {
+        assert!(text.contains(&format!("Would remove {shell} completions")));
+    }
+    assert!(!data.exists());
+    assert!(!config.exists());
+    // Empty/relative XDG values must fall back to the standard user directory,
+    // never select a completion-like path relative to the caller's workspace.
+    let base = directories::BaseDirs::new().context("test home directory")?;
+    for invalid_xdg in ["", "relative-completion-root"] {
+        let invalid_environment = [
+            ("XDG_DATA_HOME", invalid_xdg),
+            ("XDG_CONFIG_HOME", invalid_xdg),
+        ];
+        for (shell, expected) in [
+            (
+                "bash",
+                base.home_dir()
+                    .join(".local/share/bash-completion/completions/rust_proxy"),
+            ),
+            (
+                "fish",
+                base.home_dir()
+                    .join(".config/fish/completions/rust_proxy.fish"),
+            ),
+        ] {
+            for action in ["install", "uninstall"] {
+                let preview = cli_8bnf_run(
+                    &harness,
+                    &["completions", action, "--shell", shell, "--dry-run"],
+                    &invalid_environment,
+                )?;
+                assert!(preview.status.success());
+                assert!(
+                    String::from_utf8_lossy(&preview.stdout).contains(expected.to_str().unwrap())
+                );
+            }
+        }
+    }
+    for args in [
+        vec!["completions", "install", "--shell", "unsupported-shell"],
+        vec!["completions", "uninstall", "--all", "--shell", "bash"],
+        vec!["completions", "bash", "install"],
+    ] {
+        assert!(!cli_8bnf_run(&harness, &args, &environment)?
+            .status
+            .success());
+        assert!(!data.exists());
+        assert!(!config.exists());
+    }
+
+    let path = data.join("bash-completion/completions/rust_proxy");
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let managed = harness.temp_dir.path().join("managed-completion.bash");
+    std::fs::write(&managed, "# operator-managed completion\n")?;
+    std::os::unix::fs::symlink(&managed, &path)?;
+    let installed = cli_8bnf_run(
+        &harness,
+        &["completions", "install", "--shell", "bash"],
+        &environment,
+    )?;
+    assert!(installed.status.success());
+    assert!(std::fs::symlink_metadata(&path)?.file_type().is_symlink());
+    let script = std::fs::read(&managed)?;
+    let generated = cli_8bnf_run(&harness, &["completions", "bash"], &environment)?;
+    assert_eq!(script, generated.stdout);
+    let preview = cli_8bnf_run(
+        &harness,
+        &["completions", "uninstall", "--shell", "bash", "--dry-run"],
+        &environment,
+    )?;
+    assert!(preview.status.success());
+    assert_eq!(std::fs::read(&path)?, script);
+    let removed = cli_8bnf_run(
+        &harness,
+        &["completions", "uninstall", "--shell", "bash"],
+        &environment,
+    )?;
+    assert!(removed.status.success());
+    assert!(std::fs::symlink_metadata(&path).is_err());
+    assert_eq!(std::fs::read(&managed)?, script);
+    Ok(())
+}

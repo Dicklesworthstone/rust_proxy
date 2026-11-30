@@ -191,11 +191,42 @@ enum Commands {
         #[arg(long = "interval", default_value = "1000")]
         interval_ms: u64,
     },
-    /// Generate shell completions
+    /// Generate, install, or remove shell completions
+    #[command(args_conflicts_with_subcommands = true, arg_required_else_help = true)]
     Completions {
-        /// Shell to generate completions for
+        /// Generate a script to stdout (also available as `completions generate`)
+        #[arg(value_enum)]
+        shell: Option<Shell>,
+        #[command(subcommand)]
+        action: Option<CompletionAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CompletionAction {
+    /// Generate a completion script to stdout
+    Generate {
         #[arg(value_enum)]
         shell: Shell,
+    },
+    /// Install completions for the detected shell or an explicit override
+    Install {
+        #[arg(long, value_enum)]
+        shell: Option<Shell>,
+        /// Preview the destination without creating directories or files
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove installed completions without modifying shell startup files
+    Uninstall {
+        #[arg(long, value_enum)]
+        shell: Option<Shell>,
+        /// Remove completions for every supported shell
+        #[arg(long, conflicts_with = "shell")]
+        all: bool,
+        /// Preview removals without changing files
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -515,7 +546,7 @@ async fn async_main() -> Result<()> {
             let output = OutputDispatcher::from_flags(json, false, format.map(Into::into));
             ping_cmd(proxy_id, count, interval_ms, &output).await?
         }
-        Commands::Completions { shell } => completions_cmd(shell),
+        Commands::Completions { shell, action } => completions_cmd(shell, action)?,
     }
 
     Ok(())
@@ -3976,9 +4007,108 @@ async fn ping_cmd(
     Ok(())
 }
 
-fn completions_cmd(shell: Shell) {
-    let mut cmd = Cli::command();
-    generate(shell, &mut cmd, "rust_proxy", &mut std::io::stdout());
+fn completions_cmd(shell: Option<Shell>, action: Option<CompletionAction>) -> Result<()> {
+    match (shell, action) {
+        (Some(shell), None) | (None, Some(CompletionAction::Generate { shell })) => {
+            let mut cmd = Cli::command();
+            generate(shell, &mut cmd, "rust_proxy", &mut std::io::stdout());
+        }
+        (None, Some(CompletionAction::Install { shell, dry_run })) => {
+            let shell = completion_shell(shell)?;
+            let result =
+                util::install_completions(shell, &mut Cli::command(), "rust_proxy", dry_run)?;
+            if !dry_run {
+                println!(
+                    "Installed {} completions to {}",
+                    shell.display_name(),
+                    result.path.display()
+                );
+                match shell {
+                    util::Shell::Bash => println!(
+                        "Load now: source '{}'",
+                        result.path.display().to_string().replace('\'', "'\\''")
+                    ),
+                    util::Shell::PowerShell => println!(
+                        "Add to your PowerShell profile: . '{}'",
+                        result.path.display().to_string().replace('\'', "''")
+                    ),
+                    util::Shell::Elvish => println!(
+                        "Add to {}: use rust_proxy",
+                        result
+                            .path
+                            .parent()
+                            .and_then(std::path::Path::parent)
+                            .context("Missing Elvish configuration directory")?
+                            .join("rc.elv")
+                            .display()
+                    ),
+                    _ => println!("{}", shell.activation_hint()),
+                }
+            }
+            if let Some(warning) = result.warning {
+                eprintln!("Note: {warning}");
+            }
+        }
+        (
+            None,
+            Some(CompletionAction::Uninstall {
+                shell,
+                all,
+                dry_run,
+            }),
+        ) => {
+            let shells = if all {
+                vec![
+                    util::Shell::Bash,
+                    util::Shell::Zsh,
+                    util::Shell::Fish,
+                    util::Shell::PowerShell,
+                    util::Shell::Elvish,
+                ]
+            } else {
+                vec![completion_shell(shell)?]
+            };
+            let mut errors = Vec::new();
+            for shell in shells {
+                match util::uninstall_completions(shell, dry_run) {
+                    Ok(result) if !dry_run => println!(
+                        "{} {}",
+                        if result.removed {
+                            "Removed"
+                        } else {
+                            "No completion file at"
+                        },
+                        result.path.display()
+                    ),
+                    Ok(_) => {}
+                    Err(error) => errors.push(format!("{}: {error:#}", shell.display_name())),
+                }
+            }
+            if !errors.is_empty() {
+                bail!("Completion removal failed: {}", errors.join("; "));
+            }
+        }
+        _ => bail!(
+            "Choose a shell to generate, or use `completions install` or `completions uninstall`"
+        ),
+    }
+    Ok(())
+}
+
+fn completion_shell(shell: Option<Shell>) -> Result<util::Shell> {
+    let shell = match shell {
+        Some(Shell::Bash) => util::Shell::Bash,
+        Some(Shell::Zsh) => util::Shell::Zsh,
+        Some(Shell::Fish) => util::Shell::Fish,
+        Some(Shell::PowerShell) => util::Shell::PowerShell,
+        Some(Shell::Elvish) => util::Shell::Elvish,
+        Some(other) => bail!("Unsupported completion shell: {other}"),
+        None => util::detect_shell(),
+    };
+    if !shell.is_known() {
+        bail!("Could not detect a supported shell; use --shell bash, zsh, fish, powershell, or elvish");
+    }
+    Ok(shell)
 }
 
 fn service_cmd(action: ServiceAction, output: &OutputDispatcher) -> Result<()> {
