@@ -3,10 +3,12 @@ use base64::engine::general_purpose::STANDARD as Base64;
 use base64::Engine as _;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::io::AsRawFd;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
@@ -71,6 +73,136 @@ impl Drop for ConnectionGuard {
         let duration_secs = self.start.elapsed().as_secs_f64();
         metrics::connection_ended(&self.proxy_id, duration_secs);
     }
+}
+
+/// Count only successful writes, rather than buffered reads. Each stream owns
+/// cached metric/counter handles; cancellation needs no asynchronous finalizer.
+struct AccountedStream<S> {
+    stream: S,
+    traffic: crate::state::TrafficRecorder,
+    bytes: prometheus::Counter,
+    to_upstream: bool,
+}
+
+impl<S> AccountedStream<S> {
+    fn new(
+        stream: S,
+        traffic: crate::state::TrafficRecorder,
+        proxy_id: &str,
+        to_upstream: bool,
+    ) -> Self {
+        let bytes = if to_upstream {
+            metrics::BYTES_SENT.with_label_values(&[proxy_id])
+        } else {
+            metrics::BYTES_RECEIVED.with_label_values(&[proxy_id])
+        };
+        Self {
+            stream,
+            traffic,
+            bytes,
+            to_upstream,
+        }
+    }
+
+    fn record_written(&self, written: usize) {
+        if written == 0 {
+            return;
+        }
+        if self.to_upstream {
+            self.traffic.record(written as u64, 0);
+        } else {
+            self.traffic.record(0, written as u64);
+        }
+        self.bytes.inc_by(written as f64);
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for AccountedStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for AccountedStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.stream).poll_write(cx, buf) {
+            Poll::Ready(Ok(written)) => {
+                this.record_written(written);
+                Poll::Ready(Ok(written))
+            }
+            result => result,
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.stream).poll_write_vectored(cx, bufs) {
+            Poll::Ready(Ok(written)) => {
+                this.record_written(written);
+                Poll::Ready(Ok(written))
+            }
+            result => result,
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
+/// All forwarding paths, including direct fallback and early CONNECT bytes,
+/// share the same accounting and half-close behavior.
+async fn relay_tunnel<C, U>(
+    client: C,
+    upstream: U,
+    trailer: &[u8],
+    proxy_id: &str,
+    state: &StateStore,
+) -> Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let _guard = ConnectionGuard::new(proxy_id.to_string());
+    let traffic = state.traffic_recorder(proxy_id);
+    let mut client = AccountedStream::new(client, traffic.clone(), proxy_id, false);
+    let mut upstream = AccountedStream::new(upstream, traffic, proxy_id, true);
+    let outcome = async {
+        forward_trailer_to_client(&mut client, trailer).await?;
+        tokio::io::copy_bidirectional(&mut client, &mut upstream)
+            .await
+            .context("Tunnel relay failed")?;
+        Ok(())
+    }
+    .await;
+
+    match &outcome {
+        Ok(()) => metrics::record_request_success(proxy_id),
+        Err(error) if is_timeout(error) => metrics::record_request_timeout(proxy_id),
+        Err(_) => metrics::record_request_error(proxy_id),
+    }
+    outcome
 }
 
 /// Check if an accept() error is transient and should be retried.
@@ -416,7 +548,7 @@ async fn handle_connection_with_load_balancing(
     };
 
     // If no healthy proxy, apply degradation policy
-    let (proxy_id, upstream, mut upstream_socket, trailer) = match proxy_id {
+    let (proxy_id, _upstream, upstream_socket, trailer) = match proxy_id {
         Some(id) => {
             tracing::debug!(
                 proxy = %id,
@@ -487,40 +619,9 @@ async fn handle_connection_with_load_balancing(
         }
     };
 
-    // Establishment committed to this upstream. Client delivery failures are
-    // terminal and must never restart candidate selection or replay early bytes.
-    if let Err(error) = forward_trailer_to_client(&mut client, &trailer).await {
-        metrics::record_request_error(&proxy_id);
-        return Err(error);
-    }
-
-    // Create connection guard to track metrics (RAII pattern)
-    // This will automatically decrement active connections and record duration on drop
-    let _guard = ConnectionGuard::new(proxy_id.clone());
-
-    // Bidirectional copy - tunnel is already established
-    let (bytes_to_up, bytes_to_client) =
-        match tokio::io::copy_bidirectional(&mut client, &mut upstream_socket).await {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::TimedOut {
-                    metrics::record_request_timeout(&proxy_id);
-                } else {
-                    metrics::record_request_error(&proxy_id);
-                }
-                return Err(e.into());
-            }
-        };
-
-    // Record successful request and bytes transferred
-    metrics::record_request_success(&proxy_id);
-    metrics::record_bytes(&proxy_id, bytes_to_up, bytes_to_client);
-
-    state
-        .record_traffic(&upstream.id, bytes_to_up, bytes_to_client)
-        .await;
-
-    Ok(())
+    // Establishment committed to this upstream. Delivery failures are terminal;
+    // all successful writes, including partial early-byte delivery, stay counted.
+    relay_tunnel(client, upstream_socket, &trailer, &proxy_id, &state).await
 }
 
 /// Establish a tunnel before consuming or relaying any application bytes.
@@ -1074,7 +1175,10 @@ pub(crate) async fn read_response_head<S: tokio::io::AsyncRead + Unpin>(
 /// Forward post-CONNECT-header bytes to the client, mirroring the primary path's
 /// trailer relay. A failure here means the client stream is broken; callers must
 /// treat the connection attempt as failed rather than entering the tunnel phase.
-async fn forward_trailer_to_client(client: &mut TcpStream, trailer: &[u8]) -> Result<()> {
+async fn forward_trailer_to_client<W: AsyncWrite + Unpin>(
+    client: &mut W,
+    trailer: &[u8],
+) -> Result<()> {
     if trailer.is_empty() {
         return Ok(());
     }
@@ -1086,7 +1190,7 @@ async fn forward_trailer_to_client(client: &mut TcpStream, trailer: &[u8]) -> Re
 /// Handle a single connection with a fixed upstream proxy.
 #[allow(dead_code)]
 async fn handle_connection(
-    mut client: TcpStream,
+    client: TcpStream,
     upstream: UpstreamProxy,
     state: Arc<StateStore>,
     retry_config: RetryConfig,
@@ -1099,19 +1203,9 @@ async fn handle_connection(
     let target_host = original_dst_connect_host(*target.ip());
     let target_port = target.port();
 
-    let (mut upstream_socket, trailer) =
+    let (upstream_socket, trailer) =
         try_proxy_connect(&upstream, &target_host, target_port, &retry_config).await?;
-    if !trailer.is_empty() {
-        forward_trailer_to_client(&mut client, &trailer).await?;
-    }
-
-    let (bytes_to_up, bytes_to_client) =
-        tokio::io::copy_bidirectional(&mut client, &mut upstream_socket).await?;
-    state
-        .record_traffic(&upstream.id, bytes_to_up, bytes_to_client)
-        .await;
-
-    Ok(())
+    relay_tunnel(client, upstream_socket, &trailer, &upstream.id, &state).await
 }
 
 /// Context wrappers must not hide transport timeouts in generic failures.
@@ -1266,6 +1360,190 @@ fn get_original_dst(stream: &TcpStream) -> Result<SocketAddr> {
 mod tests {
     use super::*;
     use std::io::{Error, ErrorKind};
+
+    async fn accounting_tunnel(
+        proxy_id: &str,
+        trailer: Vec<u8>,
+    ) -> (
+        TcpStream,
+        TcpStream,
+        Arc<StateStore>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let (client, client_socket) = loopback_pair().await;
+        let (target, upstream_socket) = loopback_pair().await;
+        let state = Arc::new(StateStore::new_for_testing());
+        let relay_state = state.clone();
+        let proxy_id = proxy_id.to_string();
+        let task = tokio::spawn(async move {
+            relay_tunnel(
+                client_socket,
+                upstream_socket,
+                &trailer,
+                &proxy_id,
+                &relay_state,
+            )
+            .await
+        });
+        (client, target, state, task)
+    }
+
+    #[tokio::test]
+    async fn streaming_traffic_is_visible_before_eof_and_preserves_half_close() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let id = "traffic-live-half-close";
+            let early = b"\0EARLY\xff";
+            let (mut client, mut target, state, relay) =
+                accounting_tunnel(id, early.to_vec()).await;
+            let mut received = vec![0; early.len()];
+            client.read_exact(&mut received).await?;
+            assert_eq!(received, early);
+
+            client.write_all(b"request").await?;
+            let mut request = [0; 7];
+            target.read_exact(&mut request).await?;
+            assert_eq!(&request, b"request");
+            target.write_all(b"stream").await?;
+            let mut response = [0; 6];
+            client.read_exact(&mut response).await?;
+            assert_eq!(&response, b"stream");
+
+            assert!(!relay.is_finished(), "active tunnel has not reached EOF");
+            let stats = state.get_all_stats().await;
+            assert_eq!(stats[id].bytes_sent, 7);
+            assert_eq!(stats[id].bytes_received, (early.len() + 6) as u64);
+            assert_eq!(metrics::BYTES_SENT.with_label_values(&[id]).get(), 7.0);
+            assert_eq!(
+                metrics::BYTES_RECEIVED.with_label_values(&[id]).get(),
+                (early.len() + 6) as f64
+            );
+
+            client.shutdown().await?;
+            let mut eof = [0];
+            assert_eq!(target.read(&mut eof).await?, 0);
+            // A half-close still permits the target's final response.
+            target.write_all(b"tail").await?;
+            let mut tail = [0; 4];
+            client.read_exact(&mut tail).await?;
+            assert_eq!(&tail, b"tail");
+            target.shutdown().await?;
+            relay.await??;
+            let stats = state.get_all_stats().await;
+            assert_eq!(stats[id].bytes_sent, 7);
+            assert_eq!(stats[id].bytes_received, (early.len() + 10) as u64);
+            assert_eq!(
+                metrics::BYTES_RECEIVED.with_label_values(&[id]).get(),
+                (early.len() + 10) as f64
+            );
+            assert_eq!(
+                metrics::ACTIVE_CONNECTIONS.with_label_values(&[id]).get(),
+                0.0
+            );
+            Ok::<(), anyhow::Error>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn streaming_traffic_survives_tunnel_cancellation() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let id = "traffic-cancelled-tunnel";
+            let (mut client, mut target, state, relay) = accounting_tunnel(id, Vec::new()).await;
+            client.write_all(b"before-cancel").await?;
+            let mut sent = [0; 13];
+            target.read_exact(&mut sent).await?;
+            assert_eq!(&sent, b"before-cancel");
+            target.write_all(b"reply").await?;
+            let mut received = [0; 5];
+            client.read_exact(&mut received).await?;
+            assert_eq!(&received, b"reply");
+            relay.abort();
+            assert!(relay.await.unwrap_err().is_cancelled());
+
+            let stats = state.get_all_stats().await;
+            assert_eq!((stats[id].bytes_sent, stats[id].bytes_received), (13, 5));
+            assert_eq!(metrics::BYTES_SENT.with_label_values(&[id]).get(), 13.0);
+            assert_eq!(metrics::BYTES_RECEIVED.with_label_values(&[id]).get(), 5.0);
+            assert_eq!(
+                metrics::ACTIVE_CONNECTIONS.with_label_values(&[id]).get(),
+                0.0
+            );
+            Ok::<(), anyhow::Error>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn streaming_traffic_survives_upstream_reset() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let id = "traffic-reset-tunnel";
+            let (mut client, mut target, state, relay) = accounting_tunnel(id, Vec::new()).await;
+            client.write_all(b"before-reset").await?;
+            let mut sent = [0; 12];
+            target.read_exact(&mut sent).await?;
+            assert_eq!(&sent, b"before-reset");
+            target.write_all(b"partial-reply").await?;
+            let mut received = [0; 13];
+            client.read_exact(&mut received).await?;
+            assert_eq!(&received, b"partial-reply");
+
+            let reset = socket2::Socket::from(target.into_std()?);
+            reset.set_linger(Some(Duration::ZERO))?;
+            drop(reset);
+            assert!(
+                relay.await?.is_err(),
+                "RST must end the relay with an I/O error"
+            );
+            let stats = state.get_all_stats().await;
+            assert_eq!((stats[id].bytes_sent, stats[id].bytes_received), (12, 13));
+            assert_eq!(metrics::BYTES_SENT.with_label_values(&[id]).get(), 12.0);
+            assert_eq!(metrics::BYTES_RECEIVED.with_label_values(&[id]).get(), 13.0);
+            assert_eq!(
+                metrics::REQUESTS_TOTAL
+                    .with_label_values(&[id, "failure"])
+                    .get(),
+                1.0
+            );
+            assert_eq!(
+                metrics::ACTIVE_CONNECTIONS.with_label_values(&[id]).get(),
+                0.0
+            );
+            Ok::<(), anyhow::Error>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn streaming_traffic_counts_only_completed_prefix_of_cancelled_write() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let id = "traffic-partial-write";
+            let state = StateStore::new_for_testing();
+            let (socket, mut peer) = tokio::io::duplex(4);
+            let mut writer = AccountedStream::new(socket, state.traffic_recorder(id), id, true);
+            let writing = tokio::spawn(async move { writer.write_all(b"12345678").await });
+            loop {
+                let stats = state.get_all_stats().await;
+                if stats.get(id).is_some_and(|stats| stats.bytes_sent == 4) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert!(
+                !writing.is_finished(),
+                "the remaining four bytes are backpressured"
+            );
+            writing.abort();
+            assert!(writing.await.unwrap_err().is_cancelled());
+            let mut delivered = Vec::new();
+            peer.read_to_end(&mut delivered).await?;
+            assert_eq!(delivered, b"1234");
+            let stats = state.get_all_stats().await;
+            assert_eq!((stats[id].bytes_sent, stats[id].bytes_received), (4, 0));
+            assert_eq!(metrics::BYTES_SENT.with_label_values(&[id]).get(), 4.0);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await?
+    }
 
     #[tokio::test]
     async fn nested_timeout_errors_remain_distinct_from_refusal() {

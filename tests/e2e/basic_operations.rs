@@ -1335,7 +1335,7 @@ async fn health_target_validation_does_not_certify_missing_or_invalid_proxy_conf
 
     let unavailable = tokio::net::TcpSocket::new_v4()?;
     unavailable.bind("127.0.0.1:0".parse()?)?;
-    config["settings"]["listen_port"] = harness.listen_port().into();
+    config["settings"]["listen_port"] = i64::from(harness.listen_port()).into();
     config["settings"]["health_check_target"] =
         format!("CONNECT {}", unavailable.local_addr()?).into();
     config["proxies"] = Vec::<toml::Value>::new().into();

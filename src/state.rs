@@ -514,9 +514,37 @@ fn add_ping_sample(stats: &mut ProxyStats, ms: f64, at: DateTime<Utc>) {
     stats.last_ping_at = Some(at);
 }
 
+#[derive(Default)]
+struct TrafficDelta {
+    sent: u64,
+    received: u64,
+    last_active: Option<DateTime<Utc>>,
+}
+
+/// Completed socket writes remain owned by the store even if the tunnel is
+/// cancelled. Recording never awaits a state lock or spawns background work.
+#[derive(Clone, Default)]
+pub(crate) struct TrafficRecorder {
+    pending: Arc<parking_lot::Mutex<TrafficDelta>>,
+}
+
+impl TrafficRecorder {
+    pub(crate) fn record(&self, sent: u64, received: u64) {
+        if sent == 0 && received == 0 {
+            return;
+        }
+        let now = Utc::now();
+        let mut pending = self.pending.lock();
+        pending.sent = pending.sent.saturating_add(sent);
+        pending.received = pending.received.saturating_add(received);
+        pending.last_active = pending.last_active.max(Some(now));
+    }
+}
+
 #[derive(Clone)]
 pub struct StateStore {
     inner: Arc<RwLock<State>>,
+    traffic: Arc<parking_lot::Mutex<HashMap<String, TrafficRecorder>>>,
     // Routing observations belong to this daemon/configuration, rather than
     // to persisted historical counters that a flush can merge back in.
     live: Arc<RwLock<HashMap<String, ProxyStats>>>,
@@ -531,6 +559,7 @@ impl StateStore {
         let read_path = path.clone();
         let state = tokio::task::spawn_blocking(move || State::load(&read_path)).await??;
         Ok(Self {
+            traffic: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             live: Arc::new(RwLock::new(HashMap::new())),
             persisted: Arc::new(tokio::sync::Mutex::new(state.clone())),
             flush_task: Arc::new(tokio::sync::Mutex::new(None)),
@@ -543,6 +572,7 @@ impl StateStore {
     #[cfg(test)]
     pub fn new_for_testing() -> Self {
         Self {
+            traffic: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             live: Arc::new(RwLock::new(HashMap::new())),
             inner: Arc::new(RwLock::new(State::default())),
             persisted: Arc::new(tokio::sync::Mutex::new(State::default())),
@@ -558,13 +588,36 @@ impl StateStore {
         stats.last_active = Some(at);
     }
 
+    /// Cache once per tunnel: each write takes only its proxy's short lock.
+    pub(crate) fn traffic_recorder(&self, proxy_id: &str) -> TrafficRecorder {
+        self.traffic
+            .lock()
+            .entry(proxy_id.to_string())
+            .or_default()
+            .clone()
+    }
+
+    #[cfg(test)]
     pub async fn record_traffic(&self, proxy_id: &str, sent: u64, received: u64) {
-        let now = Utc::now();
+        self.traffic_recorder(proxy_id).record(sent, received);
+        self.collect_traffic().await;
+    }
+
+    async fn collect_traffic(&self) {
+        // Take the async lock before any delta. The transfer then has no
+        // suspension point, so cancellation cannot drop a partially applied batch.
         let mut state = self.inner.write().await;
-        let stats = state.proxies.entry(proxy_id.to_string()).or_default();
-        stats.bytes_sent = stats.bytes_sent.saturating_add(sent);
-        stats.bytes_received = stats.bytes_received.saturating_add(received);
-        stats.last_active = Some(now);
+        for (proxy_id, recorder) in self.traffic.lock().iter() {
+            let mut pending = recorder.pending.lock();
+            if pending.sent == 0 && pending.received == 0 {
+                continue;
+            }
+            let delta = std::mem::take(&mut *pending);
+            let stats = state.proxies.entry(proxy_id.clone()).or_default();
+            stats.bytes_sent = stats.bytes_sent.saturating_add(delta.sent);
+            stats.bytes_received = stats.bytes_received.saturating_add(delta.received);
+            stats.last_active = stats.last_active.max(delta.last_active);
+        }
     }
 
     pub async fn record_ping(&self, proxy_id: &str, ms: f64) {
@@ -650,6 +703,7 @@ impl StateStore {
     /// Get all proxy stats for display
     #[allow(dead_code)]
     pub async fn get_all_stats(&self) -> HashMap<String, ProxyStats> {
+        self.collect_traffic().await;
         let state = self.inner.read().await;
         state.proxies.clone()
     }
@@ -709,6 +763,7 @@ impl StateStore {
         // while filesystem work runs on the blocking pool.
         let mut persisted = self.persisted.lock().await;
         let before = persisted.clone();
+        self.collect_traffic().await;
         let snapshot = self.inner.read().await.clone();
         let published_snapshot = snapshot.clone();
         let path = self.path.clone();
@@ -1549,12 +1604,99 @@ mod tests {
     fn store_at(path: PathBuf) -> Result<StateStore> {
         let initial = State::load(&path)?;
         Ok(StateStore {
+            traffic: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             live: Arc::new(RwLock::new(HashMap::new())),
             inner: Arc::new(RwLock::new(initial.clone())),
             persisted: Arc::new(tokio::sync::Mutex::new(initial)),
             flush_task: Arc::new(tokio::sync::Mutex::new(None)),
             path,
         })
+    }
+
+    #[tokio::test]
+    async fn completed_write_deltas_survive_dropped_routing_snapshot_and_flush_once() -> Result<()>
+    {
+        let work = tempfile::tempdir()?.keep();
+        let path = work.join("state.json");
+        let store = store_at(path.clone())?;
+        let admitted = store.routing_snapshot().await;
+        let recorder = admitted.traffic_recorder("streaming");
+        recorder.record(11, 13);
+        drop(recorder);
+        drop(admitted);
+
+        // Live reads see bytes even though no tunnel-completion callback ran.
+        let live = store.get_all_stats().await;
+        assert_eq!(
+            (
+                live["streaming"].bytes_sent,
+                live["streaming"].bytes_received
+            ),
+            (11, 13)
+        );
+        assert!(live["streaming"].last_active.is_some());
+
+        // Independently published counters still merge with the pending delta.
+        State::update(&path, |state| {
+            let stats = state.proxies.entry("streaming".into()).or_default();
+            stats.bytes_sent = 5;
+            stats.bytes_received = 7;
+        })?;
+        store.flush().await?;
+        store.flush().await?;
+        let disk = State::load(&path)?;
+        assert_eq!(
+            (
+                disk.proxies["streaming"].bytes_sent,
+                disk.proxies["streaming"].bytes_received
+            ),
+            (16, 20)
+        );
+        assert_eq!(
+            store.get_all_stats().await["streaming"],
+            disk.proxies["streaming"]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completed_writes_during_cancelled_flush_remain_pending_for_next_publication(
+    ) -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let path = work.join("state.json");
+        let store = store_at(path.clone())?;
+        let recorder = store.traffic_recorder("streaming-during-flush");
+        recorder.record(10, 20);
+        let gate = crate::util::PersistenceLock::acquire(&path)?;
+        let calling_store = store.clone();
+        let caller = tokio::spawn(async move { calling_store.flush().await });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if store.persisted.try_lock().is_err() {
+                break;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "flush never captured its owned snapshot"
+            );
+            tokio::task::yield_now().await;
+        }
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        // This synchronous write cannot be lost with the cancelled caller.
+        recorder.record(7, 11);
+        drop(recorder);
+        drop(gate);
+        store.flush().await?;
+        store.flush().await?;
+        let disk = State::load(&path)?;
+        let stats = &disk.proxies["streaming-during-flush"];
+        assert_eq!((stats.bytes_sent, stats.bytes_received), (17, 31));
+        assert_eq!(
+            store.get_all_stats().await["streaming-during-flush"],
+            *stats
+        );
+        Ok(())
     }
 
     #[tokio::test]
