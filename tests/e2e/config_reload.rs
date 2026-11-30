@@ -1391,6 +1391,61 @@ async fn reload_fields_unrelated_listener_cannot_satisfy_owned_startup_gate() ->
     Ok(())
 }
 
+/// The daemon must never replace a working proxy with an enabled selection
+/// that would refuse a cold start. Deliberate deactivation is still allowed.
+#[tokio::test]
+async fn incomplete_proxy_selections_retain_traffic_until_repaired_or_disabled() -> Result<()> {
+    require_non_root();
+    let alpha = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let beta = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    let addr = ([127, 0, 0, 1], port).into();
+    let home = write_test_config(alpha.port, port, "alpha")?;
+    let mut child = reload_fields_spawn(&home)?;
+    let mut applied = reload_fields_wait(&home, &mut child, |_| true).await?;
+    let mut edit: toml::Value = toml::from_str(&render_config(beta.port, port, "beta"))?;
+    edit.as_table_mut()
+        .context("config table")?
+        .remove("active_proxy");
+
+    // First a Single edit would silently select beta despite having no
+    // active ID. Then a balanced edit has no upstream for any new tunnel.
+    for (serving, excluded, empty) in [(&alpha, &beta, false), (&beta, &alpha, true)] {
+        if empty {
+            edit["proxies"] = toml::Value::Array(Vec::new());
+        }
+        let generation = reload_fields_generation(&applied)?;
+        let staged = home.config_path.with_extension("new");
+        std::fs::write(&staged, toml::to_string(&edit)?)?;
+        std::fs::rename(&staged, &home.config_path)?;
+        let rejected = reload_fields_wait(&home, &mut child, |status| {
+            status["daemon"]["snapshot"]["applied"]["last_reload_result"] == "rejected"
+        })
+        .await?;
+        assert_eq!(reload_fields_generation(&rejected)?, generation);
+        reload_fields_traffic(addr, &[(serving, 2), (excluded, 0)], "rejected edit").await?;
+
+        if !empty {
+            // A balanced strategy with beta configured needs no active ID.
+            edit["settings"]["load_balance_strategy"] = "round_robin".into();
+            applied = reload_fields_apply(&home, &mut child, &edit, generation, "repair").await?;
+        }
+    }
+    edit["settings"]["routing_enabled"] = false.into();
+    std::fs::write(&home.config_path, toml::to_string(&edit)?)?;
+    tokio::time::timeout(RELOAD_BUDGET, async {
+        loop {
+            if let Some(status) = child.0.try_wait()? {
+                anyhow::ensure!(status.success(), "disabled daemon exited with {status}");
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
 #[tokio::test]
 async fn invalid_config_edit_keeps_last_known_good() -> Result<()> {
     require_non_root();

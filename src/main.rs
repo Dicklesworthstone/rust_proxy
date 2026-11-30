@@ -3825,6 +3825,25 @@ fn load_config_for_reload(path: &std::path::Path) -> Result<AppConfig> {
     config::parse_config_text(&content, path)
 }
 
+/// A saved config can be a work in progress. Every enabled configuration
+/// admitted by the daemon needs an upstream and, in single mode, an explicit
+/// active proxy. The common config validator already checks referenced IDs.
+fn validate_daemon_proxy_selection(config: &AppConfig) -> Result<()> {
+    // An explicit disable requests shutdown and needs no usable upstream.
+    if !config.settings.routing_enabled {
+        return Ok(());
+    }
+    if config.settings.load_balance_strategy == config::LoadBalanceStrategy::Single
+        && config.active_proxy.is_none()
+    {
+        bail!("No active proxy configured (required for Single strategy)");
+    }
+    if config.proxies.is_empty() {
+        bail!("No proxies configured");
+    }
+    Ok(())
+}
+
 /// Load and validate a requested reload without publishing it. Pin settings
 /// tied to process-owned sockets and firewall objects until the next restart.
 ///
@@ -3852,6 +3871,14 @@ fn prepare_config_reload(
             errors = report.error_count(),
             warnings = report.warning_count(),
             "Rejected invalid config on hot-reload; keeping last-known-good configuration"
+        );
+        return None;
+    }
+
+    if let Err(error) = validate_daemon_proxy_selection(&new_config) {
+        tracing::warn!(
+            %error,
+            "Rejected unusable proxy selection on hot-reload; keeping last-known-good configuration"
         );
         return None;
     }
@@ -4284,28 +4311,8 @@ async fn run_daemon() -> Result<()> {
         "config hot-reload enabled: watching configuration file for changes (SIGHUP forces a reload)"
     );
 
-    // For Single strategy, require active_proxy; for load-balanced strategies, just need proxies
-    let active_id = match config.settings.load_balance_strategy {
-        config::LoadBalanceStrategy::Single => {
-            let id = config
-                .active_proxy
-                .clone()
-                .context("No active proxy configured (required for Single strategy)")?;
-            // Verify active proxy exists
-            if !config.proxies.iter().any(|p| p.id == id) {
-                bail!("Active proxy '{}' not found in config", id);
-            }
-            Some(id)
-        }
-        _ => {
-            // For load-balanced strategies, active_proxy is optional
-            // (load balancer will select from healthy proxies)
-            if config.proxies.is_empty() {
-                bail!("No proxies configured");
-            }
-            config.active_proxy.clone()
-        }
-    };
+    validate_daemon_proxy_selection(&config)?;
+    let active_id = config.active_proxy.clone();
 
     if config.targets.is_empty() {
         bail!("No targets configured. Add domains with `rust_proxy targets add`.");
@@ -5874,7 +5881,18 @@ mod tests {
     async fn reload_pins_owned_socket_and_firewall_identity_but_applies_live_settings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let original = AppConfig::default();
+        let original = AppConfig {
+            proxies: vec![ProxyConfig {
+                id: "primary".into(),
+                url: "http://127.0.0.1:8080".into(),
+                auth: ProxyAuth::default(),
+                priority: None,
+                health_check_url: None,
+                weight: 100,
+            }],
+            active_proxy: Some("primary".into()),
+            ..AppConfig::default()
+        };
         let mut requested = original.clone();
         requested.settings.listen_port += 1;
         requested.settings.chain_name = "NEXT_CHAIN".into();
