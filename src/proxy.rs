@@ -291,15 +291,26 @@ fn is_transient_accept_error(e: &std::io::Error) -> bool {
         return true;
     }
 
-    // Check by raw OS error code (Linux-specific)
-    // These don't have stable ErrorKind mappings
+    // Linux accept(2) reports pending network errors on the queued client.
+    // These discard one connection, but the listening socket is still usable.
+    // Also retry temporary process/kernel resource exhaustion.
     matches!(
         e.raw_os_error(),
-        Some(23)    // ENFILE: system file table full
-            | Some(24)  // EMFILE: process file descriptor limit
-            | Some(103) // ECONNABORTED: connection aborted
-            | Some(105) // ENOBUFS: no buffer space
-            | Some(12) // ENOMEM: out of memory (temporary)
+        Some(
+            libc::ENETDOWN
+                | libc::EPROTO
+                | libc::ENOPROTOOPT
+                | libc::EHOSTDOWN
+                | libc::ENONET
+                | libc::EHOSTUNREACH
+                | libc::EOPNOTSUPP
+                | libc::ENETUNREACH
+                | libc::ENFILE
+                | libc::EMFILE
+                | libc::ECONNABORTED
+                | libc::ENOBUFS
+                | libc::ENOMEM
+        )
     )
 }
 
@@ -473,17 +484,48 @@ pub async fn run_proxy_with_load_balancing(
         config.settings.load_balance_strategy
     );
 
-    let mut backoff = AcceptBackoff::new();
     let mut connections = JoinSet::new();
-    let outcome = loop {
+    // An admission can be waiting for the configuration publisher or a state
+    // snapshot after accept(). Cancel the entire admission on shutdown so
+    // these waits cannot hold the listener open and postpone tunnel draining.
+    let outcome = tokio::select! {
+        biased;
+        _ = shutdown_rx.wait_for(|stop| *stop) => Ok(()),
+        result = accept_connections(
+            &listener, &config_rx, &state, &runtime, &load_balancer, &mut connections
+        ) => result,
+    };
+    drop(listener);
+    // Allow established tunnels up to two seconds to finish.
+    if tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(result) = connections.join_next().await {
+            if let Err(err) = result {
+                tracing::warn!(error = %err, "Connection task failed while draining");
+            }
+        }
+    })
+    .await
+    .is_err()
+    {
+        tracing::info!(remaining = connections.len(), "Tunnel drain budget expired");
+        connections.abort_all();
+        while connections.join_next().await.is_some() {}
+    }
+    outcome
+}
+
+async fn accept_connections(
+    listener: &TcpListener,
+    config_rx: &tokio::sync::watch::Receiver<Arc<AppConfig>>,
+    state: &StateStore,
+    runtime: &RuntimeState,
+    load_balancer: &Arc<LoadBalancer>,
+    connections: &mut JoinSet<()>,
+) -> Result<()> {
+    let mut backoff = AcceptBackoff::new();
+    loop {
         let accepted = tokio::select! {
             biased;
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break Ok(());
-                }
-                continue;
-            }
             result = connections.join_next(), if !connections.is_empty() => {
                 if let Some(Err(err)) = result {
                     tracing::warn!(error = %err, "Connection task failed");
@@ -507,14 +549,7 @@ pub async fn run_proxy_with_load_balancing(
                     backoff_ms = delay.as_millis(),
                     "Accept error (transient, will retry)"
                 );
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break Ok(());
-                        }
-                    }
-                }
+                tokio::time::sleep(delay).await;
                 continue;
             }
             Err(e) => {
@@ -550,25 +585,7 @@ pub async fn run_proxy_with_load_balancing(
                 tracing::warn!("connection error: {err:#}");
             }
         });
-    };
-    // Stop accepting immediately, then allow established tunnels up to two
-    // seconds to finish. Remaining work is cancelled and joined before exit.
-    drop(listener);
-    if tokio::time::timeout(Duration::from_secs(2), async {
-        while let Some(result) = connections.join_next().await {
-            if let Err(err) = result {
-                tracing::warn!(error = %err, "Connection task failed while draining");
-            }
-        }
-    })
-    .await
-    .is_err()
-    {
-        tracing::info!(remaining = connections.len(), "Tunnel drain budget expired");
-        connections.abort_all();
-        while connections.join_next().await.is_some() {}
     }
-    outcome
 }
 
 /// Handle a single connection with load-balanced proxy selection.
@@ -2638,6 +2655,60 @@ mod tests {
         assert!(is_transient_accept_error(&Error::from_raw_os_error(103))); // ECONNABORTED
         assert!(is_transient_accept_error(&Error::from_raw_os_error(105))); // ENOBUFS
         assert!(is_transient_accept_error(&Error::from_raw_os_error(12))); // ENOMEM
+    }
+
+    #[test]
+    fn pending_client_network_errors_do_not_terminate_the_listener() {
+        for code in [
+            libc::ENETDOWN,
+            libc::EPROTO,
+            libc::ENOPROTOOPT,
+            libc::EHOSTDOWN,
+            libc::ENONET,
+            libc::EHOSTUNREACH,
+            libc::EOPNOTSUPP,
+            libc::ENETUNREACH,
+        ] {
+            let err = Error::from_raw_os_error(code);
+            assert!(is_transient_accept_error(&err), "{err}");
+        }
+        assert!(!is_transient_accept_error(&Error::from_raw_os_error(
+            libc::EBADF
+        )));
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_admission_while_configuration_is_locked() -> Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let addr = listener.local_addr()?;
+        let runtime = Arc::new(RuntimeState::new(None));
+        let gate = runtime.configuration_gate();
+        let _publisher = gate.write().await;
+        let references_before_admission = Arc::strong_count(&gate);
+        let (_config, config_rx) = tokio::sync::watch::channel(Arc::new(AppConfig::default()));
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let daemon = tokio::spawn(run_proxy_with_load_balancing(
+            listener,
+            config_rx,
+            Arc::new(StateStore::new_for_testing()),
+            runtime,
+            Arc::new(LoadBalancer::new()),
+            shutdown_rx,
+        ));
+        let mut client = TcpStream::connect(addr).await?;
+        // The owned read-lock future holds a reference only after accept.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while Arc::strong_count(&gate) == references_before_admission {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("connection never reached the locked admission gate")?;
+        shutdown.send(true)?;
+        tokio::time::timeout(Duration::from_secs(2), daemon).await???;
+        assert_eq!(client.read(&mut [0u8; 1]).await?, 0);
+        assert!(TcpStream::connect(addr).await.is_err());
+        Ok(())
     }
 
     #[test]
