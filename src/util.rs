@@ -1065,6 +1065,7 @@ fn publish_verified_unit(unit: &str, unit_dir: &Path) -> Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let staging = tempfile::Builder::new()
         .prefix(".rust_proxy-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(unit_dir)
         .context("Failed staging a unit in the systemd unit directory")?;
     let staged = staging.path().join("rust_proxy.service");
@@ -1166,15 +1167,11 @@ fn hardening_section(config_path: &Path, state_dir: &Path) -> Result<String> {
     section.push_str("AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE\n");
     section.push_str("CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE\n");
     section.push_str("NoNewPrivileges=yes\n");
-    // ProtectSystem=strict also makes /run read-only. Keep the xtables lock
-    // inside the same explicitly writable, service-owned state directory.
-    section.push_str(&format!(
-        "Environment={}\n",
-        quote_service_value(&format!(
-            "XTABLES_LOCKFILE={}",
-            service_path(&state_dir.join("xtables.lock"), "xtables lock")?
-        ))
-    ));
+    // Manual and service instances share the ownership lock and pidfile in
+    // /run. The pidfile is created and removed, so its parent must be writable.
+    // Use the same xtables lock as firewall tools outside the service.
+    section.push_str("ReadWritePaths=/run\n");
+    section.push_str("Environment=\"XTABLES_LOCKFILE=/run/xtables.lock\"\n");
     section.push_str("PrivateTmp=true\n");
     section.push_str("ProtectHome=read-only\n");
     section.push_str("ProtectKernelTunables=true\n");
@@ -1664,9 +1661,15 @@ mod tests {
                 "missing or duplicate hardening directive: {required}"
             );
         }
-        assert!(service.lines().any(|line| {
-            line.starts_with("Environment=\"XTABLES_LOCKFILE=") && line.ends_with("/xtables.lock\"")
-        }));
+        for path in [
+            crate::state::DEFAULT_PID_PATH,
+            crate::state::DEFAULT_LOCK_PATH,
+        ] {
+            let parent = Path::new(path).parent().unwrap().display();
+            assert!(service
+                .lines()
+                .any(|line| line == format!("ReadWritePaths={parent}")));
+        }
         // Actual capability enforcement and writable paths require a managed
         // service probe; template checks alone do not qualify deployment.
         Ok(())
@@ -1729,7 +1732,7 @@ mod tests {
             r#"ExecStartPre=":/opt/rust proxy/$HOME/%%i;tool" cleanup-stale"#,
             r#"Environment="RUST_PROXY_CONFIG=/etc/proxy \"quoted\"\\$HOME/%%i/config.toml""#,
             r#"ReadWritePaths="/etc/proxy \"quoted\"\\$HOME/%%i""#,
-            r#"Environment="XTABLES_LOCKFILE=/var/lib/proxy-state/xtables.lock""#,
+            r#"Environment="XTABLES_LOCKFILE=/run/xtables.lock""#,
         ] {
             assert_eq!(
                 service.lines().filter(|line| *line == required).count(),
@@ -1941,10 +1944,7 @@ mod tests {
             r#"ReadWritePaths="{}/operator \"state\"\\$HOME/%%i""#,
             cwd.display()
         );
-        let lock_environment = format!(
-            r#"Environment="XTABLES_LOCKFILE={}/operator \"state\"\\$HOME/%%i/xtables.lock""#,
-            cwd.display()
-        );
+        let lock_environment = r#"Environment="XTABLES_LOCKFILE=/run/xtables.lock""#;
         assert_eq!(
             service.lines().filter(|line| *line == environment).count(),
             1

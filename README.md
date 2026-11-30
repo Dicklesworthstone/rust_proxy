@@ -552,6 +552,7 @@ sudo systemctl stop rust_proxy
 - The systemd service runs as root (required for iptables/ipset)
 - The installer records the selected config and state paths. The bundled example unit uses `/root/.config/rust_proxy/config.toml` and `/root/.local/state/rust_proxy/state.json`.
 - Proxy credentials can be set in `/etc/rust_proxy.env`
+- Hardened units allow writes to `/run` for the daemon pidfile and ownership lock. Firewall commands use the shared host lock at `/run/xtables.lock`.
 - The installed unit asks systemd to restart a failed daemon after five seconds.
 
 ## Architecture

@@ -40,7 +40,10 @@ ReadWritePaths=/root/.config/rust_proxy
 ReadWritePaths=/root/.local/state/rust_proxy
 Environment=RUST_PROXY_CONFIG=/root/.config/rust_proxy/config.toml
 Environment=RUST_PROXY_STATE_DIR=/root/.local/state/rust_proxy
-Environment=XTABLES_LOCKFILE=/root/.local/state/rust_proxy/xtables.lock
+# The pidfile and exclusive daemon ownership lock live directly in /run.
+# Use the host xtables lock to serialize with other firewall managers.
+ReadWritePaths=/run
+Environment=XTABLES_LOCKFILE=/run/xtables.lock
 
 # Allow network namespace and iptables access
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
