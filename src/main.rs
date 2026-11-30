@@ -1529,7 +1529,8 @@ fn cleanup_stale_locked(
             )
         } else {
             // Upgrade recovery for older daemons, which recorded only a PID.
-            // Their configured names are the only available ownership evidence.
+            // Use configured names to locate resources; clear_rules still
+            // requires a matching kernel ownership marker before mutation.
             let config = config.context("No firewall ownership record or configuration")?;
             (
                 config.settings.chain_name.as_str(),
@@ -4480,18 +4481,38 @@ async fn publish_live_runtime(
 struct DaemonResources {
     ownership: Option<state::DaemonOwnership>,
     firewall: Option<state::FirewallReceipt>,
+    firewall_started: bool,
     receipt_path: PathBuf,
     pid_path: PathBuf,
     pid_written: bool,
 }
 
 impl DaemonResources {
+    fn prepare_firewall(&mut self) -> Result<()> {
+        // Matching configured names are not ownership. Preparation refuses
+        // foreign objects and rolls back its own partial acquisition before
+        // this guard is allowed to clean anything up.
+        let receipt = self
+            .firewall
+            .as_ref()
+            .context("Missing firewall ownership receipt before acquisition")?;
+        iptables::prepare_owned_routing(&receipt.chain_name, &receipt.ipset_name)?;
+        self.firewall_started = true;
+        Ok(())
+    }
+
     fn cleanup(&mut self) -> Result<()> {
         // Consume the in-memory attempt so Drop does not repeat a failed,
         // potentially slow cleanup. Its on-disk receipt survives every error
         // until a later owner successfully removes the recorded resources.
         let pid_written = std::mem::take(&mut self.pid_written);
         if let Some(receipt) = self.firewall.take() {
+            anyhow::ensure!(
+                std::mem::take(&mut self.firewall_started),
+                "Firewall preparation did not establish ownership; retaining receipt {} and PID file {} for inspection and cleanup-stale recovery",
+                self.receipt_path.display(),
+                self.pid_path.display()
+            );
             iptables::clear_rules(&receipt.chain_name, &receipt.ipset_name)?;
             let ownership = self
                 .ownership
@@ -4558,6 +4579,7 @@ async fn run_daemon() -> Result<()> {
             ))?)
         },
         firewall: None,
+        firewall_started: false,
         receipt_path: PathBuf::from(state::DEFAULT_FIREWALL_RECEIPT_PATH),
         pid_path: PathBuf::from(state::DEFAULT_PID_PATH),
         pid_written: false,
@@ -4684,7 +4706,7 @@ async fn run_daemon() -> Result<()> {
                 .context("Missing daemon ownership lock")?,
         )?;
         resources.firewall = Some(receipt);
-        iptables::ensure_ipset(&config.settings.ipset_name)?;
+        resources.prepare_firewall()?;
 
         let outcomes = tokio::select! {
             outcomes = target_source_outcomes(&config) => outcomes,
@@ -5305,8 +5327,12 @@ fn commit_owned_routing_generation(
             &excluded,
         )?;
     }
-    if let Err(error) = iptables::sync_ipset(&config.settings.ipset_name, &entries) {
-        // restore's final destroy can fail after swap committed. Inspect the
+    if let Err(error) = iptables::sync_ipset(
+        &config.settings.chain_name,
+        &config.settings.ipset_name,
+        &entries,
+    ) {
+        // A command timeout can arrive after swap committed. Inspect the
         // actual set before deciding whether this generation needs rollback.
         let observed =
             iptables::ipset_members(&config.settings.ipset_name).map_err(|inspection| {
@@ -5450,7 +5476,11 @@ fn commit_target_outcomes(
     outcomes: Vec<SourceOutcome>,
 ) -> Result<usize> {
     let (candidate, entries) = stage_target_outcomes(config, inventory, outcomes)?;
-    iptables::sync_ipset(&config.settings.ipset_name, &entries)?;
+    iptables::sync_ipset(
+        &config.settings.chain_name,
+        &config.settings.ipset_name,
+        &entries,
+    )?;
     candidate.publish_metrics(inventory);
     metrics::IPSET_SIZE.set(entries.len() as f64);
     *inventory = candidate;
@@ -5466,9 +5496,12 @@ mod tests {
     }
 
     fn capture_route_commands(program: &str, args: &[&str], stdin: Option<&str>) -> Result<String> {
+        if program == "iptables" && args == ["-t", "nat", "-S", "RUST_PROXY"] {
+            return Ok("-N RUST_PROXY\n-A RUST_PROXY -m comment --comment \"rust_proxy:v1:controlled_routes\" -d 127.0.0.0/8 -j RETURN\n".into());
+        }
         assert_eq!(program, "ipset");
         match args[0] {
-            "list" => Ok("Name: controlled_routes\nMembers:\n".to_string()),
+            "list" => Ok(format!("Name: {}\nType: hash:net\nHeader: family inet hashsize 1024 maxelem 65536\nMembers:\n", args[1])),
             "restore" => {
                 ROUTE_RESTORES
                     .with(|records| records.borrow_mut().push(stdin.unwrap().to_string()));
@@ -5500,6 +5533,9 @@ mod tests {
         ROUTING_BACKEND.with(|backend| {
             let mut backend = backend.borrow_mut();
             match (program, args[0]) {
+                ("iptables", "-t") if args == ["-t", "nat", "-S", "OWNER_CHAIN"] => {
+                    Ok("-N OWNER_CHAIN\n-A OWNER_CHAIN -m comment --comment \"rust_proxy:v1:owner_routes\" -d 127.0.0.0/8 -j RETURN\n".into())
+                }
                 ("iptables-restore", "--noflush") => {
                     assert_eq!(args, ["--noflush", "--wait", "2"]);
                     backend.chains.push(stdin.unwrap().into());
@@ -5513,7 +5549,8 @@ mod tests {
                         bail!("controlled inspection refusal");
                     }
                     Ok(format!(
-                        "Name: owner_routes\nMembers:\n{}",
+                        "Name: {}\nType: hash:net\nHeader: family inet hashsize 1024 maxelem 65536\nMembers:\n{}",
+                        args[1],
                         backend
                             .members
                             .iter()
@@ -6096,8 +6133,9 @@ mod tests {
     #[test]
     fn failed_ipset_update_keeps_committed_inventory_and_freshness_metric() {
         fn reject_restore(program: &str, args: &[&str], _: Option<&str>) -> Result<String> {
-            assert_eq!(program, "ipset");
-            assert!(matches!(args[0], "list" | "restore"));
+            if program != "ipset" || args[0] != "restore" {
+                return capture_route_commands(program, args, None);
+            }
             bail!("controlled ipset publication failure");
         }
         let domain = "failed-publication.invalid";
@@ -6554,9 +6592,106 @@ mod tests {
         if args.contains(&"-D") {
             bail!("controlled OUTPUT removal failure");
         }
-        // Empty chain listing, but successful ipset probes: this is the
-        // interrupted-startup case with orphaned sets and no chain/pidfile.
+        if program == "iptables" && args == ["-t", "nat", "-S", "RUST_PROXY"] {
+            return Ok("-N RUST_PROXY\n-A RUST_PROXY -m comment --comment \"rust_proxy:v1:rust_proxy_targets\" -d 127.0.0.0/8 -j RETURN\n".into());
+        }
+        if program == "ipset" && args.first() == Some(&"list") {
+            return Ok(format!(
+                "Name: {}\nType: hash:net\nHeader: family inet hashsize 1024 maxelem 65536\nMembers:\n",
+                args[1]
+            ));
+        }
+        // The owned chain remains as a recovery marker while set removal is
+        // attempted. The controlled OUTPUT failure still must be reported.
         Ok(String::new())
+    }
+
+    fn foreign_firewall_backend(program: &str, args: &[&str], _: Option<&str>) -> Result<String> {
+        CLEANUP_COMMANDS.with(|commands| {
+            commands.borrow_mut().push((
+                program.into(),
+                args.iter().map(|value| (*value).into()).collect(),
+            ));
+        });
+        match (program, args) {
+            ("iptables", ["-t", "nat", "-S", "RUST_PROXY"]) => {
+                Ok("-N RUST_PROXY\n-A RUST_PROXY -d 192.0.2.1/32 -j RETURN\n".into())
+            }
+            ("ipset", ["list", name]) => Ok(format!("Name: {name}\nMembers:\n192.0.2.1\n")),
+            _ => bail!("foreign firewall object must not be mutated: {program} {args:?}"),
+        }
+    }
+
+    fn assert_only_foreign_firewall_inspections() {
+        CLEANUP_COMMANDS.with(|commands| {
+            let commands = commands.borrow();
+            assert!(!commands.is_empty());
+            assert!(
+                commands.iter().all(|(program, args)| {
+                    (program == "iptables" && args == &["-t", "nat", "-S", "RUST_PROXY"])
+                        || (program == "ipset" && args.first().is_some_and(|arg| arg == "list"))
+                }),
+                "foreign objects were mutated: {commands:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn refused_firewall_acquisition_never_arms_startup_cleanup() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let config_path = work.path().join("config.toml");
+        let config = AppConfig::default();
+        std::fs::write(&config_path, toml::to_string(&config)?)?;
+        let receipt = state::FirewallReceipt::new(&config_path, &config.settings)?;
+        let receipt_path = work.path().join("firewall.json");
+        let pid_path = work.path().join("daemon.pid");
+        let ownership = state::DaemonOwnership::acquire(&work.path().join("daemon.lock"))?;
+        receipt.publish(&receipt_path, &ownership)?;
+        state::write_pidfile(&pid_path, std::process::id())?;
+        CLEANUP_COMMANDS.with(|commands| commands.borrow_mut().clear());
+        iptables::with_test_spawn(foreign_firewall_backend, || {
+            let mut resources = DaemonResources {
+                ownership: Some(ownership),
+                firewall: Some(receipt.clone()),
+                receipt_path: receipt_path.clone(),
+                pid_path: pid_path.clone(),
+                firewall_started: false,
+                pid_written: true,
+            };
+            assert!(resources.prepare_firewall().is_err());
+            assert!(!resources.firewall_started);
+            // Exercise the actual startup rollback guard, including Drop.
+            assert!(resources.cleanup().is_err());
+        });
+        assert_only_foreign_firewall_inspections();
+        assert_eq!(state::FirewallReceipt::load(&receipt_path)?, Some(receipt));
+        assert_eq!(state::read_pidfile(&pid_path), Some(std::process::id()));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_cleanup_preserves_foreign_resources_and_recovery_pidfile() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let lock_path = work.path().join("daemon.lock");
+        let pid_path = work.path().join("daemon.pid");
+        let receipt_path = work.path().join("firewall.json");
+        state::write_pidfile(&pid_path, u32::MAX)?;
+        let original_pidfile = std::fs::read(&pid_path)?;
+        CLEANUP_COMMANDS.with(|commands| commands.borrow_mut().clear());
+        let result = iptables::with_test_spawn(foreign_firewall_backend, || {
+            cleanup_stale_owned(
+                Some(&AppConfig::default()),
+                &pid_path,
+                &lock_path,
+                &receipt_path,
+                &OutputDispatcher::from_flags(true, false, None),
+            )
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&pid_path)?, original_pidfile);
+        assert_only_foreign_firewall_inspections();
+        assert!(state::DaemonOwnership::acquire(&lock_path).is_ok());
+        Ok(())
     }
 
     #[test]
@@ -6603,6 +6738,7 @@ mod tests {
     thread_local! {
         static CLEANUP_FAIL_DESTROY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static CLEANUP_JUMP_PRESENT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+        static CLEANUP_PAYLOADS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     struct CleanupReceiptFixture {
@@ -6645,6 +6781,7 @@ mod tests {
         fn prepare_backend(&self, fail_destroy: bool) {
             CLEANUP_LOCK_PATH.with(|path| *path.borrow_mut() = self.lock_path.clone());
             CLEANUP_COMMANDS.with(|commands| commands.borrow_mut().clear());
+            CLEANUP_PAYLOADS.with(|payloads| payloads.borrow_mut().clear());
             CLEANUP_FAIL_DESTROY.with(|fail| fail.set(fail_destroy));
             CLEANUP_JUMP_PRESENT.with(|present| present.set(true));
         }
@@ -6663,7 +6800,11 @@ mod tests {
         }
     }
 
-    fn receipt_cleanup_backend(program: &str, args: &[&str], _: Option<&str>) -> Result<String> {
+    fn receipt_cleanup_backend(
+        program: &str,
+        args: &[&str],
+        payload: Option<&str>,
+    ) -> Result<String> {
         CLEANUP_LOCK_PATH.with(|path| {
             assert!(
                 state::DaemonOwnership::acquire(&path.borrow()).is_err(),
@@ -6677,7 +6818,9 @@ mod tests {
             ));
         });
         match (program, args) {
-            ("iptables", ["-t", "nat", "-S", chain]) => Ok(format!("-N {chain}")),
+            ("iptables", ["-t", "nat", "-S", chain]) => Ok(format!(
+                "-N {chain}\n-A {chain} -m comment --comment rust_proxy:v1:recorded_targets -d 127.0.0.0/8 -j RETURN\n"
+            )),
             ("iptables", ["-t", "nat", "-D", "OUTPUT", "-j", _]) => {
                 if CLEANUP_JUMP_PRESENT.with(|present| present.replace(false)) {
                     Ok(String::new())
@@ -6689,8 +6832,14 @@ mod tests {
                     ))
                 }
             }
-            ("iptables", ["-t", "nat", "-F" | "-X", _]) => Ok(String::new()),
-            ("ipset", ["list", name]) => Ok(format!("Name: {name}")),
+            ("iptables-restore", ["--noflush", "--wait", "2"]) => {
+                let payload = payload.context("Missing cleanup transaction")?;
+                CLEANUP_PAYLOADS.with(|payloads| payloads.borrow_mut().push(payload.into()));
+                Ok(String::new())
+            }
+            ("ipset", ["list", name]) => Ok(format!(
+                "Name: {name}\nType: hash:net\nHeader: family inet\nMembers:\n"
+            )),
             ("ipset", ["destroy", _]) => {
                 if CLEANUP_FAIL_DESTROY.with(|fail| fail.get()) {
                     bail!("controlled ipset destruction failure");
@@ -6730,12 +6879,23 @@ mod tests {
 
         fixture.cleanup(Some(&requested))?;
 
-        for operation in ["-S", "-F", "-X"] {
-            assert!(cleanup_ran(
-                "iptables",
-                &["-t", "nat", operation, "RECORDED_CHAIN"]
-            ));
-        }
+        assert!(cleanup_ran(
+            "iptables",
+            &["-t", "nat", "-S", "RECORDED_CHAIN"]
+        ));
+        CLEANUP_PAYLOADS.with(|payloads| {
+            let payloads = payloads.borrow();
+            assert_eq!(payloads.len(), 2);
+            assert!(payloads[0].contains("-F RECORDED_CHAIN\n"));
+            assert!(payloads[0].contains("--comment rust_proxy:v1:recorded_targets"));
+            assert_eq!(
+                payloads[1],
+                "*nat\n-F RECORDED_CHAIN\n-X RECORDED_CHAIN\nCOMMIT\n"
+            );
+            assert!(payloads
+                .iter()
+                .all(|payload| !payload.contains("NEW_CHAIN") && !payload.contains("new_targets")));
+        });
         assert!(cleanup_ran(
             "iptables",
             &["-t", "nat", "-D", "OUTPUT", "-j", "RECORDED_CHAIN"]
@@ -6769,6 +6929,12 @@ mod tests {
         assert!(error
             .to_string()
             .contains("controlled ipset destruction failure"));
+        CLEANUP_PAYLOADS.with(|payloads| {
+            assert!(payloads
+                .borrow()
+                .iter()
+                .all(|payload| !payload.contains("-X ")));
+        });
         assert_eq!(std::fs::read(&fixture.receipt_path)?, original_receipt);
         assert_eq!(
             state::read_pidfile(&fixture.pid_path),
@@ -6843,6 +7009,7 @@ mod tests {
                 drop(DaemonResources {
                     ownership: Some(ownership),
                     firewall: Some(fixture.receipt.clone()),
+                    firewall_started: true,
                     receipt_path: fixture.receipt_path.clone(),
                     pid_path: fixture.pid_path.clone(),
                     pid_written: true,

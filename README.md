@@ -326,6 +326,14 @@ provider-feed requests, so those requests cannot be trapped by the old listener.
 sudo rust_proxy cleanup-stale
 ```
 
+Startup, refresh, and cleanup require a `rust_proxy` ownership marker on the
+configured NAT chain, bound to the configured IP set. They refuse an unmarked
+chain or an orphaned IP set instead of modifying another application's routing.
+The marker is retained after a partial teardown so `cleanup-stale` can retry.
+If an older version left unmarked rules, stop that version cleanly before
+upgrading; otherwise inspect those rules and resolve the name collision
+explicitly. `cleanup-stale` does not claim unmarked objects by name alone.
+
 ### `rust_proxy list`
 Show proxy stats table.
 

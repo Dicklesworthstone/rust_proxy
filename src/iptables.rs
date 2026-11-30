@@ -421,33 +421,290 @@ fn run_with_stdin(cmd: &str, args: &[&str], payload: &str) -> Result<String> {
     dispatch(cmd, args, Some(payload))
 }
 
-pub fn ensure_ipset(ipset_name: &str) -> Result<()> {
+fn create_ipset(ipset_name: &str) -> Result<()> {
     validate_ipset_name(ipset_name)?;
     run(
         "ipset",
-        &["create", ipset_name, "hash:net", "family", "inet", "-exist"],
+        &["create", ipset_name, "hash:net", "family", "inet"],
     )?;
     Ok(())
 }
 
-pub fn sync_ipset(ipset_name: &str, ips: &HashSet<String>) -> Result<()> {
+fn ownership_marker(ipset_name: &str) -> String {
+    format!("rust_proxy:v1:{ipset_name}")
+}
+
+fn ownership_rule(chain_name: &str, ipset_name: &str) -> String {
+    marker_rule(chain_name, &ownership_marker(ipset_name))
+}
+
+fn acquisition_marker(ipset_name: &str) -> String {
+    format!("rust_proxy:acquiring:v1:{ipset_name}")
+}
+
+fn marker_rule(chain_name: &str, marker: &str) -> String {
+    format!("-A {chain_name} -m comment --comment {marker} -d {LOOPBACK_EXCLUSION} -j RETURN")
+}
+
+fn read_chain_rules(chain_name: &str) -> Result<Option<String>> {
+    match run("iptables", &["-t", "nat", "-S", chain_name]) {
+        Ok(rules) => Ok(Some(rules)),
+        Err(error) if is_missing(&error, "iptables", false) => Ok(None),
+        Err(error) => Err(error.context("Could not inspect routing resource ownership")),
+    }
+}
+
+fn read_ipset(ipset_name: &str) -> Result<Option<String>> {
+    match run("ipset", &["list", ipset_name]) {
+        Ok(snapshot) => Ok(Some(snapshot)),
+        Err(error) if is_missing(&error, "ipset", false) => Ok(None),
+        Err(error) => Err(error.context("Could not inspect routing set ownership")),
+    }
+}
+
+fn has_unique_marker(chain_name: &str, marker: &str, rules: &str) -> bool {
+    let expected = marker_rule(chain_name, marker);
+    let canonical =
+        format!("-A {chain_name} -d {LOOPBACK_EXCLUSION} -m comment --comment {marker} -j RETURN");
+    // `iptables -S` quotes comment values even when they contain no spaces.
+    // Compare the complete rule, not an arbitrary occurrence of the marker in
+    // a comment attached to somebody else's rule.
+    let matches = rules
+        .lines()
+        .filter(|line| {
+            let tokens: Vec<_> = line
+                .split_whitespace()
+                .map(|token| token.trim_matches('"'))
+                .collect();
+            tokens.iter().copied().eq(expected.split_whitespace())
+                || tokens.iter().copied().eq(canonical.split_whitespace())
+        })
+        .count();
+    let marker_count = rules
+        .lines()
+        .filter(|line| {
+            line.split_whitespace()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|pair| {
+                    pair[0] == "--comment" && pair[1].trim_matches('"').starts_with("rust_proxy:")
+                })
+        })
+        .count();
+    matches == 1 && marker_count == 1
+}
+
+fn require_ownership_marker(chain_name: &str, ipset_name: &str, rules: &str) -> Result<()> {
+    anyhow::ensure!(
+        has_unique_marker(chain_name, &ownership_marker(ipset_name), rules),
+        "Refusing to modify unowned chain '{chain_name}' or its sets: no unique matching rust_proxy ownership marker for '{ipset_name}'. Stop an older daemon with the version that created its rules, or inspect and explicitly remove legacy/foreign resources before retrying"
+    );
+    Ok(())
+}
+
+fn require_owned_set_shape(ipset_name: &str, snapshot: &str) -> Result<()> {
+    let field = |name: &str| {
+        snapshot
+            .lines()
+            .find_map(|line| line.strip_prefix(name).map(str::trim))
+    };
+    anyhow::ensure!(
+        field("Name:") == Some(ipset_name)
+            && field("Type:") == Some("hash:net")
+            && field("Header:").is_some_and(|header| {
+                header
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .any(|pair| pair == ["family", "inet"])
+            }),
+        "Refusing to modify ipset '{ipset_name}': it does not match the owned hash:net IPv4 set type"
+    );
+    Ok(())
+}
+
+fn require_owned_chain(chain_name: &str, ipset_name: &str) -> Result<()> {
+    let rules = read_chain_rules(chain_name)?
+        .with_context(|| format!("Owned routing chain '{chain_name}' is missing"))?;
+    require_ownership_marker(chain_name, ipset_name, &rules)
+}
+
+/// Reserve a routing namespace before any target set or live OUTPUT rule is
+/// written. Names in configuration are not evidence of resource ownership.
+/// A marker binds this chain to its primary and temporary sets across crashes;
+/// an unmarked preexisting object is never silently adopted.
+pub fn prepare_owned_routing(chain_name: &str, ipset_name: &str) -> Result<()> {
+    let _deadline = OperationDeadline::within(COMMAND_TIMEOUT);
+    validate_chain_name(chain_name)?;
     validate_ipset_name(ipset_name)?;
     anyhow::ensure!(
         ipset_name.len() <= 27,
         "ipset_name exceeds 27 bytes; atomic swap reserves four bytes for its temporary name"
     );
-    // Atomically update the ipset by creating a temp set, swapping, and
-    // destroying the old one. This prevents a window where the set is empty
-    // (after flush) which would leak traffic.
+    let temporary_name = format!("{ipset_name}_tmp");
+    let chain = read_chain_rules(chain_name)?;
+    let primary = read_ipset(ipset_name)?;
+    let temporary = read_ipset(&temporary_name)?;
+    if let Some(rules) = chain {
+        require_ownership_marker(chain_name, ipset_name, &rules)?;
+        for (name, snapshot) in [
+            (ipset_name, primary.as_deref()),
+            (temporary_name.as_str(), temporary.as_deref()),
+        ] {
+            if let Some(snapshot) = snapshot {
+                require_owned_set_shape(name, snapshot)?;
+            }
+        }
+        anyhow::ensure!(
+            primary.is_some() && temporary.is_some(),
+            "Owned routing set '{ipset_name}' or '{temporary_name}' is missing. Run `rust_proxy cleanup-stale` to finish interrupted teardown before restarting; refusing to acquire a new set under an existing ownership marker"
+        );
+        return Ok(());
+    }
+    anyhow::ensure!(
+        primary.is_none() && temporary.is_none(),
+        "Refusing to adopt unowned ipset '{ipset_name}' or '{temporary_name}' without a matching rust_proxy chain marker. Inspect and explicitly remove legacy/foreign resources before retrying"
+    );
+
+    // Exclusive creation also rejects a name claimed between the probes and
+    // this command. Do not use -exist or a restore declaration to acquire it.
+    run("iptables", &["-t", "nat", "-N", chain_name])?;
+    // This pending marker identifies only the acquired chain. It cannot grant
+    // ownership of a set until exclusive creation of BOTH sets succeeds.
+    let marker = acquisition_marker(ipset_name);
+    let mark = run(
+        "iptables",
+        &[
+            "-t",
+            "nat",
+            "-A",
+            chain_name,
+            "-m",
+            "comment",
+            "--comment",
+            &marker,
+            "-d",
+            LOOPBACK_EXCLUSION,
+            "-j",
+            "RETURN",
+        ],
+    );
+    if let Err(error) = mark {
+        // -X succeeds only while the new chain is still empty. Never flush an
+        // unmarked chain after an ambiguous write failure.
+        return match run("iptables", &["-t", "nat", "-X", chain_name]) {
+            Ok(_) => Err(error.context("Failed recording routing resource ownership")),
+            Err(rollback) => Err(anyhow::anyhow!(
+                "Failed recording routing resource ownership: {error}; empty-chain rollback failed: {rollback}"
+            )),
+        };
+    }
+    if let Err(error) = create_ipset(ipset_name) {
+        // No successful set acquisition: in particular, an intervening foreign
+        // set collision must not be destroyed by startup rollback.
+        return match remove_acquired_chain(chain_name, ipset_name) {
+            Ok(()) => Err(error.context("Failed creating owned routing set")),
+            Err(rollback) => Err(anyhow::anyhow!(
+                "Failed creating owned routing set: {error}; owned-chain rollback failed: {rollback}"
+            )),
+        };
+    }
+    if let Err(error) = create_ipset(&temporary_name) {
+        return match rollback_acquired_routing(chain_name, ipset_name, &[ipset_name]) {
+            Ok(()) => Err(error.context("Failed creating owned temporary set")),
+            Err(rollback) => Err(anyhow::anyhow!(
+                "Failed creating owned temporary set: {error}; acquisition rollback failed: {rollback}"
+            )),
+        };
+    }
+    let payload = format!(
+        "*nat\n-F {chain_name}\n{}\nCOMMIT\n",
+        ownership_rule(chain_name, ipset_name)
+    );
+    if let Err(error) = run_with_stdin("iptables-restore", &["--noflush", "--wait", "2"], &payload)
+    {
+        // Both sets were successfully acquired by this call. An ambiguous
+        // final-marker outcome may leave either our pending or final marker;
+        // rollback recognizes both without adopting any preexisting set.
+        return match rollback_acquired_routing(chain_name, ipset_name, &[ipset_name, &temporary_name]) {
+            Ok(()) => Err(error.context("Failed publishing routing ownership")),
+            Err(rollback) => Err(anyhow::anyhow!(
+                "Failed publishing routing ownership: {error}; acquisition rollback failed: {rollback}"
+            )),
+        };
+    }
+    Ok(())
+}
+
+fn rollback_acquired_routing(
+    chain_name: &str,
+    ipset_name: &str,
+    acquired_sets: &[&str],
+) -> Result<()> {
+    let mut errors = Vec::new();
+    for name in acquired_sets {
+        if let Err(error) = run("ipset", &["destroy", name]) {
+            errors.push(format!(
+                "Failed rolling back acquired set '{name}': {error:#}"
+            ));
+        }
+    }
+    if !errors.is_empty() {
+        bail!("{}", errors.join("; "));
+    }
+    remove_acquired_chain(chain_name, ipset_name)
+}
+
+fn remove_acquired_chain(chain_name: &str, ipset_name: &str) -> Result<()> {
+    let rules = read_chain_rules(chain_name)?
+        .with_context(|| format!("Acquired routing chain '{chain_name}' is missing"))?;
+    anyhow::ensure!(
+        has_unique_marker(chain_name, &ownership_marker(ipset_name), &rules)
+            || has_unique_marker(chain_name, &acquisition_marker(ipset_name), &rules),
+        "Refusing rollback of chain '{chain_name}': acquisition ownership is no longer identifiable"
+    );
+    delete_chain_transaction(chain_name)
+}
+
+fn remove_owned_chain(chain_name: &str, ipset_name: &str) -> Result<()> {
+    require_owned_chain(chain_name, ipset_name)?;
+    delete_chain_transaction(chain_name)
+}
+
+fn delete_chain_transaction(chain_name: &str) -> Result<()> {
+    // A transaction keeps the marker intact if an unexpected reference makes
+    // deletion fail. A separate -F followed by a failed -X would lose it.
+    let payload = format!("*nat\n-F {chain_name}\n-X {chain_name}\nCOMMIT\n");
+    run_with_stdin("iptables-restore", &["--noflush", "--wait", "2"], &payload)?;
+    Ok(())
+}
+
+pub fn sync_ipset(chain_name: &str, ipset_name: &str, ips: &HashSet<String>) -> Result<()> {
+    validate_chain_name(chain_name)?;
+    validate_ipset_name(ipset_name)?;
+    anyhow::ensure!(
+        ipset_name.len() <= 27,
+        "ipset_name exceeds 27 bytes; atomic swap reserves four bytes for its temporary name"
+    );
+    // Fill our reserved scratch set and swap it atomically into the live name.
+    // Both sets remain owned throughout the daemon lifetime. A missing scratch
+    // set requires controlled startup recovery, never create-and-adopt here.
     //
     // Short-circuit: when the live set already holds exactly `ips`, skip all
-    // mutation work (one `ipset list` probe instead of thousands of forks).
+    // mutation work after checking the ownership marker and both reserved sets.
     // Mirrors the refresh-detection semantics of e510d8d: compare actual
     // entries, not just counts.
-    if let Ok(live) = current_ipset_members(ipset_name) {
-        if live == *ips {
-            return Ok(());
-        }
+    require_owned_chain(chain_name, ipset_name)?;
+    let snapshot = read_ipset(ipset_name)?
+        .with_context(|| format!("Owned target ipset '{ipset_name}' is missing"))?;
+    require_owned_set_shape(ipset_name, &snapshot)?;
+    let live = parse_ipset_members(&snapshot)?;
+    let temporary_name = format!("{ipset_name}_tmp");
+    let snapshot = read_ipset(&temporary_name)?
+        .with_context(|| format!("Owned temporary ipset '{temporary_name}' is missing"))?;
+    require_owned_set_shape(&temporary_name, &snapshot)?;
+    if live == *ips {
+        return Ok(());
     }
 
     // Entries are sorted lexicographically so the restore stream is
@@ -457,8 +714,7 @@ pub fn sync_ipset(ipset_name: &str, ips: &HashSet<String>) -> Result<()> {
     sorted.sort();
 
     // A single `ipset restore` batch replaces the previous one-process-per-
-    // entry population while preserving the create-tmp/populate/swap/destroy
-    // atomic pattern.
+    // entry population while preserving atomic live-set publication.
     run_with_stdin(
         "ipset",
         &["restore"],
@@ -468,27 +724,28 @@ pub fn sync_ipset(ipset_name: &str, ips: &HashSet<String>) -> Result<()> {
 }
 
 /// Render the `ipset restore` stdin script for the atomic
-/// create-tmp/populate/swap/destroy sequence. Lines use standard ipset
-/// restore syntax (`create`, `add`, `swap`, `destroy`); `-exist` keeps
-/// re-runs idempotent if a stale tmp set survived a crash.
+/// populate/swap sequence. The scratch set is exclusively acquired during
+/// startup and survives refreshes, so this batch never adopts an unknown set.
 fn build_restore_stream(ipset_name: &str, sorted_ips: &[&String]) -> String {
     let temp_name = format!("{}_tmp", ipset_name);
     let mut stream = String::with_capacity(96 + sorted_ips.len() * 32);
-    stream.push_str(&format!("create {temp_name} hash:net family inet -exist\n"));
     stream.push_str(&format!("flush {temp_name}\n"));
     for ip in sorted_ips {
         stream.push_str(&format!("add {temp_name} {ip} -exist\n"));
     }
     stream.push_str(&format!("swap {ipset_name} {temp_name}\n"));
-    stream.push_str(&format!("destroy {temp_name}\n"));
     stream
 }
 
 /// Read the live member list of `ipset_name` from the `Members:` section of
-/// `ipset list` (one CIDR per line). Fails if the set does not exist yet,
-/// which the caller treats as "no short-circuit possible".
+/// `ipset list` (one CIDR per line). Missing sets and malformed listings fail
+/// rather than falsely reporting an empty applied generation.
 fn current_ipset_members(ipset_name: &str) -> Result<HashSet<String>> {
     let out = dispatch("ipset", &["list", ipset_name], None)?;
+    parse_ipset_members(&out)
+}
+
+fn parse_ipset_members(out: &str) -> Result<HashSet<String>> {
     let mut members = HashSet::new();
     let mut in_members = false;
     for line in out.lines() {
@@ -500,6 +757,7 @@ fn current_ipset_members(ipset_name: &str) -> Result<HashSet<String>> {
             _ => {}
         }
     }
+    anyhow::ensure!(in_members, "ipset listing omitted its Members section");
     Ok(members)
 }
 
@@ -560,6 +818,7 @@ pub fn apply_rules(
 ) -> Result<()> {
     validate_chain_name(chain_name)?;
     validate_ipset_name(ipset_name)?;
+    require_owned_chain(chain_name, ipset_name)?;
     // Only remove the unconditional jumps this daemon installs. Qualified
     // jumps to the same chain may belong to another OUTPUT policy.
     let output = run("iptables", &["-t", "nat", "-S", "OUTPUT"])
@@ -593,6 +852,7 @@ pub fn replace_owned_chain(
 ) -> Result<()> {
     validate_chain_name(chain_name)?;
     validate_ipset_name(ipset_name)?;
+    require_owned_chain(chain_name, ipset_name)?;
     restore_chain(
         chain_name,
         ipset_name,
@@ -623,7 +883,8 @@ fn restore_chain(
         .collect::<Result<Vec<_>>>()?;
     excluded.sort();
     let mut payload = format!(
-        "*nat\n:{chain_name} - [0:0]\n-F {chain_name}\n-A {chain_name} -d {LOOPBACK_EXCLUSION} -j RETURN\n"
+        "*nat\n:{chain_name} - [0:0]\n-F {chain_name}\n{}\n",
+        ownership_rule(chain_name, ipset_name)
     );
     if let Some(SelfExemption::Mark(mark)) = self_exempt {
         payload.push_str(&format!(
@@ -646,7 +907,7 @@ fn restore_chain(
 }
 
 /// Reconcile a potentially failed batch's commit point against live members.
-/// An ipset restore may have completed swap before its final destroy failed.
+/// A restore can commit its swap before a command completion error is observed.
 pub fn ipset_members(ipset_name: &str) -> Result<HashSet<String>> {
     validate_ipset_name(ipset_name)?;
     current_ipset_members(ipset_name)
@@ -658,18 +919,45 @@ pub fn clear_rules(chain_name: &str, ipset_name: &str) -> Result<()> {
     let _deadline = OperationDeadline::within(COMMAND_TIMEOUT);
     validate_chain_name(chain_name)?;
     validate_ipset_name(ipset_name)?;
+    let chain = read_chain_rules(chain_name)?;
+    let temporary_name = format!("{ipset_name}_tmp");
+    let primary = read_ipset(ipset_name)?;
+    let temporary = if ipset_name.len() <= 27 {
+        read_ipset(&temporary_name)?
+    } else {
+        None
+    };
+    let Some(rules) = chain else {
+        anyhow::ensure!(
+            primary.is_none() && temporary.is_none(),
+            "Refusing to remove unowned ipsets without chain '{chain_name}' and its matching rust_proxy ownership marker; inspect legacy/foreign resources explicitly"
+        );
+        return Ok(());
+    };
+    require_ownership_marker(chain_name, ipset_name, &rules)?;
+    for (name, snapshot) in [
+        (ipset_name, primary.as_deref()),
+        (temporary_name.as_str(), temporary.as_deref()),
+    ] {
+        if let Some(snapshot) = snapshot {
+            require_owned_set_shape(name, snapshot)?;
+        }
+    }
     let mut errors = Vec::new();
     if let Err(err) = remove_output_jumps(chain_name) {
         errors.push(format!("{err:#}"));
     }
-    let temporary_name = format!("{ipset_name}_tmp");
-    let mut commands = vec![
-        ("iptables", vec!["-t", "nat", "-F", chain_name]),
-        ("iptables", vec!["-t", "nat", "-X", chain_name]),
-        ("ipset", vec!["destroy", ipset_name]),
-    ];
-    // A failed restore or interrupted swap may leave this owned scratch set.
-    // Older maximum-length primary names could never have a valid scratch name.
+    // Drop references to target sets while retaining their ownership proof.
+    // A failed set removal must remain safely retryable after process exit.
+    let payload = format!(
+        "*nat\n-F {chain_name}\n{}\nCOMMIT\n",
+        ownership_rule(chain_name, ipset_name)
+    );
+    if let Err(error) = run_with_stdin("iptables-restore", &["--noflush", "--wait", "2"], &payload)
+    {
+        errors.push(format!("Failed detaching owned routing sets: {error:#}"));
+    }
+    let mut commands = vec![("ipset", vec!["destroy", ipset_name])];
     if ipset_name.len() <= 27 {
         commands.push(("ipset", vec!["destroy", temporary_name.as_str()]));
     }
@@ -683,6 +971,8 @@ pub fn clear_rules(chain_name: &str, ipset_name: &str) -> Result<()> {
     if !errors.is_empty() {
         bail!("Firewall cleanup failed: {}", errors.join("; "));
     }
+    remove_owned_chain(chain_name, ipset_name)
+        .context("Firewall cleanup could not remove the owned chain")?;
     Ok(())
 }
 
@@ -819,6 +1109,17 @@ mod tests {
         args: &[&str],
         stdin_payload: Option<&str>,
     ) -> Result<String> {
+        // Ownership reads are synchronous controls, leaving the two delayed
+        // real helpers to exercise the aggregate mutation budget below.
+        if program == "iptables" && args == ["-t", "nat", "-S", "deadline_chain"] {
+            return Ok(ownership_rule("deadline_chain", "deadline_set"));
+        }
+        if program == "ipset" && args[0] == "list" {
+            return Ok(format!(
+                "Name: {}\nType: hash:net\nHeader: family inet\nMembers:\n",
+                args[1]
+            ));
+        }
         let log = DEADLINE_HELPER_LOG.with(|path| path.borrow().clone().unwrap());
         let invocation = format!("{program} {}", args.join(" "));
         let script = r#"
@@ -884,7 +1185,7 @@ sleep 60
         let launched = std::fs::read_to_string(&log).unwrap();
         assert_eq!(
             launched,
-            "iptables -t nat -D OUTPUT -j deadline_chain\niptables -t nat -F deadline_chain\n",
+            "iptables -t nat -D OUTPUT -j deadline_chain\niptables-restore --noflush --wait 2\n",
             "the first probe spends part of the budget; later removals must not launch"
         );
 
@@ -1139,6 +1440,7 @@ wait
     thread_local! {
         static CALLS: RefCell<Vec<Call>> = const { RefCell::new(Vec::new()) };
         static LIVE_STDOUT: RefCell<Option<String>> = const { RefCell::new(None) };
+        static CAPTURED_OWNER: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
         static DUPLICATE_JUMPS: Cell<usize> = const { Cell::new(0) };
     }
 
@@ -1162,14 +1464,46 @@ wait
             }
             .into());
         }
+        if program == "iptables" && args.len() == 4 && args[..3] == ["-t", "nat", "-S"] {
+            if let Some((chain, ipset)) = CAPTURED_OWNER.with(|owner| owner.borrow().clone()) {
+                if args[3] == chain {
+                    return Ok(ownership_rule(&chain, &ipset));
+                }
+            }
+        }
+        if program == "ipset" && args[0] == "list" && LIVE_STDOUT.with(|out| out.borrow().is_none())
+        {
+            return Ok(format!(
+                "Name: {}\nType: hash:net\nHeader: family inet\nMembers:\n",
+                args[1]
+            ));
+        }
+        if program == "ipset" && args[0] == "list" && args[1].ends_with("_tmp") {
+            return Ok(format!(
+                "Name: {}\nType: hash:net\nHeader: family inet\nMembers:\n",
+                args[1]
+            ));
+        }
         Ok(LIVE_STDOUT
             .with(|out| out.borrow().clone())
             .unwrap_or_default())
     }
 
     fn install_capturing_spawn(live_stdout: Option<&str>) {
+        CALLS.with(|calls| calls.borrow_mut().clear());
+        CAPTURED_OWNER.with(|owner| *owner.borrow_mut() = None);
         LIVE_STDOUT.with(|out| *out.borrow_mut() = live_stdout.map(str::to_string));
         SPAWN.with(|spawn| spawn.set(capturing_spawn));
+    }
+
+    fn install_owned_capture(chain: &str, ipset: &str) {
+        install_capturing_spawn(None);
+        CAPTURED_OWNER.with(|owner| *owner.borrow_mut() = Some((chain.into(), ipset.into())));
+    }
+
+    fn install_sync_capture(ipset: &str, snapshot: &str) {
+        install_owned_capture("SYNC_CHAIN", ipset);
+        LIVE_STDOUT.with(|out| *out.borrow_mut() = Some(snapshot.to_string()));
     }
 
     fn calls() -> Vec<Call> {
@@ -1182,75 +1516,83 @@ wait
 
     #[test]
     fn sync_batches_all_adds_into_a_single_restore_spawn() {
-        install_capturing_spawn(Some("Name: t\nType: hash:net\nMembers:\n203.0.113.0/24\n"));
+        install_sync_capture(
+            "t",
+            "Name: t\nType: hash:net\nHeader: family inet\nMembers:\n203.0.113.0/24\n",
+        );
         let ips = set_of(&["8.8.8.8/32", "1.1.1.0/24", "2.2.2.0/24"]);
-        sync_ipset("t", &ips).unwrap();
+        sync_ipset("SYNC_CHAIN", "t", &ips).unwrap();
 
         let calls = calls();
         assert_eq!(
             calls.len(),
-            2,
-            "expected one `ipset list` probe plus ONE `ipset restore` batch carrying all adds"
+            4,
+            "expected ownership and set probes plus ONE `ipset restore` batch carrying all adds"
         );
-        assert_eq!(calls[0].0, "ipset");
-        assert_eq!(calls[0].1, vec!["list", "t"]);
+        assert_eq!(calls[0].0, "iptables");
+        assert_eq!(calls[0].1, vec!["-t", "nat", "-S", "SYNC_CHAIN"]);
         assert_eq!(calls[0].2, None);
-
         assert_eq!(calls[1].0, "ipset");
-        assert_eq!(calls[1].1, vec!["restore"]);
-        let stdin: &str = calls[1]
+        assert_eq!(calls[1].1, vec!["list", "t"]);
+        assert_eq!(calls[2].1, vec!["list", "t_tmp"]);
+
+        assert_eq!(calls[3].0, "ipset");
+        assert_eq!(calls[3].1, vec!["restore"]);
+        let stdin: &str = calls[3]
             .2
             .as_deref()
             .expect("restore must carry stdin payload");
         assert_eq!(
             stdin,
-            "create t_tmp hash:net family inet -exist\n\
-             flush t_tmp\n\
+            "flush t_tmp\n\
              add t_tmp 1.1.1.0/24 -exist\n\
              add t_tmp 2.2.2.0/24 -exist\n\
              add t_tmp 8.8.8.8/32 -exist\n\
-             swap t t_tmp\n\
-             destroy t_tmp\n"
+             swap t t_tmp\n"
         );
     }
 
     #[test]
     fn sync_with_no_entries_swaps_via_a_single_add_free_batch() {
-        install_capturing_spawn(Some("Name: t\nMembers:\n203.0.113.0/24\n"));
-        sync_ipset("t", &HashSet::new()).unwrap();
+        install_sync_capture(
+            "t",
+            "Name: t\nType: hash:net\nHeader: family inet\nMembers:\n203.0.113.0/24\n",
+        );
+        sync_ipset("SYNC_CHAIN", "t", &HashSet::new()).unwrap();
 
         let calls = calls();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[1].0, "ipset");
-        assert_eq!(calls[1].1, vec!["restore"]);
-        let stdin: &str = calls[1].2.as_deref().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[3].0, "ipset");
+        assert_eq!(calls[3].1, vec!["restore"]);
+        let stdin: &str = calls[3].2.as_deref().unwrap();
         assert_eq!(
             stdin,
-            "create t_tmp hash:net family inet -exist\n\
-             flush t_tmp\n\
-             swap t t_tmp\n\
-             destroy t_tmp\n"
+            "flush t_tmp\n\
+             swap t t_tmp\n"
         );
     }
 
     #[test]
     fn sync_short_circuits_when_live_content_is_unchanged() {
-        install_capturing_spawn(Some("Name: t\nMembers:\n1.1.1.0/24\n2.2.2.0/24\n"));
+        install_sync_capture(
+            "t",
+            "Name: t\nType: hash:net\nHeader: family inet\nMembers:\n1.1.1.0/24\n2.2.2.0/24\n",
+        );
         let ips = set_of(&["2.2.2.0/24", "1.1.1.0/24"]);
-        sync_ipset("t", &ips).unwrap();
+        sync_ipset("SYNC_CHAIN", "t", &ips).unwrap();
 
         let calls = calls();
         assert_eq!(
             calls.len(),
-            1,
+            3,
             "unchanged content must skip all mutation work"
         );
-        assert_eq!(calls[0].1, vec!["list", "t"]);
+        assert_eq!(calls[1].1, vec!["list", "t"]);
     }
 
     #[test]
     fn apply_rules_emits_pinned_rule_text_including_mark_return() {
-        install_capturing_spawn(None);
+        install_owned_capture("RUST_PROXY_CHAIN", "rust_proxy_set");
         let dests = set_of(&["10.0.0.1"]);
         apply_rules(
             "RUST_PROXY_CHAIN",
@@ -1262,16 +1604,17 @@ wait
         .unwrap();
 
         let calls = calls();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 3);
         assert_eq!(calls[0].0, "iptables");
-        assert_eq!(calls[0].1, ["-t", "nat", "-S", "OUTPUT"]);
-        assert_eq!(calls[1].0, "iptables-restore");
-        assert_eq!(calls[1].1, ["--noflush", "--wait", "2"]);
+        assert_eq!(calls[0].1, ["-t", "nat", "-S", "RUST_PROXY_CHAIN"]);
+        assert_eq!(calls[1].1, ["-t", "nat", "-S", "OUTPUT"]);
+        assert_eq!(calls[2].0, "iptables-restore");
+        assert_eq!(calls[2].1, ["--noflush", "--wait", "2"]);
         assert_eq!(
-            calls[1].2.as_deref().unwrap(),
+            calls[2].2.as_deref().unwrap(),
             format!(
                 "*nat\n:RUST_PROXY_CHAIN - [0:0]\n-F RUST_PROXY_CHAIN\n\
-             -A RUST_PROXY_CHAIN -d 127.0.0.0/8 -j RETURN\n\
+             -A RUST_PROXY_CHAIN -m comment --comment rust_proxy:v1:rust_proxy_set -d 127.0.0.0/8 -j RETURN\n\
              -A RUST_PROXY_CHAIN -m mark --mark {DIRECT_BYPASS_MARK} -j RETURN\n\
              -A RUST_PROXY_CHAIN -p tcp -d 10.0.0.1 -j RETURN\n\
              -A RUST_PROXY_CHAIN -p tcp -m set --match-set rust_proxy_set dst -j REDIRECT --to-ports 9090\n\
@@ -1282,12 +1625,12 @@ wait
 
     #[test]
     fn apply_rules_without_exemption_omits_both_owner_and_mark_rules() {
-        install_capturing_spawn(None);
+        install_owned_capture("C", "S");
         let dests = set_of(&[]);
         apply_rules("C", "S", 80, None, &dests).unwrap();
 
         let calls = calls();
-        let rules = calls[1].2.as_deref().unwrap();
+        let rules = calls[2].2.as_deref().unwrap();
         assert!(!rules.contains("owner"));
         assert!(!rules.contains("mark"));
     }
@@ -1328,7 +1671,7 @@ wait
 
     #[test]
     fn clear_rules_removes_jump_flushes_chain_and_destroys_ipset() {
-        install_capturing_spawn(None);
+        install_owned_capture("RUST_PROXY_CHAIN", "rust_proxy_set");
         clear_rules("RUST_PROXY_CHAIN", "rust_proxy_set").unwrap();
 
         let got: Vec<(String, Vec<String>)> = calls()
@@ -1341,19 +1684,32 @@ wait
             vec![
                 (
                     "iptables".into(),
+                    v(&["-t", "nat", "-S", "RUST_PROXY_CHAIN"]),
+                ),
+                ("ipset".into(), v(&["list", "rust_proxy_set"])),
+                ("ipset".into(), v(&["list", "rust_proxy_set_tmp"])),
+                (
+                    "iptables".into(),
                     v(&["-t", "nat", "-D", "OUTPUT", "-j", "RUST_PROXY_CHAIN"]),
                 ),
-                (
-                    "iptables".into(),
-                    v(&["-t", "nat", "-F", "RUST_PROXY_CHAIN"]),
-                ),
-                (
-                    "iptables".into(),
-                    v(&["-t", "nat", "-X", "RUST_PROXY_CHAIN"]),
-                ),
+                ("iptables-restore".into(), v(&["--noflush", "--wait", "2"]),),
                 ("ipset".into(), v(&["destroy", "rust_proxy_set"])),
                 ("ipset".into(), v(&["destroy", "rust_proxy_set_tmp"])),
+                (
+                    "iptables".into(),
+                    v(&["-t", "nat", "-S", "RUST_PROXY_CHAIN"]),
+                ),
+                ("iptables-restore".into(), v(&["--noflush", "--wait", "2"]),),
             ]
+        );
+        let recorded = calls();
+        assert_eq!(
+            recorded[4].2.as_deref(),
+            Some("*nat\n-F RUST_PROXY_CHAIN\n-A RUST_PROXY_CHAIN -m comment --comment rust_proxy:v1:rust_proxy_set -d 127.0.0.0/8 -j RETURN\nCOMMIT\n")
+        );
+        assert_eq!(
+            recorded[8].2.as_deref(),
+            Some("*nat\n-F RUST_PROXY_CHAIN\n-X RUST_PROXY_CHAIN\nCOMMIT\n")
         );
     }
 
@@ -1431,15 +1787,16 @@ wait
             assert!(apply_rules(name, "safe_targets", 12345, None, &HashSet::new()).is_err());
             assert!(clear_rules(name, "safe_targets").is_err());
         }
-        assert!(sync_ipset(&"x".repeat(28), &HashSet::new()).is_err());
+        assert!(sync_ipset("SYNC_CHAIN", &"x".repeat(28), &HashSet::new()).is_err());
         assert!(
             calls().is_empty(),
             "invalid names must fail before any command runs"
         );
         let maximum = "x".repeat(27);
         assert_eq!(format!("{maximum}_tmp").len(), 31);
-        sync_ipset(&maximum, &set_of(&["198.51.100.1"])).unwrap();
-        assert_eq!(calls().len(), 2);
+        install_owned_capture("SYNC_CHAIN", &maximum);
+        sync_ipset("SYNC_CHAIN", &maximum, &set_of(&["198.51.100.1"])).unwrap();
+        assert_eq!(calls().len(), 4);
         assert!(
             validate_ipset_name(&"x".repeat(31)).is_ok(),
             "existing maximum-length sets remain cleanable"
@@ -1462,7 +1819,9 @@ wait
                     "-A OUTPUT -j RP\n".repeat(DUPLICATE_JUMPS.with(Cell::get))
                 ));
             }
-            if program == "iptables-restore" {
+            if program == "iptables-restore"
+                && payload.is_some_and(|commands| commands.contains("-I OUTPUT"))
+            {
                 let commands = payload.unwrap();
                 assert_eq!(commands.matches("-D OUTPUT -j RP\n").count(), 3);
                 assert!(commands.ends_with("-I OUTPUT 1 -j RP\nCOMMIT\n"));
@@ -1472,7 +1831,7 @@ wait
             }
             capturing_spawn(program, args, payload)
         }
-        install_capturing_spawn(None);
+        install_owned_capture("RP", "rp_targets");
         DUPLICATE_JUMPS.with(|count| count.set(3));
         with_test_spawn(duplicate_spawn, || {
             apply_rules("RP", "rp_targets", 12345, None, &HashSet::new()).unwrap();
@@ -1486,6 +1845,9 @@ wait
     fn startup_refuses_unknown_jump_inventory_and_reports_rejected_restore() {
         with_test_spawn(
             |program, args, _| {
+                if program == "iptables" && args == ["-t", "nat", "-S", "RP"] {
+                    return Ok(ownership_rule("RP", "targets"));
+                }
                 assert_eq!(
                     (program, args),
                     ("iptables", ["-t", "nat", "-S", "OUTPUT"].as_slice())
@@ -1496,6 +1858,9 @@ wait
         );
         with_test_spawn(
             |program, args, payload| match program {
+                "iptables" if args == ["-t", "nat", "-S", "RP"] => {
+                    Ok(ownership_rule("RP", "targets"))
+                }
                 "iptables" if args == ["-t", "nat", "-S", "OUTPUT"] => Ok(String::new()),
                 "iptables-restore" => {
                     assert!(payload.unwrap().ends_with("-I OUTPUT 1 -j RP\nCOMMIT\n"));
@@ -1508,5 +1873,299 @@ wait
                 assert!(err.to_string().contains("restore rejected"));
             },
         );
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct FirewallModel {
+        chains: std::collections::HashMap<String, Vec<String>>,
+        sets: std::collections::HashMap<String, HashSet<String>>,
+        fault: Option<&'static str>,
+        mutations: Vec<String>,
+    }
+
+    thread_local! {
+        static FIREWALL_MODEL: RefCell<FirewallModel> = RefCell::new(FirewallModel::default());
+    }
+
+    fn missing_object(program: &str) -> anyhow::Error {
+        CommandFailure {
+            program: program.into(),
+            code: Some(1),
+            stderr: if program == "ipset" {
+                "The set with the given name does not exist".into()
+            } else {
+                "No chain/target/match by that name".into()
+            },
+        }
+        .into()
+    }
+
+    fn model_spawn(program: &str, args: &[&str], payload: Option<&str>) -> Result<String> {
+        FIREWALL_MODEL.with(|slot| {
+            let mut model = slot.borrow_mut();
+            if program == "iptables" && args[..3] == ["-t", "nat", "-S"] {
+                return model.chains.get(args[3]).map(|rules| {
+                    format!("-N {}\n{}", args[3], rules.join("\n"))
+                }).ok_or_else(|| missing_object(program));
+            }
+            if program == "ipset" && args[0] == "list" {
+                return model.sets.get(args[1]).map(|members| {
+                    let mut members: Vec<_> = members.iter().cloned().collect();
+                    members.sort();
+                    format!("Name: {}\nType: hash:net\nHeader: family inet hashsize 1024 maxelem 65536\nMembers:\n{}", args[1], members.join("\n"))
+                }).ok_or_else(|| missing_object(program));
+            }
+            model.mutations.push(format!("{program} {}", args.join(" ")));
+            match program {
+                "iptables" => match args[2] {
+                    "-N" => {
+                        anyhow::ensure!(model.fault != Some("new-chain"), "injected chain acquisition failure");
+                        anyhow::ensure!(!model.chains.contains_key(args[3]), "chain already exists");
+                        model.chains.insert(args[3].into(), Vec::new());
+                    }
+                    "-A" => {
+                        anyhow::ensure!(model.fault != Some("pending"), "injected pending-marker failure");
+                        model.chains.get_mut(args[3]).context("missing chain")?.push(args[2..].join(" "));
+                    }
+                    "-X" => {
+                        anyhow::ensure!(model.chains.get(args[3]).is_some_and(Vec::is_empty), "chain is not empty");
+                        model.chains.remove(args[3]);
+                    }
+                    "-D" => return Err(missing_object(program)),
+                    _ => bail!("unexpected model iptables command: {args:?}"),
+                },
+                "ipset" => match args[0] {
+                    "create" => {
+                        let step = if args[1].ends_with("_tmp") { "temporary" } else { "primary" };
+                        if model.fault == Some(if step == "temporary" { "temporary-collision" } else { "primary-collision" }) {
+                            model.sets.insert(args[1].into(), set_of(&["203.0.113.77"]));
+                        }
+                        anyhow::ensure!(model.fault != Some(step), "injected {step} acquisition failure");
+                        anyhow::ensure!(!model.sets.contains_key(args[1]), "set already exists");
+                        assert!(!args.contains(&"-exist"), "acquisition must be exclusive");
+                        model.sets.insert(args[1].into(), HashSet::new());
+                    }
+                    "destroy" => {
+                        anyhow::ensure!(model.fault != Some("destroy-primary") || args[1].ends_with("_tmp"), "injected set removal failure");
+                        if model.sets.remove(args[1]).is_none() {
+                            return Err(missing_object(program));
+                        }
+                    }
+                    "restore" => {
+                        for line in payload.context("missing restore payload")?.lines() {
+                            let words: Vec<_> = line.split_whitespace().collect();
+                            match words[0] {
+                                "flush" => model.sets.get_mut(words[1]).context("missing scratch set")?.clear(),
+                                "add" => { model.sets.get_mut(words[1]).context("missing scratch set")?.insert(words[2].into()); }
+                                "swap" => {
+                                    let left = model.sets.remove(words[1]).context("missing primary set")?;
+                                    let right = model.sets.remove(words[2]).context("missing scratch set")?;
+                                    model.sets.insert(words[1].into(), right);
+                                    model.sets.insert(words[2].into(), left);
+                                }
+                                _ => bail!("refresh must not create or destroy a reserved set: {line}"),
+                            }
+                        }
+                    }
+                    _ => bail!("unexpected model ipset command: {args:?}"),
+                },
+                "iptables-restore" => {
+                    let payload = payload.context("missing table transaction")?;
+                    let publishing = model.chains.get("OWNED").is_some_and(|rules| rules.iter().any(|rule| rule.contains("rust_proxy:acquiring:")))
+                        && payload.contains("rust_proxy:v1:");
+                    anyhow::ensure!(!publishing || model.fault != Some("final"), "injected final-marker rejection");
+                    let mut next = model.chains.clone();
+                    for line in payload.lines() {
+                        let words: Vec<_> = line.split_whitespace().collect();
+                        match words[0] {
+                            "*nat" | "COMMIT" => {},
+                            "-F" => next.get_mut(words[1]).context("missing chain")?.clear(),
+                            "-A" => next.get_mut(words[1]).context("missing chain")?.push(line.into()),
+                            "-X" => { next.remove(words[1]).context("missing chain")?; },
+                            _ => bail!("unexpected model table transaction: {line}"),
+                        }
+                    }
+                    model.chains = next;
+                    anyhow::ensure!(!publishing || model.fault != Some("final-after-commit"), "injected ambiguous committed marker");
+                }
+                _ => bail!("unexpected model executable: {program}"),
+            }
+            Ok(String::new())
+        })
+    }
+
+    fn model_fixture() -> FirewallModel {
+        FirewallModel {
+            chains: std::collections::HashMap::from([(
+                "FOREIGN".into(),
+                vec!["-A FOREIGN -j RETURN".into()],
+            )]),
+            sets: std::collections::HashMap::from([(
+                "foreign_set".into(),
+                set_of(&["198.51.100.42"]),
+            )]),
+            ..FirewallModel::default()
+        }
+    }
+
+    #[test]
+    fn ownership_refuses_unmarked_chain_primary_and_temporary_collisions() {
+        for collision in ["chain", "primary", "temporary"] {
+            let mut fixture = model_fixture();
+            match collision {
+                "chain" => {
+                    fixture
+                        .chains
+                        .insert("OWNED".into(), vec!["-A OWNED -j RETURN".into()]);
+                }
+                "primary" => {
+                    fixture
+                        .sets
+                        .insert("owned_targets".into(), set_of(&["192.0.2.1"]));
+                }
+                _ => {
+                    fixture
+                        .sets
+                        .insert("owned_targets_tmp".into(), set_of(&["192.0.2.2"]));
+                }
+            }
+            FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
+            with_test_spawn(model_spawn, || {
+                assert!(prepare_owned_routing("OWNED", "owned_targets").is_err());
+                assert!(clear_rules("OWNED", "owned_targets").is_err());
+                assert!(
+                    apply_rules("OWNED", "owned_targets", 12345, None, &HashSet::new()).is_err()
+                );
+                assert!(replace_owned_chain(
+                    "OWNED",
+                    "owned_targets",
+                    12345,
+                    None,
+                    &HashSet::new()
+                )
+                .is_err());
+                assert!(sync_ipset("OWNED", "owned_targets", &set_of(&["192.0.2.3"])).is_err());
+            });
+            FIREWALL_MODEL.with(|model| {
+                assert_eq!(
+                    *model.borrow(),
+                    fixture,
+                    "collision {collision} mutated resources"
+                )
+            });
+        }
+    }
+
+    #[test]
+    fn ownership_requires_a_unique_matching_complete_rule() {
+        let canonical = "-A OWNED -d 127.0.0.0/8 -m comment --comment \"rust_proxy:v1:owned_targets\" -j RETURN";
+        assert!(require_ownership_marker("OWNED", "owned_targets", canonical).is_ok());
+        for rules in [
+            "-A OWNED -d 127.0.0.0/8 -m comment --comment rust_proxy:v1:other_targets -j RETURN".to_string(),
+            "-A OWNED -d 127.0.0.0/8 -m comment --comment rust_proxy:acquiring:v1:owned_targets -j RETURN".to_string(),
+            "-A OWNED -m comment --comment rust_proxy:v1:owned_targets -j ACCEPT".to_string(),
+            format!("{canonical}\n{canonical}"),
+        ] {
+            assert!(require_ownership_marker("OWNED", "owned_targets", &rules).is_err(), "accepted {rules}");
+        }
+    }
+
+    #[test]
+    fn acquisition_rolls_back_only_confirmed_objects_at_each_failure() {
+        for fault in [
+            "new-chain",
+            "pending",
+            "primary",
+            "temporary",
+            "final",
+            "final-after-commit",
+            "primary-collision",
+            "temporary-collision",
+        ] {
+            let mut fixture = model_fixture();
+            fixture.fault = Some(fault);
+            FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
+            with_test_spawn(model_spawn, || {
+                assert!(prepare_owned_routing("OWNED", "owned_targets").is_err())
+            });
+            FIREWALL_MODEL.with(|model| {
+                let model = model.borrow();
+                assert_eq!(
+                    model.chains, fixture.chains,
+                    "failed {fault} left a claimed chain"
+                );
+                let mut expected_sets = fixture.sets;
+                if fault.ends_with("-collision") {
+                    let name = if fault.starts_with("primary") {
+                        "owned_targets"
+                    } else {
+                        "owned_targets_tmp"
+                    };
+                    expected_sets.insert(name.into(), set_of(&["203.0.113.77"]));
+                }
+                assert_eq!(
+                    model.sets, expected_sets,
+                    "failed {fault} altered foreign data or leaked an acquired set"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn owned_refresh_retains_scratch_and_failed_cleanup_can_be_retried() -> Result<()> {
+        FIREWALL_MODEL.with(|model| *model.borrow_mut() = model_fixture());
+        with_test_spawn(model_spawn, || -> Result<()> {
+            prepare_owned_routing("OWNED", "owned_targets")?;
+            FIREWALL_MODEL.with(|model| model.borrow_mut().mutations.clear());
+            prepare_owned_routing("OWNED", "owned_targets")?;
+            FIREWALL_MODEL.with(|model| {
+                assert!(
+                    model.borrow().mutations.is_empty(),
+                    "crash recovery must reuse confirmed ownership"
+                )
+            });
+            sync_ipset("OWNED", "owned_targets", &set_of(&["192.0.2.1"]))?;
+            sync_ipset("OWNED", "owned_targets", &set_of(&["192.0.2.2"]))?;
+            FIREWALL_MODEL.with(|model| {
+                let mut model = model.borrow_mut();
+                assert_eq!(model.sets["owned_targets"], set_of(&["192.0.2.2"]));
+                assert_eq!(model.sets["owned_targets_tmp"], set_of(&["192.0.2.1"]));
+                model.fault = Some("destroy-primary");
+            });
+            assert!(clear_rules("OWNED", "owned_targets").is_err());
+            FIREWALL_MODEL.with(|model| {
+                let mut model = model.borrow_mut();
+                assert!(model.chains["OWNED"]
+                    .iter()
+                    .any(|rule| rule.contains("rust_proxy:v1:owned_targets")));
+                assert!(model.sets.contains_key("owned_targets"));
+                assert!(!model.sets.contains_key("owned_targets_tmp"));
+                model.fault = None;
+                model.mutations.clear();
+            });
+            assert!(
+                prepare_owned_routing("OWNED", "owned_targets").is_err(),
+                "missing sets cannot be reacquired under an existing final marker"
+            );
+            assert!(
+                sync_ipset("OWNED", "owned_targets", &set_of(&["192.0.2.2"])).is_err(),
+                "unchanged live members cannot hide lost scratch ownership"
+            );
+            assert!(sync_ipset("OWNED", "owned_targets", &set_of(&["192.0.2.3"])).is_err());
+            FIREWALL_MODEL.with(|model| assert!(model.borrow().mutations.is_empty()));
+            clear_rules("OWNED", "owned_targets")?;
+            FIREWALL_MODEL.with(|model| model.borrow_mut().mutations.clear());
+            clear_rules("OWNED", "owned_targets")?;
+            FIREWALL_MODEL.with(|model| {
+                let model = model.borrow();
+                assert!(
+                    model.mutations.is_empty(),
+                    "confirmed absence must be idempotent"
+                );
+                assert_eq!(model.chains, model_fixture().chains);
+                assert_eq!(model.sets, model_fixture().sets);
+            });
+            Ok(())
+        })
     }
 }
