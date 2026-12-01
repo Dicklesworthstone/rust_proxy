@@ -5240,12 +5240,11 @@ async fn run_daemon() -> Result<()> {
             (None, None)
         };
 
-        iptables::apply_rules(
-            &config.settings.chain_name,
-            &config.settings.ipset_name,
-            config.settings.listen_port,
-            self_exempt,
+        install_verified_startup_rules(
+            &config,
+            &target_inventory.entries(),
             &upstream_excludes,
+            self_exempt,
         )?;
         runtime_state.set_firewall_context(true, bypass_mark).await;
         proxy::set_daemon_firewall_context(bypass_mark, &upstream_excludes)?;
@@ -5843,6 +5842,27 @@ fn verify_owned_routing_generation(
     Ok(())
 }
 
+/// The listener is already bound. Before enabling marked sockets or reporting
+/// readiness, read back the initial NAT chain, OUTPUT link and owned sets under
+/// the same publication lock as installation. Startup failure unwinds through
+/// DaemonResources, which retains recovery evidence if teardown fails.
+fn install_verified_startup_rules(
+    config: &AppConfig,
+    target_entries: &HashSet<String>,
+    upstream_exclusions: &HashSet<String>,
+    self_exempt: Option<iptables::SelfExemption>,
+) -> Result<()> {
+    iptables::apply_rules(
+        &config.settings.chain_name,
+        &config.settings.ipset_name,
+        config.settings.listen_port,
+        self_exempt,
+        upstream_exclusions,
+    )?;
+    verify_owned_routing_generation(config, target_entries, upstream_exclusions, self_exempt)
+        .context("Initial firewall generation failed verification before daemon readiness")
+}
+
 fn commit_owned_routing_generation(
     config: &AppConfig,
     targets: &mut RouteInventory,
@@ -6139,6 +6159,7 @@ mod tests {
         post_swap_error: bool,
         unreadable: bool,
         set_restores: usize,
+        drift_after_chain: Option<RoutingDrift>,
         drift_after_swap: Option<RoutingDrift>,
         drift_after_rejection: Option<RoutingDrift>,
     }
@@ -6213,6 +6234,9 @@ mod tests {
                     }
                     Ok(String::new())
                 }
+                ("iptables", "-t") if args == ["-t", "nat", "-S", "OUTPUT"] => {
+                    Ok("-P OUTPUT ACCEPT".into())
+                }
                 ("iptables-restore", "--noflush") => {
                     assert_eq!(args, ["--noflush", "--wait", "2"]);
                     backend.chains.push(stdin.unwrap().into());
@@ -6223,6 +6247,9 @@ mod tests {
                         "-N OWNER_CHAIN\n{}\n",
                         stdin.unwrap().lines().filter(|line| line.starts_with("-A ")).collect::<Vec<_>>().join("\n")
                     );
+                    if let Some(fault) = backend.drift_after_chain.take() {
+                        backend.drift(fault);
+                    }
                     if backend.post_chain_error == backend.chains.len() {
                         bail!("controlled NAT error after COMMIT");
                     }
@@ -6325,6 +6352,42 @@ mod tests {
                 Ok(route_set(&["192.0.2.2"])),
             )],
         )
+    }
+
+    #[test]
+    fn startup_requires_complete_firewall_readback_after_successful_install() {
+        for fault in [
+            None,
+            Some(RoutingDrift::Output),
+            Some(RoutingDrift::Redirect),
+            Some(RoutingDrift::Mark),
+            Some(RoutingDrift::ExtraRule),
+            Some(RoutingDrift::Exclusions),
+            Some(RoutingDrift::Members),
+            Some(RoutingDrift::TemporarySet),
+        ] {
+            let (config, targets, upstreams) = owner_fixture();
+            ROUTING_BACKEND.with(|backend| backend.borrow_mut().drift_after_chain = fault);
+            let result = iptables::with_test_spawn(routing_backend, || {
+                install_verified_startup_rules(
+                    &config,
+                    &targets.entries(),
+                    &upstreams.entries(),
+                    Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+                )
+            });
+            ROUTING_BACKEND.with(|backend| {
+                let backend = backend.borrow();
+                assert_eq!(backend.chains.len(), 1);
+                assert!(backend.chains[0].contains("-I OUTPUT 1 -j OWNER_CHAIN"));
+            });
+            if fault.is_some() {
+                let error = result.unwrap_err();
+                assert!(error.is::<RoutingCommitFatal>(), "{fault:?}: {error:#}");
+            } else {
+                result.unwrap();
+            }
+        }
     }
 
     #[test]
