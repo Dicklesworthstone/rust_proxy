@@ -791,6 +791,19 @@ async fn handle_connection_with_load_balancing(
     relay_tunnel(client, upstream_socket, &trailer, &proxy_id, traffic).await
 }
 
+/// Reserve half of the remaining establishment deadline for later candidates.
+/// Treat fallbacks as one reserve: adding standby proxies must not shorten a
+/// usable primary's CONNECT window. Fast failures spend only elapsed time, and
+/// the final candidate may use the entire remaining budget.
+fn candidate_attempt_budget(deadline: tokio::time::Instant, has_alternatives: bool) -> Duration {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if has_alternatives {
+        remaining / 2
+    } else {
+        remaining
+    }
+}
+
 /// Establish a tunnel before consuming or relaying any application bytes.
 /// A selected endpoint can fail between health probes; retry only eligible
 /// alternatives from this connection's captured configuration/health generation.
@@ -839,13 +852,7 @@ async fn connect_selected_with_failover(
                 .iter()
                 .find(|proxy| proxy.id == selected_id)
                 .ok_or_else(|| anyhow!("Selected proxy '{}' not found in config", selected_id))?;
-            // Reserve a fair share of the remaining total budget for each
-            // eligible endpoint. A silent primary cannot consume the entire
-            // deadline while another endpoint could still carry this request.
-            let attempts_left =
-                u32::try_from(remaining.len().saturating_add(1)).unwrap_or(u32::MAX);
-            let attempt_budget =
-                deadline.saturating_duration_since(tokio::time::Instant::now()) / attempts_left;
+            let attempt_budget = candidate_attempt_budget(deadline, !remaining.is_empty());
             let connected = match UpstreamProxy::from_config(proxy_cfg) {
                 Ok(upstream) => tokio::time::timeout(
                     attempt_budget,
@@ -972,7 +979,8 @@ async fn handle_degradation(
     }
 }
 
-/// Try every configured proxy in priority order, even if health probes failed.
+/// Try configured proxies in priority order within a shared deadline, even if
+/// health probes failed.
 async fn try_all_proxies(
     config: &AppConfig,
     target_host: &str,
@@ -1006,10 +1014,10 @@ async fn use_last_proxy(
     connect_degraded_candidates(config, preferred, target_host, target_port, retry_config).await
 }
 
-/// Establish one tunnel under a shared ten-second deadline. Each candidate gets
-/// a fair share of the remaining budget so a silent endpoint cannot starve a
-/// usable fallback. No application bytes are read from or written to the client
-/// until this function has returned the committed tunnel.
+/// Establish one tunnel under a shared ten-second deadline. Reserve time for
+/// fallbacks without dividing a usable endpoint's CONNECT window by pool size.
+/// No application bytes are read from or written to the client until this
+/// function has returned the committed tunnel.
 async fn connect_degraded_candidates(
     config: &AppConfig,
     preferred: Option<&str>,
@@ -1035,9 +1043,7 @@ async fn connect_degraded_candidates(
         let mut last_error = None;
         for (index, proxy_cfg) in proxies.iter().enumerate() {
             pending_proxy = Some(proxy_cfg.id.as_str());
-            let attempts_left = u32::try_from(proxies.len() - index).unwrap_or(u32::MAX);
-            let attempt_budget =
-                deadline.saturating_duration_since(tokio::time::Instant::now()) / attempts_left;
+            let attempt_budget = candidate_attempt_budget(deadline, index + 1 < proxies.len());
             tracing::debug!(
                 proxy = %proxy_cfg.id,
                 attempt = index + 1,
@@ -2085,6 +2091,13 @@ mod tests {
     /// it or sends the supplied response. The listener stays up so duplicate
     /// attempts cannot hide behind connection-refused errors.
     async fn spawn_degradation_test_proxy(response: &'static [u8]) -> DegradationTestProxy {
+        spawn_delayed_degradation_test_proxy(response, Duration::ZERO).await
+    }
+
+    async fn spawn_delayed_degradation_test_proxy(
+        response: &'static [u8],
+        response_delay: Duration,
+    ) -> DegradationTestProxy {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(AtomicU32::new(0));
@@ -2116,6 +2129,9 @@ mod tests {
                                 while matches!(socket.read(&mut buffer).await, Ok(count) if count > 0) {}
                                 disconnect_count.fetch_add(1, Ordering::Relaxed);
                             } else {
+                                if !response_delay.is_zero() {
+                                    tokio::time::sleep(response_delay).await;
+                                }
                                 let _ = socket.write_all(response).await;
                             }
                         });
@@ -2130,6 +2146,120 @@ mod tests {
             disconnected,
             task,
         }
+    }
+
+    async fn assert_large_pool_keeps_delayed_candidate_usable(
+        policy: Option<DegradationPolicy>,
+        failed_predecessors: usize,
+    ) {
+        let rejected = spawn_degradation_test_proxy(b"HTTP/1.1 502 Unavailable\r\n\r\n").await;
+        let usable = spawn_delayed_degradation_test_proxy(
+            b"HTTP/1.1 200 Established\r\n\r\nLARGE-POOL-TUNNEL",
+            Duration::from_millis(500),
+        )
+        .await;
+        let mut config = AppConfig::default();
+        if let Some(policy) = policy {
+            config.settings.degradation_policy = policy;
+        }
+        config.settings.degradation_delay_secs = 0;
+        for index in 0..100 {
+            let address = if index == failed_predecessors {
+                usable.address
+            } else {
+                rejected.address
+            };
+            let mut proxy = single_proxy_config(address).proxies[0].clone();
+            proxy.id = format!("large-pool-{policy:?}-{failed_predecessors}-{index}");
+            proxy.priority = Some(u32::try_from(index).unwrap());
+            config.proxies.push(proxy);
+        }
+        let state = StateStore::new_for_testing();
+        let first_id = config.proxies[0].id.clone();
+        let expected_id = config.proxies[failed_predecessors].id.clone();
+        if policy.is_some() {
+            // Retain the first endpoint as use_last history while every
+            // endpoint is currently unhealthy, as in a real degraded cohort.
+            state
+                .record_health_check(&first_id, true, None, None, 1)
+                .await;
+            for proxy in &config.proxies {
+                state
+                    .record_health_check(&proxy.id, false, None, Some("fixture outage".into()), 1)
+                    .await;
+            }
+        }
+        let retry = RetryConfig {
+            max_retries: 0,
+            ..RetryConfig::default()
+        };
+        let (mut socket, id, _, mut received) =
+            tokio::time::timeout(Duration::from_secs(3), async {
+                if policy.is_some() {
+                    let runtime = RuntimeState::new(Some(first_id.clone()));
+                    runtime.update_degradation_state(&[], 0).await;
+                    handle_degradation(&config, &state, &runtime, "large-pool.invalid", 443, &retry)
+                        .await?
+                        .context("fixture must enter degradation")
+                } else {
+                    connect_selected_with_failover(
+                        first_id,
+                        &config,
+                        &state,
+                        &LoadBalancer::new(),
+                        ("large-pool.invalid", 443),
+                        &retry,
+                    )
+                    .await
+                    .map(|(id, upstream, socket, trailer)| (socket, id, upstream, trailer))
+                }
+            })
+            .await
+            .expect("a usable candidate must establish promptly despite a large standby pool")
+            .expect("standby count must not cancel a healthy 500 ms CONNECT response");
+        assert_eq!(id, expected_id);
+        tokio::time::timeout(Duration::from_secs(1), socket.read_to_end(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, b"LARGE-POOL-TUNNEL");
+        assert_eq!(usable.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            rejected.requests.load(Ordering::Relaxed),
+            u32::try_from(failed_predecessors).unwrap(),
+            "only failed predecessors may be contacted before the tunnel commits"
+        );
+    }
+
+    #[tokio::test]
+    async fn selected_large_pool_preserves_delayed_primary() {
+        assert_large_pool_keeps_delayed_candidate_usable(None, 0).await;
+    }
+
+    #[tokio::test]
+    async fn selected_large_pool_preserves_delayed_fallback() {
+        assert_large_pool_keeps_delayed_candidate_usable(None, 12).await;
+    }
+
+    #[tokio::test]
+    async fn degraded_try_all_large_pool_preserves_delayed_primary() {
+        assert_large_pool_keeps_delayed_candidate_usable(Some(DegradationPolicy::TryAll), 0).await;
+    }
+
+    #[tokio::test]
+    async fn degraded_try_all_large_pool_preserves_delayed_fallback() {
+        assert_large_pool_keeps_delayed_candidate_usable(Some(DegradationPolicy::TryAll), 12).await;
+    }
+
+    #[tokio::test]
+    async fn degraded_use_last_large_pool_preserves_delayed_primary() {
+        assert_large_pool_keeps_delayed_candidate_usable(Some(DegradationPolicy::UseLast), 0).await;
+    }
+
+    #[tokio::test]
+    async fn degraded_use_last_large_pool_preserves_delayed_fallback() {
+        assert_large_pool_keeps_delayed_candidate_usable(Some(DegradationPolicy::UseLast), 12)
+            .await;
     }
 
     async fn assert_degradation_shared_deadline(policy: DegradationPolicy) {
