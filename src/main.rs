@@ -4525,6 +4525,22 @@ fn changed_observation_ids(old: &AppConfig, new: &AppConfig) -> Vec<String> {
     changed
 }
 
+/// A reload supersedes any uncommitted DNS and provider fetches. In particular,
+/// an explicit disable must not wait for every domain in an obsolete batch.
+async fn stage_until_reload<T>(
+    requests: &mut tokio::sync::mpsc::Receiver<()>,
+    stage: impl std::future::Future<Output = T>,
+) -> Result<Option<T>> {
+    tokio::select! {
+        biased;
+        request = requests.recv() => {
+            request.context("Reload request channel closed unexpectedly")?;
+            Ok(None)
+        }
+        result = stage => Ok(Some(result)),
+    }
+}
+
 async fn routing_owner_loop(
     config_tx: tokio::sync::watch::Sender<Arc<AppConfig>>,
     mut reload_requests: tokio::sync::mpsc::Receiver<()>,
@@ -4568,10 +4584,14 @@ async fn routing_owner_loop(
         let outcomes = if context.test_mode || !cfg.settings.routing_enabled {
             None
         } else {
-            Some(tokio::join!(
-                target_source_outcomes(&cfg),
-                upstream_source_outcomes(&cfg)
-            ))
+            let stage = async {
+                tokio::join!(target_source_outcomes(&cfg), upstream_source_outcomes(&cfg))
+            };
+            let Some(staged) = stage_until_reload(&mut reload_requests, stage).await? else {
+                pending_reload = true;
+                continue;
+            };
+            Some(staged)
         };
         // A coalesced request arriving during network work supersedes it.
         if reload_requests.try_recv().is_ok() {
@@ -4587,6 +4607,12 @@ async fn routing_owner_loop(
             Ok(lock) => lock,
             Err(error) => {
                 tracing::warn!(%error, "Routing publication waiting for config mutation");
+                // A writer may legitimately hold the directory longer than a
+                // single CLI lock budget. Preserve its reload notification.
+                pending_reload = reload
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|cause| cause.kind() == std::io::ErrorKind::WouldBlock);
                 continue;
             }
         };
@@ -7798,6 +7824,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reload_cancels_pending_discovery_before_any_publication() -> Result<()> {
+        let (request, mut reloads) = tokio::sync::mpsc::channel(1);
+        let (completed, discovery) = tokio::sync::oneshot::channel::<()>();
+        {
+            let staged = stage_until_reload(&mut reloads, discovery);
+            tokio::pin!(staged);
+            assert!(futures::poll!(&mut staged).is_pending());
+            request.send(()).await?;
+            assert!(staged.await?.is_none());
+        }
+        // The obsolete discovery future was dropped; it cannot publish late.
+        assert!(completed.send(()).is_err());
+        assert_eq!(
+            stage_until_reload(&mut reloads, async { 7 }).await?,
+            Some(7)
+        );
+        drop(request);
+        assert!(stage_until_reload(&mut reloads, async { 9 }).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn newer_routing_intent_wins_over_uncommitted_deactivation() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
@@ -7839,6 +7887,12 @@ mod tests {
         assert!(futures::poll!(&mut owner).is_pending());
         enabled.settings.dns_refresh_secs = 913;
         std::fs::write(&path, toml::to_string(&enabled)?)?;
+        // Hold the writer across a complete two-second acquisition attempt.
+        // No second notification is sent after the file becomes available.
+        tokio::select! {
+            exit = &mut owner => bail!("routing owner exited while writer held the lock: {exit:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(2500)) => {}
+        }
         drop(mutation);
 
         tokio::time::timeout(Duration::from_secs(5), async {
