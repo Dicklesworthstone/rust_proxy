@@ -1,13 +1,13 @@
 use anyhow::Result;
-use futures::future::join_all;
+use futures::{stream, StreamExt};
 use std::collections::HashSet;
-use std::net::IpAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 /// Maximum concurrent DNS lookups to avoid overwhelming the resolver
 const MAX_CONCURRENT_DNS: usize = 32;
+static SYSTEM_LOOKUP_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_DNS);
 
 /// Default timeout for individual DNS lookups
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -89,8 +89,31 @@ impl DnsResolutionReport {
 
 /// Resolve a single domain to its IP addresses
 async fn resolve_domain(domain: &str) -> Result<Vec<IpAddr>> {
-    let lookup = tokio::net::lookup_host((domain, 0)).await?;
-    Ok(lookup.map(|addr| addr.ip()).collect())
+    if let Ok(address) = domain.parse::<IpAddr>() {
+        return Ok(vec![address]);
+    }
+    let domain = domain.to_owned();
+    bounded_system_lookup(&SYSTEM_LOOKUP_SLOTS, move || {
+        Ok((domain.as_str(), 0)
+            .to_socket_addrs()?
+            .map(|addr| addr.ip())
+            .collect())
+    })
+    .await
+}
+
+async fn bounded_system_lookup(
+    slots: &'static Semaphore,
+    lookup: impl FnOnce() -> std::io::Result<Vec<IpAddr>> + Send + 'static,
+) -> Result<Vec<IpAddr>> {
+    let slot = slots.acquire().await?;
+    // getaddrinfo may keep running after its async caller times out or the
+    // refresh is cancelled. Only the blocking worker can release this slot.
+    Ok(tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        lookup()
+    })
+    .await??)
 }
 
 /// Check if a DNS error is transient and might succeed on retry
@@ -144,22 +167,15 @@ pub async fn resolve_parallel_with_options(
         };
     }
 
-    let semaphore = Arc::new(Semaphore::new(max_concurrent.max(1)));
-
-    let futures: Vec<_> = domains
-        .iter()
-        .map(|domain| {
-            let sem = semaphore.clone();
-            let domain = domain.clone();
-            async move {
-                let _permit = sem.acquire().await.expect("semaphore closed unexpectedly");
-                let result = resolve_with_retry(&domain, timeout).await;
-                (domain, result)
-            }
-        })
-        .collect();
-
-    let results = join_all(futures).await;
+    // Refill on completion without queuing one resolver future per hostname.
+    // Slots retain input order for diagnostics even when a later lookup wins.
+    let mut results: Vec<_> = (0..total_domains).map(|_| None).collect();
+    let mut pending = stream::iter(0..total_domains)
+        .map(|index| async move { (index, resolve_with_retry(&domains[index], timeout).await) })
+        .buffer_unordered(max_concurrent.clamp(1, MAX_CONCURRENT_DNS));
+    while let Some((index, result)) = pending.next().await {
+        results[index] = Some(result);
+    }
     let elapsed = start.elapsed();
     crate::metrics::DNS_RESOLUTION_LATENCY
         .with_label_values(&["batch"])
@@ -168,8 +184,8 @@ pub async fn resolve_parallel_with_options(
     let mut resolved = Vec::new();
     let mut failed = Vec::new();
 
-    for (domain, result) in results {
-        match result {
+    for (domain, result) in domains.iter().zip(results) {
+        match result.expect("completed DNS batch has one result per hostname") {
             Ok(ips) => {
                 crate::metrics::DNS_RESOLUTIONS
                     .with_label_values(&["success"])
@@ -179,7 +195,7 @@ pub async fn resolve_parallel_with_options(
                     ips = ?ips.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
                     "Resolved domain"
                 );
-                resolved.push((domain, ips));
+                resolved.push((domain.clone(), ips));
             }
             Err(e) => {
                 let result = if e.to_string().to_ascii_lowercase().contains("timeout") {
@@ -191,7 +207,7 @@ pub async fn resolve_parallel_with_options(
                     .with_label_values(&[result])
                     .inc();
                 tracing::warn!(domain, error = %e, "Failed to resolve domain");
-                failed.push((domain, e.to_string()));
+                failed.push((domain.clone(), e.to_string()));
             }
         }
     }
@@ -224,6 +240,48 @@ pub async fn resolve_ipv4(domains: &[String]) -> Result<HashSet<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_resolver_keeps_slot_until_system_lookup_exits() {
+        static SLOTS: Semaphore = Semaphore::const_new(1);
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, blocker) = std::sync::mpsc::channel();
+        let first = tokio::spawn(bounded_system_lookup(&SLOTS, move || {
+            started.send(()).unwrap();
+            blocker.recv().unwrap();
+            Ok(Vec::new())
+        }));
+        running.await.unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert_eq!(SLOTS.available_permits(), 0);
+
+        // A new batch can time out while waiting, without submitting another
+        // getaddrinfo job to the runtime's shared blocking pool.
+        let (entered, mut observed) = tokio::sync::oneshot::channel();
+        let waiting = bounded_system_lookup(&SLOTS, move || {
+            let _ = entered.send(());
+            Ok(Vec::new())
+        });
+        assert!(tokio::time::timeout(Duration::from_millis(30), waiting)
+            .await
+            .is_err());
+        assert_eq!(
+            observed.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+
+        release.send(()).unwrap();
+        let localhost = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let recovered = tokio::time::timeout(
+            Duration::from_secs(2),
+            bounded_system_lookup(&SLOTS, move || Ok(vec![localhost])),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(recovered, vec![localhost]);
+    }
 
     #[test]
     fn test_transient_error_classification() {
