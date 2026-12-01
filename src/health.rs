@@ -638,25 +638,32 @@ pub async fn check_and_perform_failover(
     })
 }
 
-/// Find a successful alternative from this round without letting response
-/// order override configured priority. A pending higher-priority candidate
-/// must finish first; lower-priority pending probes cannot delay the choice.
+/// Find a fresh successful alternative without letting response order override
+/// configured priority. Unknown or expired higher-priority candidates must
+/// finish first; a known failure remains excluded until a successful retry.
 fn find_best_healthy_proxy(
     config: &AppConfig,
     observations: &[Option<bool>],
     exclude: &str,
 ) -> Option<String> {
-    // Retain pending candidates in the priority comparison. If the best one
-    // is pending, its result must arrive before choosing a lower priority.
-    // min_by_key preserves configuration order on ties without sorting or
-    // allocating inside the publication lock.
-    let (index, candidate) = config
+    let index = preferred_alternative_index(config, observations, exclude)?;
+    observations[index]?.then(|| config.proxies[index].id.clone())
+}
+
+fn preferred_alternative_index(
+    config: &AppConfig,
+    observations: &[Option<bool>],
+    exclude: &str,
+) -> Option<usize> {
+    // Keep pending candidates in this comparison. min_by_key preserves
+    // configuration order on equal priority without sorting or allocating.
+    config
         .proxies
         .iter()
         .enumerate()
         .filter(|(index, proxy)| proxy.id != exclude && observations[*index] != Some(false))
-        .min_by_key(|(_, proxy)| proxy.priority.unwrap_or(100))?;
-    observations[index]?.then(|| candidate.id.clone())
+        .min_by_key(|(_, proxy)| proxy.priority.unwrap_or(100))
+        .map(|(index, _)| index)
 }
 
 /// Check if failback should occur (original proxy recovered)
@@ -719,7 +726,6 @@ pub async fn health_check_loop(
     runtime: RuntimeState,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut delay = Duration::ZERO;
     tracing::info!("Health check loop started");
     loop {
         let config = config_rx.borrow_and_update().clone();
@@ -728,20 +734,9 @@ pub async fn health_check_loop(
                 _ = shutdown.changed() => break,
                 changed = config_rx.changed() => {
                     if changed.is_err() { break; }
-                    delay = Duration::ZERO;
                     continue;
                 }
             }
-        }
-        tokio::select! {
-            biased;
-            _ = shutdown.changed() => break,
-            changed = config_rx.changed() => {
-                if changed.is_err() { break; }
-                delay = Duration::ZERO;
-                continue;
-            }
-            _ = tokio::time::sleep(delay) => {}
         }
         let observed = config_rx.clone();
         tokio::select! {
@@ -749,12 +744,10 @@ pub async fn health_check_loop(
             _ = shutdown.changed() => break,
             changed = config_rx.changed() => {
                 if changed.is_err() { break; }
-                delay = Duration::ZERO;
                 continue;
             }
             _ = run_health_checks(&config, &observed, &state, &runtime) => {},
         };
-        delay = Duration::from_secs(config.settings.health_check_interval_secs);
     }
     tracing::info!("Health check loop shutting down");
 }
@@ -801,65 +794,276 @@ async fn reconcile_health_routing(
     }
 }
 
-/// Run a bounded round, publishing observations and permitted routing changes
-/// as each probe completes.
-///
-/// These futures are owned by the round rather than spawned: dropping it on a
-/// reload or shutdown closes all outstanding network probes. Effective/original
-/// proxies are admitted first, then alternatives in priority order; a large
-/// list of silent, lower-priority peers cannot monopolize the admission slots.
+/// Probe deadlines are per endpoint. A slow sweep of alternatives must not
+/// defer the next observation of the active proxy or a recovering original.
+/// All futures remain owned here, so reload/shutdown drops every open probe.
 async fn run_health_checks(
     config: &Arc<AppConfig>,
     observed: &watch::Receiver<Arc<AppConfig>>,
     state: &StateStore,
     runtime: &RuntimeState,
-) -> bool {
-    let timeout_ms = config.settings.health_check_timeout_ms;
-    let threshold = config.settings.consecutive_failures_threshold;
-    let target = &config.settings.health_check_target;
-    let effective = runtime.get_effective_proxy().await;
-    let original = runtime.get_original_proxy().await;
-    let original_index = config
-        .proxies
-        .iter()
-        .position(|proxy| Some(&proxy.id) == original.as_ref());
-    let mut order: Vec<_> = (0..config.proxies.len()).collect();
-    order.sort_by_key(|&index| {
-        let proxy = &config.proxies[index];
-        let role = if Some(&proxy.id) == effective.as_ref() {
-            0
-        } else if Some(&proxy.id) == original.as_ref() {
-            1
-        } else {
-            2
-        };
-        (role, proxy.priority.unwrap_or(100))
-    });
-    let mut observations = vec![None; config.proxies.len()];
-    let mut available: HashSet<_> = available_proxy_ids(config, state)
-        .await
-        .into_iter()
-        .collect();
-    let mut availability_published = false;
+) {
+    let mut scheduler = HealthScheduler::new(config, observed, state, runtime).await;
+    while scheduler.step().await.is_some() {}
+}
 
-    let mut checks = stream::iter(order)
-        .map(|index| async move {
-            let proxy = &config.proxies[index];
-            let result = check_proxy_health(proxy, timeout_ms, target).await;
-            (index, result)
-        })
-        .buffer_unordered(MAX_CONCURRENT_HEALTH_CHECKS);
+struct ProbeSchedule {
+    next_due: Option<Instant>,
+    in_flight: bool,
+    latest: Option<bool>,
+}
 
-    while let Some((index, result)) = checks.next().await {
+impl ProbeSchedule {
+    fn due(&self, now: Instant) -> bool {
+        !self.in_flight && self.next_due.is_some_and(|due| due <= now)
+    }
+
+    fn observation(&self, now: Instant) -> Option<bool> {
+        match self.latest {
+            // A failed endpoint does not become a pending preferred candidate
+            // merely because its retry started. Only success restores it.
+            Some(false) => Some(false),
+            Some(true) if !self.in_flight && !self.due(now) => Some(true),
+            _ => None,
+        }
+    }
+}
+
+struct HealthScheduler<'a> {
+    config: &'a Arc<AppConfig>,
+    observed: &'a watch::Receiver<Arc<AppConfig>>,
+    state: &'a StateStore,
+    runtime: &'a RuntimeState,
+    schedules: Vec<ProbeSchedule>,
+    checks: stream::FuturesUnordered<futures::future::BoxFuture<'a, (usize, HealthCheckResult)>>,
+    priority_capacity: usize,
+    original_index: Option<usize>,
+    available: HashSet<String>,
+    availability_published: bool,
+}
+
+impl<'a> HealthScheduler<'a> {
+    async fn new(
+        config: &'a Arc<AppConfig>,
+        observed: &'a watch::Receiver<Arc<AppConfig>>,
+        state: &'a StateStore,
+        runtime: &'a RuntimeState,
+    ) -> Self {
+        let now = Instant::now();
+        let effective = runtime.get_effective_proxy().await;
+        let original = runtime.get_original_proxy().await;
+        Self {
+            config,
+            observed,
+            state,
+            runtime,
+            schedules: config
+                .proxies
+                .iter()
+                .map(|_| ProbeSchedule {
+                    next_due: Some(now),
+                    in_flight: false,
+                    latest: None,
+                })
+                .collect(),
+            checks: stream::FuturesUnordered::new(),
+            // Effective and original can diverge after failover. Keep room for
+            // both plus a fresh replacement before ordinary work fills up.
+            priority_capacity: if effective.is_some() || original.is_some() {
+                config.proxies.len().min(3)
+            } else {
+                0
+            },
+            original_index: config
+                .proxies
+                .iter()
+                .position(|proxy| Some(&proxy.id) == original.as_ref()),
+            available: available_proxy_ids(config, state)
+                .await
+                .into_iter()
+                .collect(),
+            availability_published: false,
+        }
+    }
+
+    fn observations(&self, now: Instant) -> Vec<Option<bool>> {
+        self.schedules
+            .iter()
+            .map(|schedule| schedule.observation(now))
+            .collect()
+    }
+
+    async fn reserved_proxies(&mut self, now: Instant) -> Vec<usize> {
+        let effective = self.runtime.get_effective_proxy().await;
+        let mut reserved = Vec::with_capacity(3);
+        if let Some(index) = self
+            .config
+            .proxies
+            .iter()
+            .position(|proxy| Some(&proxy.id) == effective.as_ref())
+        {
+            reserved.push(index);
+        }
+        if let Some(index) = self.original_index {
+            if !reserved.contains(&index) {
+                reserved.push(index);
+            }
+        }
+        if self.config.settings.auto_failover {
+            if let Some(effective) = effective {
+                if let Some(index) =
+                    preferred_alternative_index(self.config, &self.observations(now), &effective)
+                {
+                    if !reserved.contains(&index) {
+                        reserved.push(index);
+                    }
+                }
+            }
+        }
+        reserved
+    }
+
+    fn start(&mut self, index: usize) {
+        self.schedules[index].in_flight = true;
+        let config = self.config;
+        self.checks.push(
+            async move {
+                let result = check_proxy_health(
+                    &config.proxies[index],
+                    config.settings.health_check_timeout_ms,
+                    &config.settings.health_check_target,
+                )
+                .await;
+                (index, result)
+            }
+            .boxed(),
+        );
+    }
+
+    fn reserved_capacity(&self, reserved: &[usize]) -> usize {
+        let in_flight = reserved
+            .iter()
+            .filter(|&&index| self.schedules[index].in_flight)
+            .count();
+        self.priority_capacity.max(reserved.len()) - in_flight
+    }
+
+    fn admit_due(&mut self, reserved: &[usize], now: Instant) {
+        let mut earlier_waiting = 0;
+        for &index in reserved {
+            if self.schedules[index].in_flight {
+                continue;
+            }
+            if self.checks.len() + earlier_waiting < MAX_CONCURRENT_HEALTH_CHECKS
+                && self.schedules[index].due(now)
+            {
+                self.start(index);
+            } else {
+                // A former role may still have an outstanding probe. A new
+                // candidate must not consume the cooling active/original slot.
+                earlier_waiting += 1;
+            }
+        }
+        // Keep room for cooling-down priority probes. Refilling their slots
+        // with silent peers would recreate the old whole-sweep cadence.
+        let reserved_capacity = self.reserved_capacity(reserved);
+        while self.checks.len() + reserved_capacity < MAX_CONCURRENT_HEALTH_CHECKS {
+            let next = self
+                .schedules
+                .iter()
+                .enumerate()
+                .filter(|(index, schedule)| !reserved.contains(index) && schedule.due(now))
+                .min_by_key(|(index, schedule)| {
+                    (
+                        schedule.next_due,
+                        self.config.proxies[*index].priority.unwrap_or(100),
+                        *index,
+                    )
+                })
+                .map(|(index, _)| index);
+            let Some(index) = next else { break };
+            // Oldest due first means a fast ordinary peer cannot repeatedly
+            // overtake alternatives that have not yet received a slot.
+            self.start(index);
+        }
+    }
+
+    fn next_wake(&self, reserved: &[usize], now: Instant) -> Option<Instant> {
+        if self.checks.len() == MAX_CONCURRENT_HEALTH_CHECKS {
+            return None;
+        }
+        let mut next = None;
+        let mut earlier_waiting = 0;
+        for &index in reserved {
+            let schedule = &self.schedules[index];
+            if schedule.in_flight {
+                continue;
+            }
+            if self.checks.len() + earlier_waiting < MAX_CONCURRENT_HEALTH_CHECKS {
+                if let Some(due) = schedule.next_due.filter(|due| *due > now) {
+                    next = Some(next.map_or(due, |previous: Instant| previous.min(due)));
+                }
+            }
+            earlier_waiting += 1;
+        }
+        if self.checks.len() + self.reserved_capacity(reserved) < MAX_CONCURRENT_HEALTH_CHECKS {
+            for (index, schedule) in self.schedules.iter().enumerate() {
+                if !schedule.in_flight && !reserved.contains(&index) {
+                    if let Some(due) = schedule.next_due.filter(|due| *due > now) {
+                        next = Some(next.map_or(due, |previous| previous.min(due)));
+                    }
+                }
+            }
+        }
+        next
+    }
+
+    /// Advance the production scheduler through one published observation.
+    /// None means this immutable configuration was superseded before commit.
+    async fn step(&mut self) -> Option<usize> {
+        loop {
+            let now = Instant::now();
+            let reserved = self.reserved_proxies(now).await;
+            self.admit_due(&reserved, now);
+            let wake = self.next_wake(&reserved, now);
+            let completed = tokio::select! {
+                result = self.checks.next(), if !self.checks.is_empty() => result,
+                _ = async {
+                    if let Some(due) = wake {
+                        tokio::time::sleep_until(due).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => None,
+            };
+            if let Some((index, result)) = completed {
+                return self.publish(index, result).await.then_some(index);
+            }
+        }
+    }
+
+    async fn publish(&mut self, index: usize, result: HealthCheckResult) -> bool {
         // Admission and status both read endpoint health and runtime policy.
         // Publish these together so readers cannot combine opposite sides of
         // a failover or degradation transition. The probe I/O finished above.
-        let generation = runtime.configuration_gate().write_owned().await;
-        if !Arc::ptr_eq(config, &observed.borrow()) {
+        let generation = self.runtime.configuration_gate().write_owned().await;
+        if !Arc::ptr_eq(self.config, &self.observed.borrow()) {
             return false;
         }
+        let config = self.config;
+        let state = self.state;
+        let runtime = self.runtime;
         let proxy = &config.proxies[index];
-        observations[index] = Some(result.success);
+        let now = Instant::now();
+        self.schedules[index] = ProbeSchedule {
+            // An unrepresentably large interval means no timed repeat, not
+            // an Instant overflow panic. Reload/shutdown still interrupt it.
+            next_due: now.checked_add(Duration::from_secs(
+                config.settings.health_check_interval_secs,
+            )),
+            in_flight: false,
+            latest: Some(result.success),
+        };
 
         tracing::debug!(
             proxy_id = %proxy.id,
@@ -883,7 +1087,7 @@ async fn run_health_checks(
                     None
                 },
                 result.failure_reason,
-                threshold,
+                config.settings.consecutive_failures_threshold,
             )
             .await;
 
@@ -891,7 +1095,7 @@ async fn run_health_checks(
             // Clear the recovery window as soon as the failed observation is
             // published. A reload can cancel the round before its failback
             // decision, and a later successful round must not reuse that window.
-            if original_index == Some(index) {
+            if self.original_index == Some(index) {
                 runtime.clear_recovery_detected().await;
             }
             tracing::warn!(
@@ -899,28 +1103,31 @@ async fn run_health_checks(
                 "Proxy health check failed"
             );
         }
-        let previously_available = !available.is_empty();
+        let previously_available = !self.available.is_empty();
         if state.get_health_status(&proxy.id).await == HealthStatus::Unhealthy {
-            available.remove(&proxy.id);
+            self.available.remove(&proxy.id);
         } else {
-            available.insert(proxy.id.clone());
+            self.available.insert(proxy.id.clone());
         }
-        let now_available = !available.is_empty();
-        if !availability_published || previously_available != now_available {
+        let now_available = !self.available.is_empty();
+        if !self.availability_published || previously_available != now_available {
             // The delay is fixed within this generation. Update on the first
             // result and availability transitions; its monotonic deadline is
             // evaluated by consumers between probes without rescanning peers.
-            let available: Vec<_> = available.iter().cloned().collect();
+            let available: Vec<_> = self.available.iter().cloned().collect();
             runtime
                 .update_degradation_state(&available, config.settings.degradation_delay_secs)
                 .await;
-            availability_published = true;
+            self.availability_published = true;
         }
-        let original_checked = original_index.is_some_and(|i| observations[i] == Some(true));
+        let observations = self.observations(Instant::now());
+        let original_checked = self
+            .original_index
+            .is_some_and(|i| observations[i] == Some(true));
         reconcile_health_routing(config, state, runtime, &observations, original_checked).await;
         drop(generation);
+        true
     }
-    true
 }
 
 #[cfg(test)]
@@ -929,6 +1136,26 @@ mod tests {
     use crate::config::ProxyAuth;
     use base64::Engine as _;
     use tokio::io::AsyncReadExt;
+
+    /// Existing first-sweep assertions drive the same production scheduler.
+    /// Only this harness stops after each proxy has published once; admission,
+    /// deadlines, socket ownership and routing publication stay in step().
+    async fn run_health_checks(
+        config: &Arc<AppConfig>,
+        observed: &watch::Receiver<Arc<AppConfig>>,
+        state: &StateStore,
+        runtime: &RuntimeState,
+    ) -> bool {
+        let mut scheduler = HealthScheduler::new(config, observed, state, runtime).await;
+        let mut checked = vec![false; config.proxies.len()];
+        while checked.iter().any(|checked| !checked) {
+            let Some(index) = scheduler.step().await else {
+                return false;
+            };
+            checked[index] = true;
+        }
+        true
+    }
 
     #[tokio::test]
     async fn failed_probe_below_exclusion_threshold_restarts_failback_recovery() {
@@ -1271,8 +1498,10 @@ mod tests {
     #[tokio::test]
     async fn health_round_prioritizes_effective_and_backup_over_queued_silent_peers() -> Result<()>
     {
-        let (url, mut pending, slow_server) =
-            pending_probe_server(MAX_CONCURRENT_HEALTH_CHECKS).await?;
+        // After failover, one silent peer itself becomes the third reserved
+        // candidate. Only the original and effective slots are cooling down.
+        let ordinary_capacity = MAX_CONCURRENT_HEALTH_CHECKS - 2;
+        let (url, mut pending, slow_server) = pending_probe_server(ordinary_capacity).await?;
         let (failed, failed_server) =
             response_server(b"HTTP/1.1 502 Bad Gateway\r\n\r\n".to_vec()).await?;
         let (backup, backup_server) =
@@ -1307,11 +1536,11 @@ mod tests {
         .await
         .context("config ordering let silent peers occupy the active and backup probe slots")?;
         let mut open = Vec::new();
-        for _ in 0..MAX_CONCURRENT_HEALTH_CHECKS {
+        for _ in 0..ordinary_capacity {
             open.push(
                 timeout(Duration::from_secs(2), pending.recv())
                     .await?
-                    .context("silent probe did not fill a released slot")?,
+                    .context("silent probe did not fill an ordinary slot")?,
             );
         }
         assert!(!round.is_finished());
@@ -1523,6 +1752,273 @@ mod tests {
         assert!(timeout(Duration::from_secs(2), round).await??);
         server.await??;
         assert_eq!(state.get_healthy_proxies().await.len(), count);
+        Ok(())
+    }
+
+    async fn next_pending_probe(
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<TcpStream>,
+    ) -> Result<TcpStream> {
+        timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .context("health probe missed its independent deadline")?
+            .context("probe listener ended before admission")
+    }
+
+    #[tokio::test]
+    async fn ongoing_health_checks_preserve_active_capacity_across_priority_changes() -> Result<()>
+    {
+        use std::collections::HashMap;
+
+        let count = MAX_CONCURRENT_HEALTH_CHECKS + 4;
+        let mut config = concurrent_probe_config("", count);
+        config.settings.health_check_interval_secs = 1;
+        config.settings.health_check_timeout_ms = 10_000;
+        config.settings.auto_failback = false;
+        config.active_proxy = Some(config.proxies[0].id.clone());
+        let mut receivers = Vec::new();
+        let mut servers = Vec::new();
+        for (index, proxy) in config.proxies.iter_mut().enumerate() {
+            let (url, receiver, server) = pending_probe_server(4).await?;
+            proxy.url = url;
+            proxy.priority = Some(index as u32);
+            receivers.push(receiver);
+            servers.push(server);
+        }
+        let config = Arc::new(config);
+        let state = Arc::new(StateStore::new_for_testing());
+        let runtime = RuntimeState::new(config.active_proxy.clone());
+        runtime.failover_to(&config.proxies[1].id).await;
+        let (_config_tx, config_rx) = watch::channel(config.clone());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(health_check_loop(
+            config_rx,
+            state.clone(),
+            runtime.clone(),
+            stop_rx,
+        ));
+        let mut open = HashMap::new();
+        // Two current roles plus 29 ordinary probes. The spare priority slot
+        // is needed when the original becomes an excluded alternative.
+        for (index, receiver) in receivers.iter_mut().enumerate().take(31) {
+            open.insert(index, next_pending_probe(receiver).await?);
+        }
+        for (index, response) in [
+            (0, b"HTTP/1.1 502 Bad Gateway\r\n\r\n".as_slice()),
+            (1, b"HTTP/1.1 200 Established\r\n\r\n".as_slice()),
+            (2, b"HTTP/1.1 200 Established\r\n\r\n".as_slice()),
+            (3, b"HTTP/1.1 200 Established\r\n\r\n".as_slice()),
+        ] {
+            open.remove(&index)
+                .context("initial priority probe missing")?
+                .write_all(response)
+                .await?;
+        }
+        // Original=0, effective=1, candidate=2 now have separate reservations.
+        for index in [31, 32] {
+            open.insert(index, next_pending_probe(&mut receivers[index]).await?);
+        }
+        for index in [0, 1, 2] {
+            open.insert(index, next_pending_probe(&mut receivers[index]).await?);
+        }
+        assert_eq!(open.len(), MAX_CONCURRENT_HEALTH_CHECKS);
+        assert!(receivers[3].try_recv().is_err());
+        assert!(receivers[33].try_recv().is_err());
+
+        open.remove(&1)
+            .context("effective retry missing")?
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+            .await?;
+        // Keep its following negative retry in flight while candidate 2 wins.
+        open.insert(1, next_pending_probe(&mut receivers[1]).await?);
+        open.remove(&2)
+            .context("candidate retry missing")?
+            .write_all(b"HTTP/1.1 200 Established\r\n\r\n")
+            .await?;
+        timeout(Duration::from_secs(2), async {
+            while runtime.get_effective_proxy().await.as_deref()
+                != Some(config.proxies[2].id.as_str())
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        // The old effective and original are both silent, and 29 unrelated
+        // sockets are still open. New candidate 3 must not steal active 2's
+        // cooling slot even though it is already due.
+        open.insert(2, next_pending_probe(&mut receivers[2]).await?);
+        assert!(receivers[3].try_recv().is_err());
+        assert_eq!(open.len(), MAX_CONCURRENT_HEALTH_CHECKS);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        for index in [0, 1, 2] {
+            assert!(
+                receivers[index].try_recv().is_err(),
+                "a second probe overlapped an unfinished probe for {index}"
+            );
+        }
+
+        // Releasing capacity admits the new candidate and the oldest queued
+        // ordinary peers, rather than repeatedly rechecking completed peers.
+        for index in 4..8 {
+            open.remove(&index)
+                .context("ordinary probe missing")?
+                .write_all(b"HTTP/1.1 200 Established\r\n\r\n")
+                .await?;
+        }
+        for index in [3, 33, 34, 35] {
+            open.insert(index, next_pending_probe(&mut receivers[index]).await?);
+        }
+        assert_eq!(open.len(), MAX_CONCURRENT_HEALTH_CHECKS);
+        stop_tx.send(true)?;
+        timeout(Duration::from_secs(1), task).await??;
+        for (_, mut probe) in open {
+            assert_eq!(
+                timeout(Duration::from_secs(1), probe.read(&mut [0])).await??,
+                0,
+                "shutdown left a scheduled probe open"
+            );
+        }
+        for server in servers {
+            server.abort();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ongoing_failover_waits_for_expired_success_but_not_a_known_failed_retry() -> Result<()>
+    {
+        for preferred_was_healthy in [true, false] {
+            let mut config = concurrent_probe_config("", 3);
+            config.settings.health_check_interval_secs = 1;
+            config.settings.auto_failback = false;
+            config.active_proxy = Some(config.proxies[0].id.clone());
+            let mut receivers = Vec::new();
+            let mut servers = Vec::new();
+            for (index, proxy) in config.proxies.iter_mut().enumerate() {
+                let (url, receiver, server) = pending_probe_server(2).await?;
+                proxy.url = url;
+                proxy.priority = Some(index as u32);
+                receivers.push(receiver);
+                servers.push(server);
+            }
+            let config = Arc::new(config);
+            let state = Arc::new(StateStore::new_for_testing());
+            let runtime = RuntimeState::new(config.active_proxy.clone());
+            let (_config_tx, config_rx) = watch::channel(config.clone());
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let task = tokio::spawn(health_check_loop(
+                config_rx,
+                state.clone(),
+                runtime.clone(),
+                stop_rx,
+            ));
+            for (index, receiver) in receivers.iter_mut().enumerate() {
+                let response: &[u8] = if index == 1 && !preferred_was_healthy {
+                    b"HTTP/1.1 502 Bad Gateway\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 200 Established\r\n\r\n"
+                };
+                next_pending_probe(receiver)
+                    .await?
+                    .write_all(response)
+                    .await?;
+            }
+            let mut second = Vec::new();
+            for receiver in &mut receivers {
+                second.push(next_pending_probe(receiver).await?);
+            }
+            let previous = state.get_all_stats().await[&config.proxies[2].id].last_health_check;
+            second[0]
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                .await?;
+            second[2]
+                .write_all(b"HTTP/1.1 200 Established\r\n\r\n")
+                .await?;
+            timeout(Duration::from_secs(2), async {
+                while state.get_health_status(&config.proxies[0].id).await
+                    != HealthStatus::Unhealthy
+                    || state.get_all_stats().await[&config.proxies[2].id].last_health_check
+                        == previous
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            // Read across the same gate as admissions to observe the complete
+            // health/routing publication rather than a half-finished update.
+            let generation = runtime.configuration_gate().read_owned().await;
+            let expected = if preferred_was_healthy { 0 } else { 2 };
+            assert_eq!(
+                runtime.get_effective_proxy().await.as_deref(),
+                Some(config.proxies[expected].id.as_str()),
+                "preferred probe pending after prior success={preferred_was_healthy}"
+            );
+            drop(generation);
+
+            second[1]
+                .write_all(if preferred_was_healthy {
+                    b"HTTP/1.1 502 Bad Gateway\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 200 Established\r\n\r\n"
+                })
+                .await?;
+            timeout(Duration::from_secs(2), async {
+                while runtime.get_effective_proxy().await.as_deref()
+                    != Some(config.proxies[2].id.as_str())
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            stop_tx.send(true)?;
+            timeout(Duration::from_secs(1), task).await??;
+            for server in servers {
+                server.await??;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn maximum_health_interval_remains_interruptible_by_reload() -> Result<()> {
+        let (url, mut pending, server) = pending_probe_server(2).await?;
+        let mut config = concurrent_probe_config(&url, 1);
+        config.settings.health_check_interval_secs = u64::MAX;
+        let (config_tx, config_rx) = watch::channel(Arc::new(config.clone()));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let state = Arc::new(StateStore::new_for_testing());
+        let task = tokio::spawn(health_check_loop(
+            config_rx,
+            state.clone(),
+            RuntimeState::new(None),
+            stop_rx,
+        ));
+        next_pending_probe(&mut pending)
+            .await?
+            .write_all(b"HTTP/1.1 200 Established\r\n\r\n")
+            .await?;
+        timeout(Duration::from_secs(2), async {
+            while state.get_health_status(&config.proxies[0].id).await != HealthStatus::Healthy {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert!(timeout(Duration::from_millis(100), pending.recv())
+            .await
+            .is_err());
+        assert!(
+            !task.is_finished(),
+            "maximum interval panicked the health task"
+        );
+        config.settings.health_check_interval_secs = 1;
+        config_tx.send_replace(Arc::new(config));
+        let mut reloaded = next_pending_probe(&mut pending).await?;
+        stop_tx.send(true)?;
+        timeout(Duration::from_secs(1), task).await??;
+        assert_eq!(
+            timeout(Duration::from_secs(1), reloaded.read(&mut [0])).await??,
+            0
+        );
+        server.await??;
         Ok(())
     }
 

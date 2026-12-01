@@ -694,6 +694,115 @@ async fn failover_commits_while_an_unrelated_lower_priority_probe_is_still_pendi
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_health_checks_fail_over_and_back_while_silent_peers_remain_pending() -> Result<()>
+{
+    require_non_root();
+    let primary = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let secondary = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let silent = MockProxy::new(
+        0,
+        MockBehavior::Failing {
+            error: MockError::Timeout,
+        },
+    )
+    .await?;
+    let port = free_listen_port();
+    let mut home = failover_config(primary.port, secondary.port, port)?;
+    home._temp.disable_cleanup(true);
+    eprintln!(
+        "continuous health fixtures: {}",
+        home._temp.path().display()
+    );
+    let path = runtime_config_path(&home);
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
+    let settings = config["settings"]
+        .as_table_mut()
+        .context("health scheduling settings")?;
+    settings.insert("health_check_interval_secs".into(), 1.into());
+    settings.insert("health_check_timeout_ms".into(), 10_000.into());
+    settings.insert("consecutive_failures_threshold".into(), 2.into());
+    settings.insert("auto_failback".into(), true.into());
+    settings.insert("failback_delay_secs".into(), 2.into());
+    let template = config["proxies"][1].clone();
+    for index in 0..96 {
+        let mut peer = template.clone();
+        peer["id"] = format!("silent-{index}").into();
+        peer["url"] = format!("http://{}", silent.addr).into();
+        peer["priority"] = (200 + index).into();
+        config["proxies"]
+            .as_array_mut()
+            .context("silent proxy cohort")?
+            .push(peer);
+    }
+    std::fs::write(&path, toml::to_string(&config)?)?;
+    let mut daemon = spawn_runtime_daemon(&home)?;
+    let baseline = wait_runtime(&home, &mut daemon, |status| {
+        status["daemon_running"] == true
+            && status["effective_proxy"] == "primary"
+            && ["primary", "secondary"].iter().all(|id| {
+                status["daemon"]["snapshot"]["proxy_health"][id]["health_status"] == "healthy"
+            })
+            && health_probe_count(&silent) > 0
+    })
+    .await?;
+    let generation = baseline["daemon"]["snapshot"]["applied"]["config_generation"].clone();
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    assert_runtime_tunnels(address, &primary, &secondary).await?;
+    let primary_checks = health_probe_count(&primary);
+
+    // No reload starts another round: the periodic scheduler itself must
+    // collect two new failures despite the saturated lower-priority cohort.
+    // A whole-sweep barrier needs at least three ten-second batches before
+    // even the first follow-up probe, exceeding wait_runtime's bounded window.
+    primary.set_behavior(MockBehavior::Failing {
+        error: MockError::AuthRequired,
+    });
+    let failed_over = wait_runtime(&home, &mut daemon, |status| {
+        let health = &status["daemon"]["snapshot"]["proxy_health"]["primary"];
+        status["effective_proxy"] == "secondary"
+            && health["health_status"] == "unhealthy"
+            && health["consecutive_failures"]
+                .as_u64()
+                .is_some_and(|failures| failures >= 2)
+    })
+    .await?;
+    assert!(health_probe_count(&primary) >= primary_checks + 2);
+    let failed_snapshot = &failed_over["daemon"]["snapshot"];
+    assert_eq!(failed_snapshot["applied"]["config_generation"], generation);
+    assert_eq!(failed_snapshot["runtime"]["is_failed_over"], true);
+    assert!(failed_snapshot["proxy_health"]["silent-95"].is_null());
+    assert_runtime_tunnels(address, &secondary, &primary).await?;
+
+    let recovery_checks = health_probe_count(&primary);
+    let recovered_at = Instant::now();
+    primary.set_behavior(MockBehavior::TunnelEcho);
+    let recovered = wait_runtime(&home, &mut daemon, |status| {
+        status["effective_proxy"] == "primary"
+            && status["daemon"]["snapshot"]["proxy_health"]["primary"]["health_status"] == "healthy"
+            && status["daemon"]["snapshot"]["runtime"]["is_failed_over"] == false
+    })
+    .await?;
+    assert!(recovered_at.elapsed() >= Duration::from_secs(2));
+    assert!(health_probe_count(&primary) >= recovery_checks + 2);
+    let recovered_snapshot = &recovered["daemon"]["snapshot"];
+    assert_eq!(
+        recovered_snapshot["applied"]["config_generation"],
+        generation
+    );
+    assert_ne!(
+        recovered_snapshot["proxy_health"]["primary"]["last_health_check"],
+        failed_snapshot["proxy_health"]["primary"]["last_health_check"]
+    );
+    // Both transitions precede completion of the original silent cohort,
+    // proving that ongoing health work no longer depends on a sweep barrier.
+    assert!(recovered_snapshot["proxy_health"]["silent-95"].is_null());
+    assert_runtime_tunnels(address, &primary, &secondary).await?;
+    assert_eq!(client_connect_count(&silent), 0);
+    assert!(graceful_shutdown(&mut daemon.0)?.success());
+    Ok(())
+}
+
 #[tokio::test]
 async fn runtime_observation_failover_recovery_matches_byte_exact_recipients() -> Result<()> {
     use base64::Engine as _;

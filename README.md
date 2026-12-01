@@ -941,12 +941,20 @@ Each proxy's optional `health_check_url` overrides the global target with a GET.
 Health deadlines are the configured timeout capped at ten seconds, covering the
 entire probe; established forwarding tunnels do not have this idle timeout.
 
-Each health round checks up to 32 proxies concurrently and publishes each result
-as it arrives. The effective and preferred proxies are checked first, followed
-by other proxies in priority order. Failover acts when a successful replacement
-is known and all higher-priority alternatives have completed; a silent
-lower-priority endpoint does not delay the transition. Failback requires a
-successful current probe of the preferred proxy and its recovery delay.
+Health checks run continuously with at most 32 probes open and no overlapping
+probes for the same proxy. Each proxy's next check becomes due one configured
+interval after its previous result. The scheduler reserves capacity for the
+effective proxy, the preferred proxy, and the highest-priority alternative
+without a known failure. Silent standby proxies therefore cannot consume all
+the slots needed for repeated failure detection and recovery. Other proxies
+receive capacity in order of when their checks became due, with configured
+priority breaking ties.
+
+Failover requires a fresh successful replacement after all higher-priority
+alternatives have failed. A success expires when its next probe becomes due;
+a known failure remains excluded while its retry is pending. Failback requires
+a fresh success from the preferred proxy and the configured recovery delay;
+any failed probe restarts that delay, even below the exclusion threshold.
 Reload and shutdown cancel outstanding probes, and observations from
 an obsolete configuration cannot overwrite current health. Native TLS trust is
 loaded once per daemon process; restart after changing or repairing the system
