@@ -1114,18 +1114,29 @@ impl RuntimeState {
         selections: crate::load_balancer::SelectionStats,
         test_mode: bool,
     ) -> Result<LiveRuntimeSnapshot> {
-        let mut health = state.live.read().await.clone();
+        let observations = state.live.read().await.clone();
         let mut inner = self.inner.write().await;
         let applied = inner
             .applied
             .clone()
             .context("Runtime configuration not initialized")?;
-        health.retain(|id, _| applied.config.proxies.iter().any(|proxy| proxy.id == *id));
         // The public surface publishes typed health observations, never opaque
         // transport error text that could carry credentials or a health path.
-        for stats in health.values_mut() {
-            stats.last_failure_reason = None;
-        }
+        let health = applied
+            .config
+            .proxies
+            .iter()
+            .filter_map(|proxy| {
+                let stats = observations.get(&proxy.id)?;
+                Some((
+                    proxy.id.clone(),
+                    ProxyStats {
+                        last_failure_reason: None,
+                        ..stats.clone()
+                    },
+                ))
+            })
+            .collect();
         reconcile_degradation_deadline(&mut inner, self.emit_degradation_events);
         inner.observation_sequence = inner.observation_sequence.saturating_add(1);
         Ok(LiveRuntimeSnapshot {
