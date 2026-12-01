@@ -296,6 +296,10 @@ def qualify_daemon(binary, env, log, resources, baseline, stop_signal):
                             and {old_set, old_set + "_tmp"}.isdisjoint(set_names),
                             "replacement left predecessor firewall objects behind")
                     print("PASS replacement recovered the old chain and both sets before traffic")
+                # A direct localhost readiness probe must never become a
+                # CONNECT to the listener's own address.
+                with socket.create_connection(("127.0.0.1", listen_port), timeout=4) as probe:
+                    require(probe.recv(1) == b"", "unexpected data on a non-redirected connection")
                 exchange("selected.test", UPSTREAM, "target through CONNECT")
                 exchange("shared.test", UPSTREAM, "unlisted hostname sharing the target address")
                 exchange("unlisted.test", CLIENT, "distinct unlisted address stays direct")

@@ -1520,8 +1520,7 @@ fn get_original_dst(stream: &TcpStream) -> Result<SocketAddr> {
     // with RUST_PROXY_TEST_ORIGINAL_DST set, the injected destination replaces
     // the SO_ORIGINAL_DST lookup. It is probed first because some kernels
     // return a spurious success (the socket's own address) instead of failing
-    // on connections that never traversed iptables REDIRECT. With the envs
-    // unset this is a no-op and production behavior is byte-identical.
+    // on connections that never traversed iptables REDIRECT.
     if let Some(addr) = test_original_dst_fallback() {
         return Ok(addr);
     }
@@ -1548,7 +1547,15 @@ fn get_original_dst(stream: &TcpStream) -> Result<SocketAddr> {
 
         let ip = std::net::Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
         let port = u16::from_be(addr.sin_port);
-        Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+        let original = SocketAddr::V4(SocketAddrV4::new(ip, port));
+        // Linux can return the listener itself for a local, unredirected
+        // connection. Forwarding that destination in direct mode would open
+        // another connection to this listener for every accepted connection.
+        anyhow::ensure!(
+            original != stream.local_addr()?,
+            "Socket was connected directly to the transparent proxy listener"
+        );
+        Ok(original)
     }
 }
 
