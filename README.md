@@ -54,20 +54,24 @@ cargo build --release
 # Initialize config
 ./target/release/rust_proxy init
 
+# Preserve the same config and state when starting privileged commands
+RP_CONFIG="${RUST_PROXY_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/rust_proxy/config.toml}"
+RP_STATE="${RUST_PROXY_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/rust_proxy}"
+
 # Add a proxy (plain credentials)
 ./target/release/rust_proxy proxy add mesh-us us-wa.proxymesh.com:31280 \
   --username YOUR_USER --password YOUR_PASS
 
 # Activate + start daemon
 ./target/release/rust_proxy activate --select
-sudo ./target/release/rust_proxy daemon
+sudo ./target/release/rust_proxy --config "$RP_CONFIG" --state-dir "$RP_STATE" daemon
 
 # Verify
 ./target/release/rust_proxy status
 ./target/release/rust_proxy list
 
 # Deactivate (clears iptables/ipset if root)
-sudo ./target/release/rust_proxy deactivate
+sudo ./target/release/rust_proxy --config "$RP_CONFIG" --state-dir "$RP_STATE" deactivate
 ```
 
 ## Design Philosophy
@@ -127,9 +131,37 @@ sudo cp target/release/rust_proxy /usr/local/bin/
 2. Run `rust_proxy init` to create `~/.config/rust_proxy/config.toml`.
 3. Add at least one proxy with `rust_proxy proxy add ...`.
 4. Activate a proxy with `rust_proxy activate --select`.
-5. Run `sudo rust_proxy daemon` to apply machine-wide routing.
+5. Run the daemon with the config and state paths printed by `init`, passing
+   both explicitly through `sudo`:
+
+   ```bash
+   sudo rust_proxy --config "$HOME/.config/rust_proxy/config.toml" \
+     --state-dir "$HOME/.local/state/rust_proxy" daemon
+   ```
+
+   Substitute the printed paths if you use XDG or environment overrides.
 
 ## Commands
+
+### Select configuration and state
+
+Every command accepts `--config PATH` and `--state-dir DIR`, before or after the
+subcommand. Each flag overrides its corresponding environment variable; an
+omitted flag retains the existing environment or XDG default independently.
+The config path does not implicitly choose a state directory.
+
+```bash
+rust_proxy --config ./config.toml --state-dir ./state init
+rust_proxy proxy add mesh-us us-wa.proxymesh.com:31280 --config ./config.toml
+rust_proxy status --config ./config.toml --state-dir ./state --json
+sudo rust_proxy --config ./config.toml --state-dir ./state daemon
+rust_proxy reload --config ./config.toml --state-dir ./state
+```
+
+Use the same pair for daemon startup, status, reload, activation, and
+deactivation. Pass both paths explicitly through `sudo`, whose environment and
+home directory can differ from your shell. Generated and installed services
+record the selected paths, including paths containing spaces.
 
 ### `rust_proxy init`
 Create a default config if missing.
@@ -294,6 +326,12 @@ sudo rust_proxy reload
 
 The response confirms `signal_sent`; inspect `status` for the actual reload
 result. Explicit CLI reload requires Linux pidfd support (Linux 5.3 or newer).
+
+Relative and absolute paths, directory aliases, and file symlinks that resolve
+to the same configuration identify the same running daemon. A different file
+with identical contents remains a different configuration and cannot authorize
+reload. Status continues to expose the last applied configuration while an
+editor temporarily removes an ordinary configuration filename.
 
 The daemon also watches the configuration file, including atomic replacement
 by an editor or CLI command. Symlinked configurations are watched at both the
@@ -490,13 +528,14 @@ removal support `--dry-run` without creating or changing files.
 ## Configuration
 
 Config file location (precedence order):
-1. `--config <path>` flag where a command offers one (e.g. `service generate`)
+1. Global `--config <path>` flag (available on every command)
 2. `RUST_PROXY_CONFIG` environment variable — this is what `service generate`
    emits into systemd units, so service runs read the same file as manual runs
 3. `~/.config/rust_proxy/config.toml` (XDG default)
 
-State file location (not affected by `RUST_PROXY_CONFIG`):
-- `~/.local/state/rust_proxy/state.json`
+State file location (selected independently of the config path):
+- Global `--state-dir <directory>` takes precedence over `RUST_PROXY_STATE_DIR`.
+- Without either override, statistics use `~/.local/state/rust_proxy/state.json`.
 - The live observation is in `runtime.json` in the same directory.
 - `RUST_PROXY_STATE_DIR` overrides that directory. Daemon and diagnostic CLI
   runs need the same config path and readable state directory to share a live
@@ -617,8 +656,8 @@ uses an existing config in `/etc/rust_proxy` and a state directory in `/var/lib`
 
 ```bash
 sudo install -d -m 0750 /var/lib/rust_proxy
-sudo env RUST_PROXY_STATE_DIR=/var/lib/rust_proxy \
-  rust_proxy service install --config /etc/rust_proxy/config.toml
+sudo rust_proxy --state-dir /var/lib/rust_proxy \
+  service install --config /etc/rust_proxy/config.toml
 ```
 
 Add `--dry-run` to preview the unit and installation steps. Installation verifies
@@ -629,8 +668,8 @@ unit for manual review. To update an installed unit after changing the binary,
 config path, or state path, add `--replace`:
 
 ```bash
-sudo env RUST_PROXY_STATE_DIR=/var/lib/rust_proxy \
-  rust_proxy service install --config /etc/rust_proxy/config.toml --replace
+sudo rust_proxy --state-dir /var/lib/rust_proxy \
+  service install --config /etc/rust_proxy/config.toml --replace
 ```
 
 Replacement validates the generated unit first, preserves an independent backup
