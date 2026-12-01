@@ -51,24 +51,32 @@ cargo install --git https://github.com/Dicklesworthstone/rust_proxy.git
 # Build
 cargo build --release
 
-# Initialize config
-./target/release/rust_proxy init
-
-# Preserve the same config and state when starting privileged commands
+# Choose the same config and state for every command
 RP_CONFIG="${RUST_PROXY_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/rust_proxy/config.toml}"
 RP_STATE="${RUST_PROXY_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/rust_proxy}"
 
+# Initialize config
+./target/release/rust_proxy --config "$RP_CONFIG" --state-dir "$RP_STATE" init
+
 # Add a proxy (plain credentials)
-./target/release/rust_proxy proxy add mesh-us us-wa.proxymesh.com:31280 \
+./target/release/rust_proxy --config "$RP_CONFIG" --state-dir "$RP_STATE" \
+  proxy add mesh-us us-wa.proxymesh.com:31280 \
   --username YOUR_USER --password YOUR_PASS
 
-# Activate + start daemon
-./target/release/rust_proxy activate --select
-sudo ./target/release/rust_proxy --config "$RP_CONFIG" --state-dir "$RP_STATE" daemon
+# Activate before starting the daemon
+./target/release/rust_proxy --config "$RP_CONFIG" --state-dir "$RP_STATE" activate mesh-us
 
+# Keep the daemon running in this terminal
+sudo ./target/release/rust_proxy --config "$RP_CONFIG" --state-dir "$RP_STATE" daemon
+```
+
+In another terminal, return to the same checkout and set `RP_CONFIG` and
+`RP_STATE` to the same paths before running:
+
+```bash
 # Verify
-./target/release/rust_proxy status
-./target/release/rust_proxy list
+sudo ./target/release/rust_proxy --config "$RP_CONFIG" --state-dir "$RP_STATE" status
+./target/release/rust_proxy --config "$RP_CONFIG" --state-dir "$RP_STATE" list
 
 # Deactivate (clears iptables/ipset if root)
 sudo ./target/release/rust_proxy --config "$RP_CONFIG" --state-dir "$RP_STATE" deactivate
@@ -128,18 +136,18 @@ sudo cp target/release/rust_proxy /usr/local/bin/
 ## Quick Start
 
 1. Build or install `rust_proxy`.
-2. Run `rust_proxy init` to create `~/.config/rust_proxy/config.toml`.
-3. Add at least one proxy with `rust_proxy proxy add ...`.
-4. Activate a proxy with `rust_proxy activate --select`.
-5. Run the daemon with the config and state paths printed by `init`, passing
-   both explicitly through `sudo`:
+2. Choose one configuration file and one state directory. Follow the complete
+   [selected-path workflow below](#select-configuration-and-state), repeating
+   both path options for every command.
+3. Initialize the configuration, add an upstream proxy, then activate it.
+4. Start the daemon with `sudo` and keep it running in that terminal.
+5. Use another terminal with the same paths to inspect status, reload, or
+   deactivate routing. Live checks of a root-run daemon require `sudo`.
 
-   ```bash
-   sudo rust_proxy --config "$HOME/.config/rust_proxy/config.toml" \
-     --state-dir "$HOME/.local/state/rust_proxy" daemon
-   ```
-
-   Substitute the printed paths if you use XDG or environment overrides.
+`init` reports the configuration path and the **state-file** path. For
+`--state-dir`, use the directory containing that state file: for example,
+`/home/me/.local/state/rust_proxy`, not `/home/me/.local/state/rust_proxy/state.json`.
+This also applies when selecting existing XDG or environment-based locations.
 
 ## Commands
 
@@ -152,16 +160,33 @@ The config path does not implicitly choose a state directory.
 
 ```bash
 rust_proxy --config ./config.toml --state-dir ./state init
-rust_proxy proxy add mesh-us us-wa.proxymesh.com:31280 --config ./config.toml
-rust_proxy status --config ./config.toml --state-dir ./state --json
+rust_proxy --config ./config.toml --state-dir ./state \
+  proxy add mesh-us us-wa.proxymesh.com:31280
+rust_proxy --config ./config.toml --state-dir ./state activate mesh-us
+
+# Keep the daemon running in this terminal
 sudo rust_proxy --config ./config.toml --state-dir ./state daemon
-rust_proxy reload --config ./config.toml --state-dir ./state
+```
+
+In another terminal, change to the same working directory, or substitute the
+same absolute paths:
+
+```bash
+sudo rust_proxy status --config ./config.toml --state-dir ./state --json
+sudo rust_proxy reload --config ./config.toml --state-dir ./state
+sudo rust_proxy deactivate --config ./config.toml --state-dir ./state
 ```
 
 Use the same pair for daemon startup, status, reload, activation, and
 deactivation. Pass both paths explicitly through `sudo`, whose environment and
 home directory can differ from your shell. Generated and installed services
 record the selected paths, including paths containing spaces.
+
+Live status verifies the daemon's listener through `/proc/<pid>/fd`; reload
+also signals that process. Use `sudo` for these operations when the daemon
+runs as root. Editing an operator-owned configuration and activating a proxy
+can remain unprivileged. For the individual command examples below, append
+your `--config` and `--state-dir` selections.
 
 ### `rust_proxy init`
 Create a default config if missing.
