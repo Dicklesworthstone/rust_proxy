@@ -830,6 +830,13 @@ Each TCP connection attempt has a five-second deadline. Timeouts and socket
 errors follow the configured retry/backoff policy, within the same ten-second
 overall CONNECT establishment deadline. Retries cannot extend that total budget.
 
+Native DNS lookups for routing discovery, proxy connections, health probes,
+diagnostics, and provider feeds share a limit of 32 resolver workers. Waiting for
+a worker counts against the caller's deadline. If an operating-system lookup
+outlives its caller, it keeps its worker slot until it returns; repeated timeouts
+cannot accumulate unlimited resolver work. Literal IPv4 and IPv6 endpoints
+bypass that queue and remain usable when all resolver workers are occupied.
+
 Health checks use the same authenticated, bounded CONNECT parser as forwarding.
 `407` means the proxy is unusable with the configured credentials. A `GET http://...`
 target sends an absolute-form proxy request; `GET https://...` establishes an

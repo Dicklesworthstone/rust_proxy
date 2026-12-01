@@ -2301,7 +2301,10 @@ mod tests {
             port: address.port(),
         };
         let result = check_target_reachable(1000, &target).await;
-        assert!(!result.success, "a closed target cannot be reported reachable");
+        assert!(
+            !result.success,
+            "a closed target cannot be reported reachable"
+        );
         assert!(result
             .failure_reason
             .as_deref()

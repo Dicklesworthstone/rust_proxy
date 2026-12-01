@@ -10,15 +10,36 @@ const MAX_FEED_BYTES: usize = 16 * 1024 * 1024;
 type FeedClient = futures::future::Shared<
     futures::future::BoxFuture<'static, std::result::Result<reqwest::Client, String>>,
 >;
+/// Provider feeds share the same native DNS worker budget as proxy traffic.
+/// Cancelling a request must not release a resolver slot while getaddrinfo is
+/// still running on Tokio's blocking pool.
+struct FeedResolver;
+
+impl reqwest::dns::Resolve for FeedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let addresses = crate::dns::lookup_socket_addrs(name.as_str(), 0)
+                .await
+                .map_err(anyhow::Error::into_boxed_dyn_error)?;
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn feed_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent(crate::USER_AGENT)
+        .dns_resolver(std::sync::Arc::new(FeedResolver))
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+}
+
 static FEED_CLIENT: LazyLock<FeedClient> = LazyLock::new(|| {
     // Native TLS trust discovery can perform blocking filesystem I/O. Its one
     // owned constructor survives a timed-out caller; later probes adopt its
     // result instead of spawning another stalled trust reader.
     let task = tokio::task::spawn_blocking(|| {
-        reqwest::Client::builder()
-            .user_agent(crate::USER_AGENT)
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10))
+        feed_client_builder()
             .build()
             .map_err(|error| format!("Failed building provider-feed HTTP client: {error}"))
     });
@@ -256,6 +277,53 @@ mod tests {
             }
             server.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn feed_client_resolves_hostnames_and_preserves_the_requested_port() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).await?;
+                request.push(byte[0]);
+                anyhow::ensure!(request.len() <= 4096, "unexpectedly large request");
+            }
+            let request = String::from_utf8(request)?;
+            assert!(request.starts_with("GET /ranges?source=test HTTP/1.1\r\n"));
+            assert!(request
+                .to_ascii_lowercase()
+                .contains(&format!("\r\nhost: localhost:{port}\r\n")));
+            assert!(request.contains(crate::USER_AGENT));
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n192.0.2.0/24\n",
+                )
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        // Exercise the production resolver and request settings through a real
+        // HTTP connection. Test isolation must not depend on shell proxy env.
+        let client = feed_client_builder().no_proxy().build()?;
+        let request = async {
+            let response = client
+                .get(format!("http://localhost:{port}/ranges?source=test"))
+                .send()
+                .await?;
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            assert_eq!(response.text().await?, "192.0.2.0/24\n");
+            Ok::<_, anyhow::Error>(())
+        };
+        let result = tokio::time::timeout(Duration::from_secs(5), request).await;
+        if !matches!(result, Ok(Ok(()))) {
+            server.abort();
+        }
+        result??;
+        tokio::time::timeout(Duration::from_secs(1), server).await???;
+        Ok(())
     }
 
     #[test]
