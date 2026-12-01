@@ -56,6 +56,12 @@ use state::{HealthStatus, RuntimeState, State, StateStore};
     about = "Machine-wide proxy selector for targeted domains"
 )]
 struct Cli {
+    /// Configuration file (overrides RUST_PROXY_CONFIG and the XDG default)
+    #[arg(long, global = true, value_name = "PATH")]
+    config: Option<PathBuf>,
+    /// State directory (overrides RUST_PROXY_STATE_DIR and the XDG default)
+    #[arg(long, global = true, value_name = "DIR")]
+    state_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -362,9 +368,6 @@ impl RangeProviderArg {
 enum ServiceAction {
     /// Verify and install a hardened systemd unit, then reload systemd
     Install {
-        /// Config used by the installed daemon (defaults to the standard config path)
-        #[arg(long)]
-        config: Option<PathBuf>,
         /// Back up and replace a differing installed unit after validation
         #[arg(long)]
         replace: bool,
@@ -383,9 +386,6 @@ enum ServiceAction {
         /// Group to run service as
         #[arg(long, default_value = "root")]
         group: String,
-        /// Path to config file (defaults to standard config path)
-        #[arg(long)]
-        config: Option<PathBuf>,
         /// Apply security hardening in the generated service
         #[arg(long)]
         hardened: bool,
@@ -456,6 +456,7 @@ async fn async_main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    config::select_command_paths(cli.config, cli.state_dir)?;
 
     match cli.command {
         Commands::Init { force } => {
@@ -628,6 +629,8 @@ fn init_config(force: bool, output: &OutputDispatcher) -> Result<()> {
             "[bold cyan]rust_proxy[/] initialized successfully!\n\n\
              [bold]Config:[/]  {}\n\
              [bold]State:[/]   {}\n\n\
+             Repeat the selected [dim]--config[/] and [dim]--state-dir[/] options for every step below. \
+             Pass both paths explicitly when using [dim]sudo[/].\n\n\
              [bold]Next steps:[/]\n\
              1. Add a proxy:    [dim]rust_proxy proxy add <id> <host:port>[/]\n\
              2. Add targets:    [dim]rust_proxy targets add <domain>[/]\n\
@@ -1423,7 +1426,9 @@ async fn activate_cmd(
     if run {
         run_daemon().await?;
     } else {
-        println!("Run `sudo rust_proxy daemon` to apply machine-wide routing.");
+        println!("To apply machine-wide routing, run `sudo rust_proxy daemon` with both selected path options passed explicitly:");
+        println!("  --config: {}", config::config_path()?.display());
+        println!("  --state-dir: {}", config::state_dir()?.display());
     }
 
     Ok(())
@@ -1466,7 +1471,9 @@ fn deactivate_cmd(keep_rules: bool, dry_run: bool, output: &OutputDispatcher) ->
                 "Remaining: iptables chain '{}' and ipset '{}'.",
                 chain_name, ipset_name
             );
-            eprintln!("Re-run with sudo to remove them: sudo rust_proxy deactivate");
+            eprintln!("Re-run `sudo rust_proxy deactivate` with both selected path options passed explicitly:");
+            eprintln!("  --config: {}", config_path.display());
+            eprintln!("  --state-dir: {}", config::state_dir()?.display());
             std::process::exit(1);
         }
         DeactivateAction::NoteKept => {
@@ -4375,13 +4382,9 @@ fn completion_shell(shell: Option<Shell>) -> Result<util::Shell> {
 
 fn service_cmd(action: ServiceAction, output: &OutputDispatcher) -> Result<()> {
     match action {
-        ServiceAction::Install {
-            config,
-            replace,
-            dry_run,
-        } => {
+        ServiceAction::Install { replace, dry_run } => {
             let unit_dir = std::path::Path::new("/etc/systemd/system");
-            let unit = render_service(config, "root", "root", true)?;
+            let unit = render_service("root", "root", true)?;
             if dry_run {
                 println!("{unit}");
                 if replace {
@@ -4412,24 +4415,15 @@ fn service_cmd(action: ServiceAction, output: &OutputDispatcher) -> Result<()> {
             output: output_path,
             user,
             group,
-            config,
             hardened,
-        } => service_generate(output_path, user, group, config, hardened, output),
+        } => service_generate(output_path, user, group, hardened, output),
     }
 }
 
-fn render_service(
-    config: Option<PathBuf>,
-    user: &str,
-    group: &str,
-    hardened: bool,
-) -> Result<String> {
+fn render_service(user: &str, group: &str, hardened: bool) -> Result<String> {
     let binary_path =
         std::env::current_exe().context("Failed to resolve current executable path")?;
-    let config_path = match config {
-        Some(path) => path,
-        None => config::config_path()?,
-    };
+    let config_path = config::config_path()?;
 
     util::generate_service_file(&binary_path, &config_path, user, group, hardened)
 }
@@ -4438,11 +4432,10 @@ fn service_generate(
     output_path: PathBuf,
     user: String,
     group: String,
-    config: Option<PathBuf>,
     hardened: bool,
     output: &OutputDispatcher,
 ) -> Result<()> {
-    let service_content = render_service(config, &user, &group, hardened)?;
+    let service_content = render_service(&user, &group, hardened)?;
     std::fs::write(&output_path, service_content)
         .with_context(|| format!("Failed to write {}", output_path.display()))?;
 
