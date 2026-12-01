@@ -1155,18 +1155,18 @@ pub fn chain_snapshot(chain_name: &str) -> Result<ChainSnapshot> {
     }
 }
 
-/// Existence alone is not routing: require the owned OUTPUT jump, matching
-/// ipset and the TCP REDIRECT to the actually applied listener port.
+/// Existence alone is not routing: require the first, unique owned OUTPUT
+/// jump, matching ipset and the TCP REDIRECT to the applied listener port.
 pub fn routing_rules_active(chain: &str, ipset: &str, port: u16) -> Result<bool> {
     validate_chain_name(chain)?;
     validate_ipset_name(ipset)?;
-    if !ipset_present(ipset)? {
+    if !ipset_present(ipset)? || !output_jump_active(chain)? {
         return Ok(false);
     }
     let port = port.to_string();
-    for args in [
-        vec!["-t", "nat", "-C", "OUTPUT", "-j", chain],
-        vec![
+    match run(
+        "iptables",
+        &[
             "-t",
             "nat",
             "-C",
@@ -1183,14 +1183,50 @@ pub fn routing_rules_active(chain: &str, ipset: &str, port: u16) -> Result<bool>
             "--to-ports",
             &port,
         ],
-    ] {
-        match run("iptables", &args) {
-            Ok(_) => {}
-            Err(error) if is_missing(&error, "iptables", true) => return Ok(false),
-            Err(error) => return Err(error.context("Could not verify applied routing rules")),
+    ) {
+        Ok(_) => Ok(true),
+        Err(error) if is_missing(&error, "iptables", true) => Ok(false),
+        Err(error) => Err(error.context("Could not verify applied routing rules")),
+    }
+}
+
+/// A present jump can be bypassed by an earlier RETURN or another firewall
+/// policy. Inspect its position instead of merely asking whether it exists.
+/// Later qualified jumps and unrelated rules belong to their respective owners.
+fn output_jump_active(chain: &str) -> Result<bool> {
+    match run("iptables", &["-t", "nat", "-S", "OUTPUT"]) {
+        Ok(output) => Ok(has_first_unique_output_jump(&output, chain)),
+        Err(error) if is_missing(&error, "iptables", false) => Ok(false),
+        Err(error) => Err(error.context("Could not verify routing generation OUTPUT entry point")),
+    }
+}
+
+fn has_first_unique_output_jump(output: &str, chain: &str) -> bool {
+    let expected = ["-A", "OUTPUT", "-j", chain];
+    let mut saw_policy = false;
+    let mut saw_jump = false;
+    for line in output.lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.is_empty() {
+            continue;
+        }
+        if !saw_policy
+            && !saw_jump
+            && matches!(fields.as_slice(), ["-P", "OUTPUT", "ACCEPT" | "DROP"])
+        {
+            saw_policy = true;
+            continue;
+        }
+        if !saw_jump {
+            if fields != expected {
+                return false;
+            }
+            saw_jump = true;
+        } else if !matches!(fields.as_slice(), ["-A", "OUTPUT", _, ..]) || fields == expected {
+            return false;
         }
     }
-    Ok(true)
+    saw_jump
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1201,7 +1237,8 @@ pub struct OwnedRoutingGeneration {
 
 /// Inspect a complete live owned generation, including its target membership.
 /// A matching destination list alone is insufficient: a missing bypass mark,
-/// extra rule, misplaced REDIRECT or foreign set must never count as a commit.
+/// extra rule, misplaced REDIRECT, preempted OUTPUT jump or foreign set must
+/// never count as a commit.
 /// `None` means that the observed routing is not a complete known shape.
 pub fn owned_routing_generation(
     chain: &str,
@@ -1231,14 +1268,13 @@ pub fn owned_routing_generation(
         return Ok(None);
     };
     require_owned_set_shape(&temporary_name, &temporary)?;
-    match run("iptables", &["-t", "nat", "-C", "OUTPUT", "-j", chain]) {
-        Ok(_) => Ok(Some(OwnedRoutingGeneration {
-            upstream_exclusions: excluded,
-            target_entries,
-        })),
-        Err(error) if is_missing(&error, "iptables", true) => Ok(None),
-        Err(error) => Err(error.context("Could not verify routing generation OUTPUT jump")),
+    if !output_jump_active(chain)? {
+        return Ok(None);
     }
+    Ok(Some(OwnedRoutingGeneration {
+        upstream_exclusions: excluded,
+        target_entries,
+    }))
 }
 
 fn parse_owned_routing_exclusions(
@@ -1791,19 +1827,37 @@ wait
                 }
                 Ok(complete_generation_rules())
             }
-            ("iptables", ["-t", "nat", "-C", "OUTPUT", "-j", "VERIFY_CHAIN"]) => {
-                if fault == "jump-absent" {
+            ("iptables", ["-t", "nat", "-S", "OUTPUT"]) => {
+                if fault == "output-absent" {
                     return Err(test_command_failure(
                         "iptables",
                         1,
-                        "Bad rule (does a matching rule exist in that chain?)",
+                        "No chain/target/match by that name",
                     ));
                 }
                 if fault == "jump-permission" {
                     return Err(test_command_failure("iptables", 1, "Permission denied"));
                 }
-                Ok(String::new())
+                let jump = "-A OUTPUT -j VERIFY_CHAIN\n";
+                let rules = match fault {
+                    "jump-absent" => String::new(),
+                    "jump-preempted-return" => format!("-A OUTPUT -j RETURN\n{jump}"),
+                    "jump-preempted-foreign" => format!("-A OUTPUT -j FOREIGN_CHAIN\n{jump}"),
+                    "jump-preempted-mark" => {
+                        format!("-A OUTPUT -m mark --mark 0x1234 -j RETURN\n{jump}")
+                    }
+                    "jump-qualified-first" => "-A OUTPUT -p tcp -j VERIFY_CHAIN\n".into(),
+                    "jump-duplicate" => format!("{jump}-A OUTPUT -j FOREIGN_CHAIN\n{jump}"),
+                    "jump-foreign-later" => format!("{jump}-A OUTPUT -j FOREIGN_CHAIN\n"),
+                    "jump-qualified-later" => format!("{jump}-A OUTPUT -p udp -j VERIFY_CHAIN\n"),
+                    _ => jump.into(),
+                };
+                Ok(format!("-P OUTPUT ACCEPT\n{rules}"))
             }
+            (
+                "iptables",
+                ["-t", "nat", "-C", "VERIFY_CHAIN", "-p", "tcp", "-m", "set", "--match-set", "verify_set", "dst", "-j", "REDIRECT", "--to-ports", "12345"],
+            ) => Ok(String::new()),
             ("ipset", ["list", name]) if matches!(*name, "verify_set" | "verify_set_tmp") => {
                 let prefix = if *name == "verify_set_tmp" {
                     "temporary"
@@ -1849,6 +1903,7 @@ wait
             "temporary-absent",
             "temporary-permission",
             "temporary-shape",
+            "output-absent",
             "jump-absent",
             "jump-permission",
         ] {
@@ -1880,6 +1935,74 @@ wait
             } else {
                 assert!(result.is_err(), "{fault}");
             }
+        }
+    }
+
+    #[test]
+    fn owned_generation_and_status_refuse_preempted_or_duplicate_output_jumps() {
+        for (fault, active) in [
+            ("", true),
+            ("jump-foreign-later", true),
+            ("jump-qualified-later", true),
+            ("jump-absent", false),
+            ("jump-preempted-return", false),
+            ("jump-preempted-foreign", false),
+            ("jump-preempted-mark", false),
+            ("jump-qualified-first", false),
+            ("jump-duplicate", false),
+        ] {
+            GENERATION_INSPECTION_FAULT.with(|value| value.set(fault));
+            with_test_spawn(generation_inspection_command, || {
+                assert_eq!(
+                    owned_routing_generation(
+                        "VERIFY_CHAIN",
+                        "verify_set",
+                        12345,
+                        Some(SelfExemption::Mark(DIRECT_BYPASS_MARK)),
+                    )
+                    .unwrap()
+                    .is_some(),
+                    active,
+                    "generation accepted {fault}",
+                );
+                assert_eq!(
+                    routing_rules_active("VERIFY_CHAIN", "verify_set", 12345).unwrap(),
+                    active,
+                    "status accepted {fault}",
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn output_jump_parser_requires_the_expected_rule_without_ignoring_unknown_headers() {
+        let jump = "-A OUTPUT -j VERIFY_CHAIN\n";
+        for output in [
+            jump.to_string(),
+            format!("\n-P OUTPUT ACCEPT\n{jump}\n"),
+            format!("-P OUTPUT DROP\n{jump}-A OUTPUT -m mark --mark 0x1234 -j RETURN\n"),
+        ] {
+            assert!(
+                has_first_unique_output_jump(&output, "VERIFY_CHAIN"),
+                "{output}"
+            );
+        }
+        for output in [
+            String::new(),
+            "-P OUTPUT ACCEPT\n".into(),
+            format!("-P INPUT ACCEPT\n{jump}"),
+            format!("-P OUTPUT ACCEPT\n-P OUTPUT ACCEPT\n{jump}"),
+            format!("-N FOREIGN_CHAIN\n{jump}"),
+            format!("[1:80] {jump}"),
+            format!("-A OUTPUT -c 1 80 -j VERIFY_CHAIN\n{jump}"),
+            format!("-A OUTPUT -m comment --comment qualified -j VERIFY_CHAIN\n{jump}"),
+            format!("{jump}-P OUTPUT ACCEPT\n"),
+            format!("{jump}-A INPUT -j RETURN\n"),
+        ] {
+            assert!(
+                !has_first_unique_output_jump(&output, "VERIFY_CHAIN"),
+                "{output}"
+            );
         }
     }
 

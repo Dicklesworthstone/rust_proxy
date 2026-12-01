@@ -429,6 +429,14 @@ If an older version left unmarked rules, stop that version cleanly before
 upgrading; otherwise inspect those rules and resolve the name collision
 explicitly. `cleanup-stale` does not claim unmarked objects by name alone.
 
+Verified routing also requires exactly one unconditional jump to the owned
+chain as the first rule in NAT OUTPUT. A rule inserted ahead of that jump can
+bypass proxying even while the jump and target set still exist. `status` reports
+such routing as inactive. Startup, reload, and periodic routing refresh verify
+the entry point; detected drift causes a failure exit and cleanup of owned
+resources so a supervisor can restart from a verified generation. Foreign
+rules remain untouched, including a rule that caused the drift.
+
 A startup rejected during read-only ownership checks leaves no new recovery
 receipt, so correcting the configured names allows a retry. Once acquisition
 can change kernel resources, its receipt is published first and retained after
@@ -790,10 +798,15 @@ During an upstream outage it verifies direct fallback using NAT packet counters
 and the origin's observed source address, then checks that recovery restores CONNECT. It kills the first daemon
 with SIGKILL, restarts the production binary with a different chain, ipset and
 listener port, and verifies the replacement recovers the old resources and
-routes traffic. SIGTERM must then restore the foreign firewall state and remove
-the PID file and ownership receipt. Exit 0 means the packet and teardown checks passed. Exit 77 reports
-missing Linux privileges, tools or kernel support. The test prints its binary
-hash, kernel, firewall backend and observed rules for the test record.
+routes traffic. Further crash cases reject malformed or missing configuration
+only after recovering the old redirects. The fixture also inserts a foreign
+OUTPUT RETURN and duplicates an owned jump, verifies bypass/status reporting
+and fatal drift detection, and checks cleanup plus working traffic after a
+controlled restart. SIGTERM and failure cleanup must preserve foreign firewall
+state and remove the PID file and ownership receipt. Exit 0 means the packet
+and teardown checks passed. Exit 77 reports missing Linux privileges, tools or
+kernel support. The test prints its binary hash, kernel, firewall backend and
+observed rules for the test record.
 
 ## Troubleshooting
 

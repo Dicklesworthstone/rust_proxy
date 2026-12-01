@@ -121,7 +121,7 @@ def firewall():
     return run("iptables", "-t", "nat", "-S"), run("ipset", "save")
 
 
-def write_config(config, resources):
+def write_config(config, resources, refresh_secs=3600):
     chain, ipset, listen_port = resources
     health = resources == RESTART
     config.write_text(f'''active_proxy = "peer"
@@ -131,7 +131,7 @@ id = "peer"
 url = "http://{UPSTREAM}:{PROXY_PORT}"
 [settings]
 listen_port = {listen_port}
-dns_refresh_secs = 3600
+dns_refresh_secs = {refresh_secs}
 ping_interval_secs = 3600
 ping_timeout_ms = 1000
 chain_name = "{chain}"
@@ -213,6 +213,24 @@ def isolated(binary, namespace_fds):
                 require(not path.exists(), f"owned state survived teardown: {path}")
             exchange("selected.test", CLIENT, "direct after shutdown")
             print("PASS clean teardown with foreign firewall rules and members preserved")
+
+            for failure in ("invalid", "missing"):
+                write_config(config, FIRST)
+                qualify_daemon(binary, env, log, FIRST, baseline, signal.SIGKILL,
+                               scenario=f"crash-{failure}")
+                qualify_failed_restart(binary, env, config, baseline, failure)
+
+            for drift in ("preempted", "duplicate"):
+                write_config(config, FIRST, refresh_secs=1 if drift == "duplicate" else 3600)
+                qualify_daemon(binary, env, log, FIRST, baseline, None,
+                               scenario=f"drift-{drift}", output_drift=drift)
+                write_config(config, FIRST)
+                qualify_daemon(binary, env, log, FIRST, baseline, signal.SIGTERM,
+                               scenario=f"recovered-{drift}")
+                require(firewall() == baseline,
+                        f"restart after {drift} changed foreign firewall state")
+                print(f"PASS controlled restart restored target traffic after {drift} OUTPUT drift",
+                      flush=True)
         finally:
             remote.kill()
     return 0
@@ -260,8 +278,70 @@ def qualify_direct_recovery(binary, daemon, env, log, chain, expected):
             "recovery did not establish exactly one target tunnel")
 
 
-def qualify_daemon(binary, env, log, resources, baseline, stop_signal):
+def qualify_failed_restart(binary, env, config, baseline, failure):
+    # Leave the predecessor's real REDIRECT and receipt in place, then make its
+    # configuration unusable. Recovery must not depend on parsing that file.
+    if failure == "invalid":
+        config.write_text("[settings\ninvalid = true\n")
+    else:
+        config.rename(WORK / "config.saved-before-missing.toml")
+    restarted = subprocess.run([binary, "daemon"], env=env, text=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+    require(restarted.returncode > 0,
+            f"restart with {failure} config did not reject startup: {restarted.stdout}")
+    require(firewall() == baseline,
+            f"restart with {failure} config left stale routing: {restarted.stdout}")
+    for path in (PID_FILE, RECEIPT):
+        require(not path.exists(), f"{failure} config recovery retained owned state: {path}")
+    exchange("selected.test", CLIENT, f"direct after rejected {failure}-config restart")
+    print(f"PASS rejected {failure} config after recovering predecessor firewall state", flush=True)
+
+
+def qualify_output_drift(binary, daemon, env, chain, baseline, drift):
+    foreign_rule = None
+    if drift == "preempted":
+        run("iptables", "-t", "nat", "-I", "OUTPUT", "1", "-m", "comment",
+            "--comment", "rp-foreign-preemption", "-j", "RETURN")
+        foreign_rule = next(line for line in run("iptables", "-t", "nat", "-S", "OUTPUT").splitlines()
+                            if line.startswith("-A OUTPUT "))
+        # The owned jump still exists, but a real client now bypasses it. Status
+        # must reject this shape even before a reload or refresh notices drift.
+        run("iptables", "-t", "nat", "-C", "OUTPUT", "-j", chain)
+        exchange("selected.test", CLIENT, "foreign OUTPUT RETURN bypasses the existing owned jump")
+    else:
+        run("iptables", "-t", "nat", "-A", "OUTPUT", "-j", chain)
+
+    if drift == "preempted":
+        status = json.loads(run(binary, "status", "--json", env=env))
+        require(status["rules_active"] is False, f"status accepted {drift} OUTPUT routing")
+        require(daemon.poll() is None, "daemon exited before the requested drift verification")
+        daemon.send_signal(signal.SIGHUP)
+    # The duplicate case receives no signal or config edit: periodic refresh
+    # must detect drift even when every DNS answer and exclusion is unchanged.
+    exit_status = daemon.wait(timeout=15)
+    require(exit_status > 0, f"{drift} routing drift did not cause a failure exit: {exit_status}")
+    rules, members = firewall()
+    if foreign_rule is not None:
+        lines = rules.splitlines()
+        require(lines.count(foreign_rule) == 1, "daemon changed the preempting foreign rule")
+        lines.remove(foreign_rule)
+        require(lines == baseline[0].splitlines() and members == baseline[1],
+                "drift cleanup changed foreign state or left owned resources")
+        # This fixture owns the fault injection. The daemon must leave it alone;
+        # remove it explicitly only after verifying that preservation above.
+        run("iptables", "-t", "nat", "-D", "OUTPUT", "-m", "comment",
+            "--comment", "rp-foreign-preemption", "-j", "RETURN")
+    require(firewall() == baseline, f"{drift} cleanup did not remove every owned jump and set")
+    for path in (PID_FILE, RECEIPT):
+        require(not path.exists(), f"{drift} cleanup retained owned state: {path}")
+    exchange("selected.test", CLIENT, f"direct after {drift} routing cleanup")
+    print(f"PASS fatal {drift} OUTPUT drift detected with foreign policies preserved", flush=True)
+
+
+def qualify_daemon(binary, env, log, resources, baseline, stop_signal,
+                   scenario=None, output_drift=None):
     chain, ipset, listen_port = resources
+    scenario = scenario or chain
     # Exercise normal custom-domain onboarding, including the canonical name
     # that reaches DNS and the absence of an inferred provider.
     added = json.loads(run(binary, "targets", "add", "Selected.Test.", env=env))
@@ -269,8 +349,8 @@ def qualify_daemon(binary, env, log, resources, baseline, stop_signal):
             f"unexpected custom-domain registration: {added}")
     previous_requests = log.read_text().splitlines()
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as manager, \
-            (WORK / f"{chain}.log").open("w+") as daemon_log:
-        notify_path = str(WORK / f"{chain}.notify")
+            (WORK / f"{scenario}.log").open("w+") as daemon_log:
+        notify_path = str(WORK / f"{scenario}.notify")
         manager.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         manager.bind(notify_path)
         manager.settimeout(15)
@@ -298,6 +378,9 @@ def qualify_daemon(binary, env, log, resources, baseline, stop_signal):
                 print(rules, members, sep="\n", flush=True)
                 require(rules.splitlines().count(f"-A OUTPUT -j {chain}") == 1,
                         f"expected exactly one OUTPUT jump to {chain}")
+                output_rules = [line for line in rules.splitlines() if line.startswith("-A OUTPUT ")]
+                require(output_rules[0] == f"-A OUTPUT -j {chain}",
+                        "owned OUTPUT jump did not precede foreign policies")
                 require(all(line in rules.splitlines() for line in baseline[0].splitlines())
                         and all(line in members.splitlines() for line in baseline[1].splitlines()),
                         "foreign rules or set members changed during startup")
@@ -332,6 +415,9 @@ def qualify_daemon(binary, env, log, resources, baseline, stop_signal):
                 print(f"PASS original destination: peer received {expected} twice")
                 if resources == RESTART:
                     qualify_direct_recovery(binary, daemon, env, log, chain, expected)
+                if output_drift is not None:
+                    qualify_output_drift(binary, daemon, env, chain, baseline, output_drift)
+                    return
                 daemon.send_signal(stop_signal)
                 status = daemon.wait(timeout=15)
                 if stop_signal == signal.SIGKILL:
