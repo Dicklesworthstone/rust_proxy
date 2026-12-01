@@ -382,6 +382,136 @@ async fn reload_cli_uses_live_identity_and_rejects_stale_or_foreign_snapshots() 
     Ok(())
 }
 
+/// Operational identity must refer to the same configuration through every
+/// equivalent spelling, while still refusing a different file with equal bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_cli_recognizes_relative_absolute_and_directory_alias_paths() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    require_non_root();
+    let proxy = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let listen_port = free_listen_port();
+    let home = write_test_config(proxy.port, listen_port, "path-identity")?;
+    let config_dir = home.config_path.parent().context("config directory")?;
+    let state_dir = home.temp.path().join(".state/rust_proxy");
+    let log = home.temp.path().join("identity-daemon.stderr.log");
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_rust_proxy"))
+            .arg("daemon")
+            .current_dir(config_dir)
+            .env("RUST_PROXY_CONFIG", "./config.toml")
+            .env("RUST_PROXY_STATE_DIR", &state_dir)
+            .env("RUST_PROXY_TEST_MODE", "1")
+            .env("RUST_PROXY_TEST_ORIGINAL_DST", ORIGINAL_DST)
+            .env("RUST_LOG", "debug")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log)?)
+            .spawn()?,
+    );
+    let address = ([127, 0, 0, 1], listen_port).into();
+    // Status uses the absolute path, so this first readiness check already
+    // distinguishes canonical identity from the daemon's relative spelling.
+    let mut status = reload_fields_wait(&home, &mut child, |_| true).await?;
+    assert_eq!(
+        status["daemon"]["snapshot"]["config_path"],
+        std::fs::canonicalize(&home.config_path)?
+            .to_string_lossy()
+            .as_ref()
+    );
+    let directory_alias = home.temp.path().join("configuration-alias");
+    symlink(config_dir, &directory_alias)?;
+    let file_alias = home.temp.path().join("configuration-link.toml");
+    symlink(&home.config_path, &file_alias)?;
+    let paths = [
+        home.config_path.clone(),
+        PathBuf::from("./.config/rust_proxy/config.toml"),
+        directory_alias.join("config.toml"),
+        file_alias,
+        config_dir.join("../rust_proxy/./config.toml"),
+    ];
+    let run = |args: &[&str], config_path: &Path| -> Result<std::process::Output> {
+        Ok(Command::new(env!("CARGO_BIN_EXE_rust_proxy"))
+            .args(args)
+            .current_dir(home.temp.path())
+            .env("RUST_PROXY_CONFIG", config_path)
+            .env("RUST_PROXY_STATE_DIR", &state_dir)
+            .env_remove("RUST_PROXY_OUTPUT_FORMAT")
+            .env_remove("TOON_DEFAULT_FORMAT")
+            .output()?)
+    };
+    for path in &paths {
+        let observed = run(&["status", "--json"], path)?;
+        anyhow::ensure!(observed.status.success(), "status failed for {path:?}");
+        let observed: serde_json::Value = serde_json::from_slice(&observed.stdout)?;
+        assert_eq!(observed["daemon"]["status"], "ready", "{path:?}");
+        assert_eq!(
+            observed["daemon"]["snapshot"]["identity"]["pid"],
+            child.0.id()
+        );
+
+        let generation = reload_fields_generation(&status)?;
+        let sent = run(&["reload"], path)?;
+        anyhow::ensure!(
+            sent.status.success(),
+            "reload failed for {path:?}: {}",
+            String::from_utf8_lossy(&sent.stderr)
+        );
+        let sent: serde_json::Value = serde_json::from_slice(&sent.stdout)?;
+        assert_eq!(sent["signal_sent"], true, "{path:?}");
+        assert_eq!(sent["pid"], child.0.id(), "{path:?}");
+        status = reload_fields_wait(&home, &mut child, |observed| {
+            reload_fields_generation(observed).is_ok_and(|next| next > generation)
+        })
+        .await?;
+        tunnel_attempt(address).await?;
+    }
+
+    let foreign = home.temp.path().join("other-config.toml");
+    std::fs::copy(&home.config_path, &foreign)?;
+    let signals_before = read_stderr(&log).matches("SIGHUP received").count();
+    assert_eq!(signals_before, paths.len());
+    let observed = run(&["status", "--json"], &foreign)?;
+    anyhow::ensure!(observed.status.success(), "foreign status failed");
+    let observed: serde_json::Value = serde_json::from_slice(&observed.stdout)?;
+    assert_eq!(observed["daemon"]["status"], "foreign");
+    assert_eq!(observed["daemon_running"], false);
+    let refused = run(&["reload"], &foreign)?;
+    assert!(!refused.status.success());
+    let refused: serde_json::Value = serde_json::from_slice(&refused.stdout)?;
+    assert_eq!(refused["signal_sent"], false);
+    assert!(refused["reason"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("identity is foreign")));
+    assert_eq!(
+        read_stderr(&log).matches("SIGHUP received").count(),
+        signals_before
+    );
+    tunnel_attempt(address).await?;
+
+    // Removing the ordinary filename must not stop new heartbeats or hide the
+    // last-good daemon. Preserve the file under another name, then restore it.
+    let before_missing: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state_dir.join("runtime.json"))?)?;
+    let sequence = before_missing["sequence"]
+        .as_u64()
+        .context("observation sequence")?;
+    let saved = home.config_path.with_extension("saved");
+    std::fs::rename(&home.config_path, &saved)?;
+    let missing = reload_fields_wait(&home, &mut child, |observed| {
+        observed["configured_config_error"].is_string()
+            && observed["daemon"]["snapshot"]["sequence"]
+                .as_u64()
+                .is_some_and(|next| next >= sequence.saturating_add(2))
+    })
+    .await?;
+    assert_eq!(missing["daemon"]["status"], "ready");
+    tunnel_attempt(address).await?;
+    std::fs::rename(saved, &home.config_path)?;
+    assert_alive(&mut child.0, "configuration identity aliases");
+    Ok(())
+}
+
 fn reload_fields_health<'a>(
     status: &'a serde_json::Value,
     id: &str,
