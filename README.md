@@ -649,6 +649,13 @@ absolute HTTP path: `/health` is reserved, and captures, wildcards, query string
 fragments, whitespace, and control characters are rejected by both `check` and
 daemon validation. For example, `/observability/metrics` is a valid custom path.
 
+The metrics listener admits at most 64 simultaneous connections. Each connection,
+including an idle keep-alive or incomplete HTTP request, has a ten-second total
+lifetime; scrapers can reconnect afterwards. Excess clients wait in the kernel
+listen backlog. These limits preserve file descriptors for proxy forwarding and
+state updates when metrics clients stall. Stopping the metrics server also closes
+its accepted sockets.
+
 ### Load balancing
 
 Set `settings.load_balance_strategy` to `single`, `round_robin`, `least_latency`,

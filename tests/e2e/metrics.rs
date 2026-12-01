@@ -160,6 +160,139 @@ fn metric_value(body: &str, name: &str) -> Result<f64> {
 }
 
 #[tokio::test]
+async fn stalled_metrics_clients_cannot_exhaust_daemon_forwarding_descriptors() -> Result<()> {
+    require_non_root()?;
+    let reserved = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = reserved.local_addr()?;
+    let mock = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let mut harness = metrics_harness(&mock, addr.port(), "/metrics", true).await?;
+    harness.temp_dir.disable_cleanup(true);
+    let log_path = harness
+        .temp_dir
+        .path()
+        .join("metrics-descriptor-pressure.stderr.log");
+    let log = std::fs::File::create(&log_path)?;
+    let mut daemon = command(&harness);
+    daemon
+        .arg("daemon")
+        .env("RUST_PROXY_TEST_MODE", "1")
+        .env("RUST_PROXY_TEST_METRICS", "1")
+        .env("RUST_PROXY_TEST_ORIGINAL_DST", ORIGINAL_DST)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log));
+    // Restrict only this child. The fixture and host keep their normal limits;
+    // a healthy daemon has ample descriptors for one real upstream tunnel.
+    // SAFETY: pre_exec calls only async-signal-safe setrlimit before exec and
+    // does not allocate, lock, or access parent-owned asynchronous resources.
+    unsafe {
+        daemon.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 128,
+                rlim_max: 128,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+    drop(reserved);
+    let mut child = daemon
+        .spawn()
+        .context("start descriptor-limited metrics daemon")?;
+    let mut clients = Vec::new();
+    let exercise = async {
+        wait_for_owned_runtime(&harness, &mut child).await?;
+        // A partial request forces the HTTP worker to retain each accepted
+        // socket. Excess clients may wait in the kernel's bounded backlog;
+        // they must not consume the forwarding process's descriptor budget.
+        for _ in 0..192 {
+            let mut client = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
+                .await
+                .context("metrics fixture could not queue a client")??;
+            client.write_all(b"GET /metrics HTTP/1.1\r\nHost: ").await?;
+            clients.push(client);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        relay(&harness)
+            .await
+            .context("stalled metrics clients exhausted descriptors needed for proxy forwarding")?;
+        anyhow::ensure!(
+            child.try_wait()?.is_none(),
+            "metrics pressure stopped the daemon"
+        );
+        clients.clear();
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()?
+            .get(format!("http://{addr}/metrics"))
+            .send()
+            .await?;
+        anyhow::ensure!(response.status() == reqwest::StatusCode::OK);
+        let body = response.text().await?;
+        assert_eq!(
+            metric_value(
+                &body,
+                r#"rust_proxy_bytes_sent_total{proxy="metrics-proxy"}"#
+            )?,
+            PAYLOAD.len() as f64
+        );
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    clients.clear();
+    let stopped = stop(&mut child).await;
+    exercise.with_context(|| read_log(&log_path))?;
+    stopped.with_context(|| read_log(&log_path))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_metrics_requests_expire_without_interrupting_forwarding() -> Result<()> {
+    require_non_root()?;
+    let reserved = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = reserved.local_addr()?;
+    let mock = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let harness = metrics_harness(&mock, addr.port(), "/metrics", true).await?;
+    drop(reserved);
+    let (mut child, log_path) = spawn(&harness, true)?;
+    let exercise = async {
+        wait_for_owned_runtime(&harness, &mut child).await?;
+        let mut partial = TcpStream::connect(addr).await?;
+        partial
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: ")
+            .await?;
+        let mut byte = [0];
+        let closed = tokio::time::timeout(Duration::from_secs(12), partial.read(&mut byte))
+            .await
+            .context("an incomplete HTTP request retained its metrics connection indefinitely")?;
+        anyhow::ensure!(
+            matches!(closed, Ok(0))
+                || matches!(&closed, Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset),
+            "expired metrics connection was not closed: {closed:?}"
+        );
+        relay(&harness).await?;
+        let health = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()?
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await?;
+        anyhow::ensure!(health.status() == reqwest::StatusCode::OK);
+        anyhow::ensure!(health.text().await? == "OK");
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    let stopped = stop(&mut child).await;
+    exercise.with_context(|| read_log(&log_path))?;
+    stopped.with_context(|| read_log(&log_path))?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn occupied_metrics_port_fails_before_listener_and_runtime_publication() -> Result<()> {
     require_non_root()?;
     let occupied = TcpListener::bind("127.0.0.1:0").await?;
