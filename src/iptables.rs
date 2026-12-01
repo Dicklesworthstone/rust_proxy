@@ -34,6 +34,8 @@ thread_local! {
 /// return. No scope may survive an await or move to another thread.
 struct OperationDeadline {
     previous: Option<Instant>,
+    // A scope owns thread-local state and must never migrate to another worker.
+    _same_thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl OperationDeadline {
@@ -46,13 +48,51 @@ impl OperationDeadline {
             ));
             previous
         });
-        Self { previous }
+        Self {
+            previous,
+            _same_thread: std::marker::PhantomData,
+        }
     }
 }
 
 impl Drop for OperationDeadline {
     fn drop(&mut self) {
         OPERATION_DEADLINE.with(|slot| slot.set(self.previous));
+    }
+}
+
+/// One synchronous routing publication, including its bounded recovery phase.
+/// Individual helpers may shorten these scopes but cannot start fresh budgets.
+/// The primary scope is released before recovery, so a timed-out mutation still
+/// leaves time to inspect its commit point and restore the previous generation.
+pub(crate) struct RoutingTransactionBudget {
+    deadline: Option<OperationDeadline>,
+    recovery_budget: Duration,
+    recovering: bool,
+}
+
+impl RoutingTransactionBudget {
+    pub(crate) fn new() -> Self {
+        Self::with_limits(COMMAND_TIMEOUT, Duration::from_secs(3))
+    }
+
+    pub(crate) fn with_limits(primary: Duration, recovery: Duration) -> Self {
+        Self {
+            deadline: Some(OperationDeadline::within(primary)),
+            recovery_budget: recovery,
+            recovering: false,
+        }
+    }
+
+    pub(crate) fn begin_recovery(&mut self) {
+        if self.recovering {
+            return;
+        }
+        // Drop this transaction's primary scope first. Retain any external
+        // caller deadline; it still bounds the complete nested operation.
+        drop(self.deadline.take());
+        self.deadline = Some(OperationDeadline::within(self.recovery_budget));
+        self.recovering = true;
     }
 }
 
@@ -85,6 +125,13 @@ fn dispatch(program: &str, args: &[&str], stdin_payload: Option<&str>) -> Result
 
 fn real_spawn(program: &str, args: &[&str], stdin_payload: Option<&str>) -> Result<String> {
     spawn_with_limits(program, args, stdin_payload, CommandLimits::default())
+}
+
+/// Let routing transaction tests substitute an actual stalled child process
+/// without replacing the production deadline, kill, pipe-drain or reap logic.
+#[cfg(test)]
+pub(crate) fn test_real_spawn(program: &str, args: &[&str]) -> Result<String> {
+    real_spawn(program, args, None)
 }
 
 #[derive(Clone, Copy)]
@@ -1435,6 +1482,97 @@ sleep 60
             }
             Err(error) => error,
         })
+    }
+
+    #[test]
+    fn routing_transaction_reserves_one_recovery_budget_and_reaps_timed_out_helpers() {
+        let directory = tempfile::tempdir().unwrap();
+        let pids = directory.path().join("routing-budget-pids");
+        let hanging = r#"printf '%s\n' "$$" >> "$1"; exec sleep 60"#;
+        let started = Instant::now();
+        let mut budget = RoutingTransactionBudget::with_limits(
+            Duration::from_millis(600),
+            Duration::from_millis(500),
+        );
+        assert_eq!(
+            real_spawn("/bin/sh", &["-c", "sleep 0.2; printf first"], None).unwrap(),
+            "first"
+        );
+        let error = real_spawn(
+            "/bin/sh",
+            &[
+                "-c",
+                hanging,
+                "rust-proxy-budget-test",
+                pids.to_str().unwrap(),
+            ],
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("shared firewall operation deadline"),
+            "{error:#}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        budget.begin_recovery();
+        assert_eq!(
+            real_spawn("/bin/sh", &["-c", "printf recovered"], None).unwrap(),
+            "recovered",
+            "primary expiry must leave the reserved recovery budget usable"
+        );
+        let error = real_spawn(
+            "/bin/sh",
+            &[
+                "-c",
+                hanging,
+                "rust-proxy-budget-test",
+                pids.to_str().unwrap(),
+            ],
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("shared firewall operation deadline"),
+            "{error:#}"
+        );
+        budget.begin_recovery();
+        let rejected = real_spawn(
+            "/bin/sh",
+            &[
+                "-c",
+                hanging,
+                "rust-proxy-budget-test",
+                pids.to_str().unwrap(),
+            ],
+            None,
+        )
+        .unwrap_err();
+        assert!(rejected
+            .to_string()
+            .contains("deadline exhausted before running"));
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let pids: Vec<libc::pid_t> = std::fs::read_to_string(pids)
+            .unwrap()
+            .lines()
+            .map(|line| line.parse().unwrap())
+            .collect();
+        assert_eq!(
+            pids.len(),
+            2,
+            "repeated recovery cannot launch a third helper"
+        );
+        for pid in pids {
+            assert_reaped(pid);
+            assert_process_stopped(pid);
+        }
+        drop(budget);
+        assert_eq!(
+            real_spawn("/bin/sh", &["-c", "printf cleanup"], None).unwrap(),
+            "cleanup",
+            "finished transactions must not poison the owner's cleanup budget"
+        );
     }
 
     #[test]

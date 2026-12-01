@@ -5906,6 +5906,30 @@ fn commit_owned_routing_generation(
     upstream_outcomes: Vec<SourceOutcome>,
     self_exempt: Option<iptables::SelfExemption>,
 ) -> Result<()> {
+    // This synchronous owner must finish before shutdown can join it. Share
+    // ten seconds across the entire publication and reserve at most three
+    // more for read-back/rollback, leaving teardown its own separate budget.
+    let mut budget = iptables::RoutingTransactionBudget::new();
+    commit_owned_routing_generation_with_budget(
+        config,
+        targets,
+        upstreams,
+        target_outcomes,
+        upstream_outcomes,
+        self_exempt,
+        &mut budget,
+    )
+}
+
+fn commit_owned_routing_generation_with_budget(
+    config: &AppConfig,
+    targets: &mut RouteInventory,
+    upstreams: &mut RouteInventory,
+    target_outcomes: Vec<SourceOutcome>,
+    upstream_outcomes: Vec<SourceOutcome>,
+    self_exempt: Option<iptables::SelfExemption>,
+    budget: &mut iptables::RoutingTransactionBudget,
+) -> Result<()> {
     let old_entries = targets.entries();
     let old_excluded = upstreams.entries();
     // A firewall manager can detach OUTPUT or remove a REDIRECT while leaving
@@ -5926,6 +5950,7 @@ fn commit_owned_routing_generation(
             self_exempt,
             &excluded,
         ) {
+            budget.begin_recovery();
             // A helper can time out or fail after COMMIT. Keep the old
             // generation only when its complete live chain is still proven;
             // a changed exemption list with the old published config is unsafe.
@@ -5964,6 +5989,7 @@ fn commit_owned_routing_generation(
         &config.settings.ipset_name,
         &entries,
     ) {
+        budget.begin_recovery();
         // A command timeout can arrive after swap committed. Inspect the
         // actual set before deciding whether this generation needs rollback.
         let settings = &config.settings;
@@ -6022,7 +6048,20 @@ fn commit_owned_routing_generation(
     // Successful helper exit status is not proof that another firewall writer
     // left the committed generation intact. Verify before exposing new config,
     // freshness metrics, or inventory to the rest of the daemon.
-    verify_owned_routing_generation(config, &entries, &excluded, self_exempt)?;
+    if let Err(error) = verify_owned_routing_generation(config, &entries, &excluded, self_exempt) {
+        // Successful mutations may exhaust the primary budget before read-back.
+        // Reconcile once under the reserved scope; never publish unverifiable
+        // state or start a fresh recovery timer after an earlier helper error.
+        budget.begin_recovery();
+        verify_owned_routing_generation(config, &entries, &excluded, self_exempt).map_err(
+            |inspection| {
+                RoutingCommitFatal(format!(
+                    "Cannot verify committed routing within its recovery budget after {error}: {inspection}"
+                ))
+            },
+        )?;
+        tracing::warn!(%error, "Routing generation verified during bounded recovery");
+    }
     next_targets.publish_metrics(targets);
     next_upstreams.publish_metrics(upstreams);
     metrics::IPSET_SIZE.set(entries.len() as f64);
@@ -6630,6 +6669,195 @@ mod tests {
             assert!(backend.chains.is_empty());
             assert_eq!(backend.set_restores, 0);
         });
+        Ok(())
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum RoutingPause {
+        BeforeSwap,
+        AfterNat,
+        AfterSwap,
+        FinalReadback,
+        Rollback,
+    }
+
+    thread_local! {
+        static ROUTING_PAUSES: std::cell::RefCell<Vec<RoutingPause>> = const { std::cell::RefCell::new(Vec::new()) };
+        static ROUTING_HELPER_PIDS: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    fn stalled_routing_backend(
+        program: &str,
+        args: &[&str],
+        stdin: Option<&str>,
+    ) -> Result<String> {
+        let pause = ROUTING_PAUSES.with(|pauses| {
+            let mut pauses = pauses.borrow_mut();
+            let phase = pauses.first().copied()?;
+            let should_pause = match phase {
+                RoutingPause::BeforeSwap | RoutingPause::AfterSwap => {
+                    program == "ipset" && args == ["restore"]
+                }
+                RoutingPause::AfterNat => {
+                    program == "iptables-restore"
+                        && ROUTING_BACKEND.with(|backend| backend.borrow().chains.is_empty())
+                }
+                RoutingPause::Rollback => {
+                    program == "iptables-restore"
+                        && ROUTING_BACKEND.with(|backend| backend.borrow().chains.len() == 1)
+                }
+                RoutingPause::FinalReadback => {
+                    program == "iptables"
+                        && args == ["-t", "nat", "-S", "OWNER_CHAIN"]
+                        && ROUTING_BACKEND.with(|backend| backend.borrow().set_restores > 0)
+                }
+            };
+            should_pause.then(|| pauses.remove(0))
+        });
+        let Some(pause) = pause else {
+            return routing_backend(program, args, stdin);
+        };
+        if matches!(pause, RoutingPause::AfterNat | RoutingPause::AfterSwap) {
+            routing_backend(program, args, stdin)?;
+        }
+        let pids = ROUTING_HELPER_PIDS.with(|path| path.borrow().clone().unwrap());
+        // Use a real child and the actual command runner: only its inherited
+        // transaction deadline can end this hang. No mock timeout generates
+        // the error that drives the production read-back/rollback branches.
+        iptables::test_real_spawn(
+            "/bin/sh",
+            &[
+                "-c",
+                r#"printf '%s\n' "$$" >> "$1"; exec sleep 60"#,
+                "rust-proxy-routing-test",
+                pids.to_str().unwrap(),
+            ],
+        )
+    }
+
+    fn assert_routing_helpers_reaped(pids: &std::path::Path, expected: usize) {
+        let pids: Vec<libc::pid_t> = std::fs::read_to_string(pids)
+            .unwrap()
+            .lines()
+            .map(|line| line.parse().unwrap())
+            .collect();
+        assert_eq!(pids.len(), expected);
+        for pid in pids {
+            let mut status = 0;
+            // SAFETY: the PID came from our own child; status is writable and
+            // WNOHANG prevents waiting if the command runner failed to reap it.
+            assert_eq!(
+                unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+                -1
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+        }
+    }
+
+    #[test]
+    fn routing_deadline_recovers_real_timed_out_mutations_and_readback() -> Result<()> {
+        for (pause, committed) in [
+            (RoutingPause::BeforeSwap, false),
+            (RoutingPause::AfterNat, true),
+            (RoutingPause::AfterSwap, true),
+            (RoutingPause::FinalReadback, true),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let pids = directory.path().join("routing-helper-pids");
+            ROUTING_HELPER_PIDS.with(|path| *path.borrow_mut() = Some(pids.clone()));
+            ROUTING_PAUSES.with(|pauses| *pauses.borrow_mut() = vec![pause]);
+            let (config, mut targets, mut upstreams) = owner_fixture();
+            let (target_outcomes, upstream_outcomes) = next_owner_outcomes();
+            let started = std::time::Instant::now();
+            let result = iptables::with_test_spawn(stalled_routing_backend, || {
+                let mut budget = iptables::RoutingTransactionBudget::with_limits(
+                    Duration::from_millis(500),
+                    Duration::from_millis(500),
+                );
+                commit_owned_routing_generation_with_budget(
+                    &config,
+                    &mut targets,
+                    &mut upstreams,
+                    target_outcomes,
+                    upstream_outcomes,
+                    Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+                    &mut budget,
+                )
+            });
+            assert!(started.elapsed() < Duration::from_secs(3), "{pause:?}");
+            if committed {
+                result?;
+                assert_eq!(targets.entries(), route_set(&["198.51.100.2"]));
+                assert_eq!(upstreams.entries(), route_set(&["192.0.2.2"]));
+            } else {
+                let error = result.unwrap_err();
+                assert!(!error.is::<RoutingCommitFatal>(), "{error:#}");
+                assert_eq!(targets.entries(), route_set(&["198.51.100.1"]));
+                assert_eq!(upstreams.entries(), route_set(&["192.0.2.1"]));
+            }
+            // Inspect both kernel halves with the production verifier after
+            // the deadline scope ends; an error alone does not prove rollback.
+            iptables::with_test_spawn(routing_backend, || {
+                verify_owned_routing_generation(
+                    &config,
+                    &targets.entries(),
+                    &upstreams.entries(),
+                    Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+                )
+            })?;
+            ROUTING_BACKEND.with(|backend| {
+                let backend = backend.borrow();
+                assert_eq!(backend.chains.len(), if committed { 1 } else { 2 });
+                assert_eq!(backend.members, targets.entries());
+            });
+            assert_routing_helpers_reaped(&pids, 1);
+            ROUTING_PAUSES.with(|pauses| assert!(pauses.borrow().is_empty()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn routing_deadline_failed_rollback_never_publishes_mixed_state() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let pids = directory.path().join("routing-helper-pids");
+        ROUTING_HELPER_PIDS.with(|path| *path.borrow_mut() = Some(pids.clone()));
+        ROUTING_PAUSES.with(|pauses| {
+            *pauses.borrow_mut() = vec![RoutingPause::BeforeSwap, RoutingPause::Rollback];
+        });
+        let (config, mut targets, mut upstreams) = owner_fixture();
+        let (target_outcomes, upstream_outcomes) = next_owner_outcomes();
+        let started = std::time::Instant::now();
+        let error = iptables::with_test_spawn(stalled_routing_backend, || {
+            let mut budget = iptables::RoutingTransactionBudget::with_limits(
+                Duration::from_millis(500),
+                Duration::from_millis(500),
+            );
+            commit_owned_routing_generation_with_budget(
+                &config,
+                &mut targets,
+                &mut upstreams,
+                target_outcomes,
+                upstream_outcomes,
+                Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+                &mut budget,
+            )
+        })
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(error.is::<RoutingCommitFatal>(), "{error:#}");
+        assert_eq!(targets.entries(), route_set(&["198.51.100.1"]));
+        assert_eq!(upstreams.entries(), route_set(&["192.0.2.1"]));
+        ROUTING_BACKEND.with(|backend| {
+            let backend = backend.borrow();
+            assert_eq!(backend.chains.len(), 1, "rollback timed out before COMMIT");
+            assert!(backend.chain_rules.contains("192.0.2.2"));
+            assert_eq!(backend.members, targets.entries());
+        });
+        assert_routing_helpers_reaped(&pids, 2);
+        ROUTING_PAUSES.with(|pauses| assert!(pauses.borrow().is_empty()));
         Ok(())
     }
 

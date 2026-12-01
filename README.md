@@ -378,6 +378,12 @@ failed routing updates produce a warning and preserve the last good state.
 | Listen port, chain and ipset names | Require restart; keep the running resource names and port |
 | Metrics enable, bind, port and path | Require restart; keep the running endpoint settings |
 
+Live routing updates share a ten-second firewall-command budget across
+verification, NAT replacement, and target-set publication. One three-second
+recovery reserve allows read-back and rollback after a command times out.
+If recovery cannot prove a complete routing generation, the daemon stops and
+runs its owned-resource cleanup instead of publishing mixed routing state.
+
 Requested restart values remain in the file. The daemon logs which fields
 need a restart and continues using its current resources. Direct fallback
 still requires the daemon's socket marking safety check.

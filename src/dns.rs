@@ -367,6 +367,97 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn proxy_connectors_share_the_native_resolver_budget() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        const CHILD_MARKER: &str = "RUST_PROXY_TEST_DNS_BUDGET_CHILD";
+        const TEST_NAME: &str = "dns::tests::proxy_connectors_share_the_native_resolver_budget";
+        if std::env::var(CHILD_MARKER).as_deref() != Ok("1") {
+            // The production semaphore is process-wide. Isolate its saturation
+            // from other tests without replacing any production resolver path.
+            let mut child = tokio::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", TEST_NAME, "--nocapture", "--test-threads=1"])
+                .env(CHILD_MARKER, "1")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::inherit())
+                .kill_on_drop(true)
+                .spawn()?;
+            let status = match tokio::time::timeout(Duration::from_secs(12), child.wait()).await {
+                Ok(status) => status?,
+                Err(_) => {
+                    // Tokio's kill waits as well, so timeout leaves no child
+                    // running or waiting to be reaped.
+                    child.kill().await?;
+                    anyhow::bail!("isolated resolver-budget test exceeded twelve seconds");
+                }
+            };
+            anyhow::ensure!(
+                status.success(),
+                "isolated resolver-budget test failed: {status}"
+            );
+            return Ok(());
+        }
+
+        async fn connect(direct: bool, host: &str, port: u16) -> Result<TcpStream> {
+            if direct {
+                crate::proxy::connect_direct_tcp(host, port).await
+            } else {
+                crate::proxy::connect_daemon_tcp(host, port).await
+            }
+        }
+
+        async fn exchange(direct: bool, host: &str, listener: &TcpListener) -> Result<()> {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let mut client = connect(direct, host, listener.local_addr()?.port()).await?;
+                let (mut server, _) = listener.accept().await?;
+                client.write_all(b"probe").await?;
+                let mut bytes = [0; 5];
+                server.read_exact(&mut bytes).await?;
+                assert_eq!(&bytes, b"probe");
+                server.write_all(&bytes).await?;
+                client.read_exact(&mut bytes).await?;
+                assert_eq!(&bytes, b"probe");
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let occupied = SYSTEM_LOOKUP_SLOTS
+            .acquire_many(u32::try_from(MAX_CONCURRENT_DNS)?)
+            .await?;
+        for direct in [false, true] {
+            let result = tokio::time::timeout(
+                Duration::from_millis(250),
+                connect(direct, "localhost", port),
+            )
+            .await;
+            anyhow::ensure!(
+                result.is_err(),
+                "connector bypassed the shared resolver budget (direct={direct}): {result:?}"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                    .await
+                    .is_err()
+            );
+            // Numeric endpoints continue carrying traffic despite exhausted
+            // native DNS slots. The test checks real socket I/O, not just parsing.
+            exchange(direct, "127.0.0.1", &listener).await?;
+        }
+
+        drop(occupied);
+        for direct in [false, true] {
+            exchange(direct, "localhost", &listener).await?;
+        }
+        assert_eq!(SYSTEM_LOOKUP_SLOTS.available_permits(), MAX_CONCURRENT_DNS);
+        Ok(())
+    }
+
     #[test]
     fn test_transient_error_classification() {
         assert!(is_transient_dns_error(&anyhow::anyhow!(
