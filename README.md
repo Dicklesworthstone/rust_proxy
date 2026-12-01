@@ -766,6 +766,13 @@ processes' traffic). Consequences:
   are configured, the daemon refuses to install live firewall rules rather
   than risk the loop; with any other policy it starts but refuses Direct at
   use time.
+- Without SO_MARK, upstream IPv4 connections are restricted to addresses in
+  the successfully applied bypass rules. A fresh DNS answer cannot introduce
+  an unprotected connection back into the daemon. Mixed answers can still use
+  approved addresses; newly added addresses become usable after a successful
+  refresh. Retiring an existing exclusion requires a restart in this mode.
+  IPv4-mapped IPv6 addresses follow the same rules; native IPv6 upstreams do
+  not traverse the IPv4 NAT rules.
 - A `-m owner --uid-owner` exemption was deliberately rejected: the daemon
   runs as root, and exempting uid 0 would silently bypass the proxy for every
   root process on the machine.

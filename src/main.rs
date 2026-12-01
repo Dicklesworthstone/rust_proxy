@@ -4666,6 +4666,14 @@ async fn routing_owner_loop(
                 tracing::warn!(%error, "Routing refresh rejected; keeping applied configuration and kernel generation");
                 continue;
             }
+            // A no-mark upstream connection may dial only addresses covered
+            // by the generation just verified in the kernel. Publish this
+            // policy before exposing the matching configuration to consumers.
+            proxy::set_daemon_firewall_context(mark, &upstreams.entries()).map_err(|error| {
+                RoutingCommitFatal(format!(
+                    "Cannot publish the committed daemon socket policy: {error}"
+                ))
+            })?;
         }
         let sources = targets
             .snapshot_sources()
@@ -5089,7 +5097,7 @@ async fn run_daemon() -> Result<()> {
             &upstream_excludes,
         )?;
         runtime_state.set_firewall_context(true, bypass_mark).await;
-        proxy::set_daemon_socket_mark(bypass_mark);
+        proxy::set_daemon_firewall_context(bypass_mark, &upstream_excludes)?;
         routing_self_exempt = self_exempt;
         upstream_inventory.publish_metrics(&RouteInventory::default());
     }
@@ -5592,7 +5600,11 @@ fn upstream_outcomes_from_report(
                     ips.iter()
                         .filter_map(|ip| match ip {
                             std::net::IpAddr::V4(ip) => Some(ip.to_string()),
-                            std::net::IpAddr::V6(_) => None,
+                            // A mapped address uses the IPv4 network path and
+                            // needs the same exclusion as a native IPv4 answer.
+                            std::net::IpAddr::V6(ip) => {
+                                ip.to_ipv4_mapped().map(|ip| ip.to_string())
+                            }
                         })
                         .collect()
                 })
@@ -6466,7 +6478,18 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.is::<RoutingCommitFatal>(), "{error:#}");
-        assert!(format!("{error:#}").contains("no unique matching rust_proxy ownership marker"));
+        assert!(
+            error.to_string().contains("complete owned chain"),
+            "{error:#}"
+        );
+        // The complete-generation preflight rejects lost ownership before
+        // either the NAT transaction or an ipset mutation can be attempted.
+        ROUTING_BACKEND.with(|backend| {
+            let backend = backend.borrow();
+            assert!(backend.chains.is_empty());
+            assert_eq!(backend.set_restores, 0);
+            assert_eq!(backend.members, targets.entries());
+        });
     }
 
     #[test]
@@ -6687,6 +6710,34 @@ mod tests {
             .sources
             .values()
             .all(|source| source.last_error.is_none()));
+        Ok(())
+    }
+
+    #[test]
+    fn mapped_ipv6_upstreams_receive_their_ipv4_nat_exclusions() -> Result<()> {
+        let host = "mapped-upstream.invalid".to_string();
+        let report = dns::DnsResolutionReport {
+            resolved: vec![(
+                host.clone(),
+                vec![
+                    "::ffff:192.0.2.8".parse()?,
+                    "192.0.2.8".parse()?,
+                    "2001:db8::8".parse()?,
+                ],
+            )],
+            failed: Vec::new(),
+            total_domains: 1,
+            elapsed: Duration::ZERO,
+        };
+        let (inventory, exclusions) = stage_upstream_outcomes(
+            &RouteInventory::default(),
+            upstream_outcomes_from_report(vec![host.clone()], &report),
+        )?;
+        assert_eq!(exclusions, route_set(&["192.0.2.8"]));
+        let source = &inventory.sources[&RouteSource::Upstream(host)];
+        assert_eq!(source.entries, exclusions);
+        assert!(source.last_success_at.is_some());
+        assert!(source.last_error.is_none());
         Ok(())
     }
 

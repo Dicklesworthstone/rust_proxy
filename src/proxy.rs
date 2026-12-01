@@ -2,12 +2,11 @@ use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD as Base64;
 use base64::Engine as _;
 use futures::future::select_all;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::io::AsRawFd;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -25,28 +24,96 @@ const TRY_ALL_TIMEOUT_PER_PROXY_SECS: u64 = 10;
 const CONNECT_HEADER_LIMIT: usize = 16 * 1024;
 const MAX_CONNECTIONS: usize = 256;
 
-// Installed once at startup after the matching NAT RETURN rule succeeds.
-// Standalone CLI probes and rootless tests retain ordinary unmarked sockets.
-static DAEMON_SOCKET_MARK: AtomicU32 = AtomicU32::new(0);
+/// A published firewall generation determines which unmarked IPv4 dials are
+/// safe. DNS may change between refresh and connection establishment; a newly
+/// returned address must not enter our own REDIRECT rule recursively.
+#[derive(Default)]
+struct DaemonSocketPolicy {
+    mark: u32,
+    approved_ipv4: Option<HashSet<Ipv4Addr>>,
+}
 
-pub fn set_daemon_socket_mark(mark: Option<u32>) {
-    DAEMON_SOCKET_MARK.store(mark.unwrap_or(0), Ordering::Relaxed);
+impl DaemonSocketPolicy {
+    fn for_firewall(mark: Option<u32>, excluded: &HashSet<String>) -> Result<Self> {
+        anyhow::ensure!(mark != Some(0), "A daemon bypass mark must be nonzero");
+        let approved_ipv4 = excluded
+            .iter()
+            .map(|entry| {
+                entry
+                    .strip_suffix("/32")
+                    .unwrap_or(entry)
+                    .parse::<Ipv4Addr>()
+            })
+            .collect::<std::result::Result<HashSet<_>, _>>()
+            .context("Published upstream exclusions must contain literal IPv4 addresses")?;
+        Ok(Self {
+            mark: mark.unwrap_or(0),
+            approved_ipv4: Some(approved_ipv4),
+        })
+    }
+
+    fn permits(&self, address: SocketAddr) -> bool {
+        if self.mark != 0 {
+            return true;
+        }
+        let Some(approved) = &self.approved_ipv4 else {
+            // CLI probes and the rootless daemon seam have no live NAT rules.
+            return true;
+        };
+        let ipv4 = match address {
+            SocketAddr::V4(address) => Some(*address.ip()),
+            // A mapped IPv6 socket still emits IPv4 packets and traverses
+            // the IPv4 OUTPUT rules. Native IPv6 is outside that ruleset.
+            SocketAddr::V6(address) => address.ip().to_ipv4_mapped(),
+        };
+        ipv4.is_none_or(|address| approved.contains(&address))
+    }
+}
+
+static DAEMON_SOCKET_POLICY: LazyLock<RwLock<Arc<DaemonSocketPolicy>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(DaemonSocketPolicy::default())));
+
+/// Publish only after the corresponding kernel routing generation succeeds.
+/// Without SO_MARK the routing owner must retain all old exclusions, so a
+/// connection's immutable policy remains safe across a later publication.
+pub fn set_daemon_firewall_context(mark: Option<u32>, excluded: &HashSet<String>) -> Result<()> {
+    let next = Arc::new(DaemonSocketPolicy::for_firewall(mark, excluded)?);
+    *DAEMON_SOCKET_POLICY
+        .write()
+        .map_err(|_| anyhow!("Daemon socket policy is unavailable"))? = next;
+    Ok(())
 }
 
 /// Exempt daemon upstream traffic before SYN, including DNS changes and
 /// connections accepted under a configuration whose exclusions were removed.
 /// A required mark failure never falls back to an unmarked connection.
 pub async fn connect_daemon_tcp(host: &str, port: u16) -> Result<TcpStream> {
-    let mark = DAEMON_SOCKET_MARK.load(Ordering::Relaxed);
-    let mut addresses = tokio::net::lookup_host((host, port)).await?;
+    let policy = DAEMON_SOCKET_POLICY
+        .read()
+        .map_err(|_| anyhow!("Daemon socket policy is unavailable"))?
+        .clone();
+    let addresses = tokio::net::lookup_host((host, port)).await?;
+    connect_approved_addresses(addresses, &policy).await
+}
+
+async fn connect_approved_addresses(
+    addresses: impl Iterator<Item = SocketAddr>,
+    policy: &DaemonSocketPolicy,
+) -> Result<TcpStream> {
+    let mut addresses = addresses.peekable();
+    anyhow::ensure!(
+        addresses.peek().is_some(),
+        "Upstream resolved to no socket addresses"
+    );
+    let mut addresses = addresses.filter(|address| policy.permits(*address));
     let first = addresses
         .next()
-        .context("Upstream resolved to no socket addresses")?;
+        .context("Upstream DNS addresses are not covered by the applied firewall exclusions; refusing an unmarked connection until a safe routing generation is applied")?;
     let Some(second) = addresses.next() else {
-        return dial_address(first, mark).await;
+        return dial_address(first, policy.mark).await;
     };
     let candidates = interleave_addresses(first, std::iter::once(second).chain(addresses));
-    connect_resolved(candidates, mark).await
+    connect_resolved(candidates, policy.mark).await
 }
 
 async fn dial_address(address: SocketAddr, mark: u32) -> Result<TcpStream> {
@@ -1480,6 +1547,7 @@ fn get_original_dst(stream: &TcpStream) -> Result<SocketAddr> {
 mod tests {
     use super::*;
     use std::io::{Error, ErrorKind};
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     async fn accounting_tunnel(
         proxy_id: &str,
@@ -2449,6 +2517,141 @@ mod tests {
             interleave_addresses(addresses[3], addresses[..3].iter().copied()),
             [addresses[3], addresses[0], addresses[1], addresses[2]]
         );
+    }
+
+    async fn assert_approved_socket_relays(
+        mut client: TcpStream,
+        listener: &TcpListener,
+        payload: &[u8],
+    ) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (mut server, _) = listener.accept().await?;
+            client.write_all(payload).await?;
+            let mut received = vec![0; payload.len()];
+            server.read_exact(&mut received).await?;
+            assert_eq!(received, payload);
+            server.write_all(&received).await?;
+            let mut echoed = vec![0; payload.len()];
+            client.read_exact(&mut echoed).await?;
+            assert_eq!(echoed, payload);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn unmarked_upstream_dns_changes_wait_for_an_approved_firewall_generation() -> Result<()>
+    {
+        let retained = TcpListener::bind("127.0.0.1:0").await?;
+        let changed_ip = Ipv4Addr::new(127, 0, 0, 2);
+        let changed = TcpListener::bind((changed_ip, 0)).await?;
+        let retained_address = retained.local_addr()?;
+        let changed_address = changed.local_addr()?;
+        let mapped_address =
+            SocketAddr::from((changed_ip.to_ipv6_mapped(), changed_address.port()));
+        let old_policy = Arc::new(DaemonSocketPolicy::for_firewall(
+            None,
+            &HashSet::from([retained_address.ip().to_string()]),
+        )?);
+
+        // Both representations reach the same IPv4 socket. Neither may emit
+        // a SYN when the new address lacks a published upstream exemption.
+        for address in [changed_address, mapped_address] {
+            let error = tokio::time::timeout(
+                Duration::from_secs(1),
+                connect_approved_addresses(std::iter::once(address), &old_policy),
+            )
+            .await?
+            .unwrap_err();
+            assert!(error.to_string().contains("not covered"), "{error:#}");
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), changed.accept())
+                .await
+                .is_err()
+        );
+
+        // A changed first DNS answer must not hide a retained usable answer or
+        // race an unapproved candidate against it in the parallel dialer.
+        let client = tokio::time::timeout(
+            Duration::from_secs(1),
+            connect_approved_addresses(
+                [changed_address, mapped_address, retained_address].into_iter(),
+                &old_policy,
+            ),
+        )
+        .await??;
+        assert_eq!(client.peer_addr()?, retained_address);
+        assert_approved_socket_relays(client, &retained, b"retained route").await?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), changed.accept())
+                .await
+                .is_err()
+        );
+
+        // Once the routing owner has published the enlarged generation, the
+        // new address works, including its mapped-IPv6 socket representation.
+        // Connections that captured the old immutable policy remain pinned.
+        let new_policy = DaemonSocketPolicy::for_firewall(
+            None,
+            &HashSet::from([
+                retained_address.ip().to_string(),
+                changed_address.ip().to_string(),
+            ]),
+        )?;
+        let captured_policy = old_policy.clone();
+        assert!(
+            connect_approved_addresses(std::iter::once(changed_address), &captured_policy)
+                .await
+                .is_err()
+        );
+        let client = tokio::time::timeout(
+            Duration::from_secs(1),
+            connect_approved_addresses(std::iter::once(mapped_address), &new_policy),
+        )
+        .await??;
+        assert_approved_socket_relays(client, &changed, b"new published route").await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_ipv6_and_standalone_probes_do_not_require_ipv4_exclusions() -> Result<()> {
+        let ipv4 = TcpListener::bind("127.0.0.1:0").await?;
+        let standalone = DaemonSocketPolicy::default();
+        let client = tokio::time::timeout(
+            Duration::from_secs(1),
+            connect_approved_addresses(std::iter::once(ipv4.local_addr()?), &standalone),
+        )
+        .await??;
+        assert_approved_socket_relays(client, &ipv4, b"standalone CLI probe").await?;
+
+        let ipv6 = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).await?;
+        let unmarked_daemon = DaemonSocketPolicy::for_firewall(None, &HashSet::new())?;
+        let client = tokio::time::timeout(
+            Duration::from_secs(1),
+            connect_approved_addresses(std::iter::once(ipv6.local_addr()?), &unmarked_daemon),
+        )
+        .await??;
+        assert_approved_socket_relays(client, &ipv6, b"native IPv6 upstream").await?;
+        Ok(())
+    }
+
+    #[test]
+    fn firewall_socket_policy_rejects_broad_exclusions_and_preserves_marked_dials() -> Result<()> {
+        for invalid in ["0.0.0.0/0", "192.0.2.0/24", "upstream.invalid", "::1"] {
+            assert!(
+                DaemonSocketPolicy::for_firewall(None, &HashSet::from([invalid.into()])).is_err()
+            );
+        }
+        assert!(DaemonSocketPolicy::for_firewall(Some(0), &HashSet::new()).is_err());
+        let unmarked =
+            DaemonSocketPolicy::for_firewall(None, &HashSet::from(["192.0.2.10/32".into()]))?;
+        assert!(unmarked.permits("192.0.2.10:3128".parse()?));
+        assert!(!unmarked.permits("[::ffff:192.0.2.11]:3128".parse()?));
+        let marked = DaemonSocketPolicy::for_firewall(Some(DIRECT_BYPASS_MARK), &HashSet::new())?;
+        assert!(marked.permits("192.0.2.11:3128".parse()?));
+        assert!(marked.permits("[::ffff:192.0.2.11]:3128".parse()?));
+        Ok(())
     }
 
     #[tokio::test]
