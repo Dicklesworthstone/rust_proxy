@@ -1785,6 +1785,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connect_health_targets_send_unambiguous_authorities() -> Result<()> {
+        for (configured, authority) in [
+            ("CONNECT 2001:db8::1:443", "[2001:db8::1]:443"),
+            ("CONNECT [2001:db8::1]:443", "[2001:db8::1]:443"),
+            ("CONNECT ::ffff:192.0.2.1:8443", "[::ffff:192.0.2.1]:8443"),
+            ("CONNECT [::ffff:192.0.2.1]:8443", "[::ffff:192.0.2.1]:8443"),
+            ("CONNECT 192.0.2.1:8443", "192.0.2.1:8443"),
+            ("CONNECT health.example:443", "health.example:443"),
+        ] {
+            let target = HealthCheckTarget::parse(configured)?;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let proxy = ProxyConfig {
+                id: "health-connect-authority".into(),
+                url: format!("http://{}", listener.local_addr()?),
+                auth: ProxyAuth::default(),
+                priority: None,
+                health_check_url: None,
+                weight: 100,
+            };
+            let server = async {
+                let (mut stream, _) = listener.accept().await?;
+                let request = read_request(&mut stream).await?;
+                // Reject ambiguous authorities like a strict HTTP proxy. A
+                // syntactically accepted target must not false-fail health.
+                let accepted = request.starts_with(&format!("CONNECT {authority} HTTP/1.1\r\n"))
+                    && request
+                        .lines()
+                        .any(|line| line == format!("Host: {authority}"));
+                let response: &[u8] = if accepted {
+                    b"HTTP/1.1 200 Established\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 400 Bad Request\r\n\r\n"
+                };
+                stream.write_all(response).await?;
+                Ok::<_, anyhow::Error>(request)
+            };
+            let (result, request) = timeout(Duration::from_secs(2), async {
+                tokio::join!(check_proxy_health(&proxy, 1000, &target), server)
+            })
+            .await?;
+            let request = request?;
+            assert!(
+                result.success,
+                "target {configured}: {:?}; received {request:?}",
+                result.failure_reason
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn probes_reject_auth_failures_incidental_status_digits_and_large_heads() -> Result<()> {
         let mut oversize = b"HTTP/1.1 200 OK\r\nX-Large: ".to_vec();
         oversize.extend(std::iter::repeat_n(b'x', 16 * 1024));

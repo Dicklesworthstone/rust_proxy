@@ -1238,11 +1238,15 @@ async fn connect_tunnel_once(
     // Build auth header
     let auth_header = upstream.auth_header();
 
-    // Send CONNECT request
-    let connect_req = format!(
-        "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n{}\r\n",
-        target_host, target_port, target_host, target_port, auth_header
-    );
+    // CONNECT needs an authority even when a health target supplies bare IPv6.
+    // Preserve existing brackets and use the same authority in both fields.
+    let authority = if target_host.contains(':') && !target_host.starts_with('[') {
+        format!("[{target_host}]:{target_port}")
+    } else {
+        format!("{target_host}:{target_port}")
+    };
+    let connect_req =
+        format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{auth_header}\r\n");
 
     upstream_socket.write_all(connect_req.as_bytes()).await?;
     upstream_socket.flush().await?;
@@ -2360,6 +2364,71 @@ mod tests {
                 "successful CONNECT commits before client delivery can fail"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn connect_authorities_preserve_tunnel_payloads() -> Result<()> {
+        for (host, authority) in [
+            ("2001:db8::1", "[2001:db8::1]:443"),
+            ("[2001:db8::1]", "[2001:db8::1]:443"),
+            ("192.0.2.1", "192.0.2.1:443"),
+            ("target.example", "target.example:443"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let config = single_proxy_config(listener.local_addr()?);
+            let upstream = UpstreamProxy::from_config(&config.proxies[0])?;
+            let payload = b"\x00\xfftunnel-payload";
+            let client = async {
+                let (mut stream, mut received) =
+                    try_proxy_connect(&upstream, host, 443, &RetryConfig::default()).await?;
+                stream.write_all(payload).await?;
+                stream.shutdown().await?;
+                stream.read_to_end(&mut received).await?;
+                anyhow::ensure!(
+                    received.as_slice() == payload,
+                    "CONNECT tunnel changed its payload"
+                );
+                Ok::<_, anyhow::Error>(())
+            };
+            let server = async {
+                let (mut stream, _) = listener.accept().await?;
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).await?;
+                    request.push(byte[0]);
+                    anyhow::ensure!(
+                        request.len() <= 4096,
+                        "CONNECT request exceeded fixture cap"
+                    );
+                }
+                let request = String::from_utf8(request)?;
+                anyhow::ensure!(
+                    request.starts_with(&format!("CONNECT {authority} HTTP/1.1\r\n"))
+                        && request
+                            .lines()
+                            .any(|line| line == format!("Host: {authority}")),
+                    "unexpected CONNECT authority: {request:?}"
+                );
+                stream
+                    .write_all(b"HTTP/1.1 200 Established\r\n\r\n")
+                    .await?;
+                let mut received = Vec::new();
+                stream.read_to_end(&mut received).await?;
+                anyhow::ensure!(
+                    received.as_slice() == payload,
+                    "CONNECT upload changed its payload"
+                );
+                stream.write_all(&received).await?;
+                stream.shutdown().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::try_join!(client, server)
+            })
+            .await??;
+        }
+        Ok(())
     }
 
     #[tokio::test]
