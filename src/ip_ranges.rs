@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use futures::FutureExt;
 use serde::Deserialize;
 use std::collections::HashSet;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -42,8 +42,20 @@ async fn fetch_body_with_client(url: &str) -> Result<Vec<u8>> {
         .get(url)
         .send()
         .await
-        .with_context(|| format!("Failed fetching {url}"))?
-        .error_for_status()?;
+        .with_context(|| format!("Failed fetching {url}"))?;
+    // A feed replaces an entire route source. A 206 ending on a complete
+    // CIDR line can parse successfully while silently withdrawing other routes.
+    anyhow::ensure!(
+        response.status() == reqwest::StatusCode::OK,
+        "Expected a complete provider feed from {url}, received HTTP {}",
+        response.status()
+    );
+    anyhow::ensure!(
+        !response
+            .headers()
+            .contains_key(reqwest::header::CONTENT_RANGE),
+        "Provider feed from {url} contains a partial representation"
+    );
     if response
         .content_length()
         .is_some_and(|size| size > MAX_FEED_BYTES as u64)
@@ -108,12 +120,36 @@ struct GoogleRanges {
 struct GooglePrefix {
     #[serde(rename = "ipv4Prefix")]
     ipv4_prefix: Option<String>,
+    #[serde(rename = "ipv6Prefix")]
+    ipv6_prefix: Option<String>,
 }
 
 pub async fn fetch_google_ipv4() -> Result<HashSet<String>> {
     let url = "https://www.gstatic.com/ipranges/goog.json";
-    let ranges: GoogleRanges = serde_json::from_slice(&fetch_body(url).await?)
-        .with_context(|| format!("Failed parsing Google ip ranges {url}"))?;
+    parse_google_ranges(&fetch_body(url).await?)
+}
+
+fn parse_google_ranges(body: &[u8]) -> Result<HashSet<String>> {
+    let ranges: GoogleRanges =
+        serde_json::from_slice(body).context("Failed parsing Google IP ranges")?;
+    for prefix in &ranges.prefixes {
+        if let Some(network) = &prefix.ipv6_prefix {
+            let (ip, bits) = network
+                .split_once('/')
+                .context("Google IPv6 range must be a CIDR")?;
+            anyhow::ensure!(
+                ip.parse::<Ipv6Addr>().is_ok()
+                    && bits.bytes().all(|b| b.is_ascii_digit())
+                    && bits.parse::<u8>().is_ok_and(|bits| bits <= 128),
+                "Invalid Google IPv6 range"
+            );
+        } else {
+            anyhow::ensure!(
+                prefix.ipv4_prefix.is_some(),
+                "Google prefix contains neither an IPv4 nor an IPv6 range"
+            );
+        }
+    }
     validated_ranges(ranges.prefixes.into_iter().filter_map(|p| p.ipv4_prefix))
 }
 
@@ -174,6 +210,18 @@ mod tests {
                 true,
             ),
             (
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-12/80\r\nConnection: close\r\n\r\n192.0.2.0/24\n".to_string(),
+                false,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Range: bytes 0-12/80\r\nConnection: close\r\n\r\n192.0.2.0/24\n".to_string(),
+                false,
+            ),
+            (
+                "HTTP/1.1 302 Found\r\nConnection: close\r\n\r\n192.0.2.0/24\n".to_string(),
+                false,
+            ),
+            (
                 "HTTP/1.1 503 Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata"
                     .to_string(),
                 false,
@@ -207,6 +255,31 @@ mod tests {
                 assert_eq!(body, b"data");
             }
             server.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn google_feed_rejects_incomplete_records_alongside_usable_ipv4() {
+        let good = serde_json::json!({"ipv4Prefix": "192.0.2.0/24"});
+        let parse = |peer: serde_json::Value| {
+            parse_google_ranges(
+                &serde_json::to_vec(&serde_json::json!({
+                    "prefixes": [&good, &peer]
+                }))
+                .unwrap(),
+            )
+        };
+        assert_eq!(
+            parse(serde_json::json!({"ipv6Prefix": "2001:db8::/32"})).unwrap(),
+            HashSet::from(["192.0.2.0/24".to_owned()])
+        );
+        for invalid in [
+            serde_json::json!({}),
+            serde_json::json!({"ipv4Prefix": null}),
+            serde_json::json!({"ipv6Prefix": "192.0.2.0/24"}),
+            serde_json::json!({"ipv6Prefix": "2001:db8::/129"}),
+        ] {
+            assert!(parse(invalid).is_err());
         }
     }
 
