@@ -2399,3 +2399,317 @@ async fn completion_previews_preserve_files_and_uninstall_does_not_follow_symlin
     assert_eq!(std::fs::read(&managed)?, script);
     Ok(())
 }
+
+#[tokio::test]
+async fn global_path_selectors_override_environment_for_cli_and_service_operations(
+) -> anyhow::Result<()> {
+    let mut harness = TestHarness::new().await?;
+    harness.temp_dir.disable_cleanup(true);
+    let environment_proxy = cli_8bnf_run(
+        &harness,
+        &["proxy", "add", "environment-only", "http://127.0.0.1:12345"],
+        &[],
+    )?;
+    assert!(environment_proxy.status.success());
+    let original_config = std::fs::read(&harness.config_path)?;
+    let original_state = std::fs::read(harness.state_dir.join("state.json")).ok();
+    let selected_config = harness.temp_dir.path().join("selected config/config.toml");
+    let selected_state = harness.temp_dir.path().join("selected state");
+    let xdg_config = harness.temp_dir.path().join("unused-xdg-config");
+    let xdg_state = harness.temp_dir.path().join("unused-xdg-state");
+    let environment = [
+        ("XDG_CONFIG_HOME", xdg_config.to_str().unwrap()),
+        ("XDG_STATE_HOME", xdg_state.to_str().unwrap()),
+    ];
+    let run = |args: &[&str]| cli_8bnf_run(&harness, args, &environment);
+    let config = selected_config.to_str().unwrap();
+    let state = selected_state.to_str().unwrap();
+
+    let initialized = run(&["--config", config, "--state-dir", state, "init"])?;
+    assert!(initialized.status.success());
+    let initialized: serde_json::Value = serde_json::from_slice(&initialized.stdout)?;
+    assert_eq!(initialized["config_path"], config);
+    assert_eq!(
+        initialized["state_path"],
+        selected_state.join("state.json").to_str().unwrap()
+    );
+    assert_eq!(initialized["created"], true);
+    // Global selectors also work after nested subcommands and between a
+    // parent command and its subcommand, including filenames with spaces.
+    let added = run(&[
+        "proxy",
+        "add",
+        "selected-only",
+        "http://127.0.0.1:12346",
+        "--config",
+        config,
+        "--state-dir",
+        state,
+    ])?;
+    assert!(added.status.success());
+    let activated = run(&[
+        "activate",
+        "--state-dir",
+        state,
+        "selected-only",
+        "--config",
+        config,
+    ])?;
+    assert!(activated.status.success());
+    let activation_guidance = String::from_utf8_lossy(&activated.stdout);
+    assert!(activation_guidance.contains("both selected path options passed explicitly"));
+    assert!(activation_guidance.contains(&format!("--config: {config}")));
+    assert!(activation_guidance.contains(&format!("--state-dir: {state}")));
+    let selected = run(&[
+        "proxy",
+        "--config",
+        config,
+        "list",
+        "--json",
+        "--state-dir",
+        state,
+    ])?;
+    assert!(selected.status.success());
+    let selected: serde_json::Value = serde_json::from_slice(&selected.stdout)?;
+    assert_eq!(selected.as_array().context("selected proxies")?.len(), 1);
+    assert_eq!(selected[0]["id"], "selected-only");
+    let saved_state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(selected_state.join("state.json"))?)?;
+    assert!(saved_state["proxies"]["selected-only"]["activated_at"].is_string());
+
+    let checked = run(&["check", "--json", "--config", config, "--state-dir", state])?;
+    assert!(checked.status.success());
+    let checked: serde_json::Value = serde_json::from_slice(&checked.stdout)?;
+    assert_eq!(checked["valid"], true);
+    assert_eq!(checked["config_path"], config);
+    // Omitting either flag retains that selector's independent environment
+    // fallback; choosing a config never silently redirects state with it.
+    let environment_selected = run(&["proxy", "list", "--json"])?;
+    assert!(environment_selected.status.success());
+    let environment_selected: serde_json::Value =
+        serde_json::from_slice(&environment_selected.stdout)?;
+    assert_eq!(environment_selected[0]["id"], "environment-only");
+    for (args, expected_config, expected_state) in [
+        (
+            vec!["init", "--config", config],
+            &selected_config,
+            &harness.state_dir,
+        ),
+        (
+            vec!["init", "--state-dir", state],
+            &harness.config_path,
+            &selected_state,
+        ),
+    ] {
+        let result = run(&args)?;
+        assert!(result.status.success());
+        let result: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+        assert_eq!(result["config_path"], expected_config.to_str().unwrap());
+        assert_eq!(
+            result["state_path"],
+            expected_state.join("state.json").to_str().unwrap()
+        );
+    }
+
+    let unit_path = harness.temp_dir.path().join("selected.service");
+    let generated = run(&[
+        "service",
+        "generate",
+        "--config",
+        config,
+        "--state-dir",
+        state,
+        "--output",
+        unit_path.to_str().unwrap(),
+        "--hardened",
+    ])?;
+    assert!(generated.status.success());
+    let generated = std::fs::read_to_string(&unit_path)?;
+    let install_preview = run(&[
+        "--config",
+        config,
+        "service",
+        "--state-dir",
+        state,
+        "install",
+        "--dry-run",
+    ])?;
+    assert!(install_preview.status.success());
+    for unit in [generated, String::from_utf8(install_preview.stdout)?] {
+        assert!(unit.contains(&format!("Environment=\"RUST_PROXY_CONFIG={config}\"")));
+        assert!(unit.contains(&format!("Environment=\"RUST_PROXY_STATE_DIR={state}\"")));
+        assert!(!unit.contains(&format!(
+            "RUST_PROXY_CONFIG={}",
+            harness.config_path.display()
+        )));
+        assert!(!unit.contains(&format!(
+            "RUST_PROXY_STATE_DIR={}",
+            harness.state_dir.display()
+        )));
+    }
+    for flag in ["--config", "--state-dir"] {
+        assert!(!run(&["init", flag, ""])?.status.success());
+    }
+    assert_eq!(std::fs::read(&harness.config_path)?, original_config);
+    assert_eq!(
+        std::fs::read(harness.state_dir.join("state.json")).ok(),
+        original_state
+    );
+    assert!(!xdg_config.exists());
+    assert!(!xdg_state.exists());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn global_path_selectors_bind_daemon_status_reload_and_persisted_traffic(
+) -> anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    anyhow::ensure!(
+        unsafe { libc::geteuid() } != 0,
+        "selected-path daemon seam requires non-root"
+    );
+    let mut harness = TestHarness::new().await?;
+    harness.temp_dir.disable_cleanup(true);
+    let proxy = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let original_config = std::fs::read(&harness.config_path)?;
+    let original_state = std::fs::read(harness.state_dir.join("state.json")).ok();
+    let selected_config = harness.temp_dir.path().join("daemon config.toml");
+    let selected_state = harness.temp_dir.path().join("daemon state");
+    let mut selected = cli_8bnf_config(&harness)?;
+    selected["proxies"][0]["url"] = format!("http://127.0.0.1:{}", proxy.port).into();
+    std::fs::write(&selected_config, toml::to_string(&selected)?)?;
+    let log_path = harness.temp_dir.path().join("selected-daemon.stderr.log");
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_rust_proxy"))
+        .arg("daemon")
+        .arg("--config")
+        .arg(&selected_config)
+        .arg("--state-dir")
+        .arg(&selected_state)
+        .env("RUST_PROXY_CONFIG", &harness.config_path)
+        .env("RUST_PROXY_STATE_DIR", &harness.state_dir)
+        .env("RUST_PROXY_TEST_MODE", "1")
+        .env("RUST_PROXY_TEST_ORIGINAL_DST", "192.0.2.44:443")
+        .env_remove("NOTIFY_SOCKET")
+        .env("RUST_LOG", "debug")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(&log_path)?)
+        .spawn()?;
+    struct SelectedPathsDaemon(std::process::Child);
+    impl Drop for SelectedPathsDaemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut daemon = SelectedPathsDaemon(child);
+    let config = selected_config.to_str().unwrap();
+    let state = selected_state.to_str().unwrap();
+    let mut previous_generation = 0;
+    for round in 0..2 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            anyhow::ensure!(
+                daemon.0.try_wait()?.is_none(),
+                "selected-path daemon exited early"
+            );
+            let observed = cli_8bnf_run(
+                &harness,
+                &["status", "--config", config, "--json", "--state-dir", state],
+                &[],
+            )?;
+            assert!(observed.status.success());
+            let observed: serde_json::Value = serde_json::from_slice(&observed.stdout)?;
+            let generation =
+                observed["daemon"]["snapshot"]["applied"]["config_generation"].as_u64();
+            if observed["daemon_running"] == true
+                && generation.is_some_and(|generation| generation > previous_generation)
+            {
+                assert_eq!(
+                    observed["daemon"]["snapshot"]["identity"]["pid"],
+                    daemon.0.id()
+                );
+                assert_eq!(observed["daemon"]["snapshot"]["config_path"], config);
+                previous_generation = generation.context("applied generation")?;
+                break;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "selected-path daemon never became ready or reloaded: {observed}; {}",
+                std::fs::read_to_string(&log_path).unwrap_or_default()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut client =
+                tokio::net::TcpStream::connect(("127.0.0.1", harness.listen_port())).await?;
+            let payload = b"explicit-path-selection-relay";
+            client.write_all(payload).await?;
+            let mut echoed = vec![0; payload.len()];
+            client.read_exact(&mut echoed).await?;
+            assert_eq!(echoed, payload);
+            client.shutdown().await?;
+            let mut tail = Vec::new();
+            client.read_to_end(&mut tail).await?;
+            assert!(tail.is_empty());
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        if round == 0 {
+            let reloaded = cli_8bnf_run(
+                &harness,
+                &["--config", config, "--state-dir", state, "reload"],
+                &[],
+            )?;
+            assert!(reloaded.status.success());
+            let reloaded: serde_json::Value = serde_json::from_slice(&reloaded.stdout)?;
+            assert_eq!(reloaded["signal_sent"], true);
+            assert_eq!(reloaded["pid"], daemon.0.id());
+        }
+    }
+    assert_eq!(proxy.get_requests().len(), 2);
+    assert!(proxy
+        .get_requests()
+        .iter()
+        .all(|request| request.request_line == "CONNECT 192.0.2.44:443 HTTP/1.1"));
+    // SAFETY: this child is owned and unreaped, so its PID cannot be reused.
+    anyhow::ensure!(
+        unsafe { libc::kill(daemon.0.id() as i32, libc::SIGTERM) } == 0,
+        "failed stopping selected-path daemon"
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(status) = daemon.0.try_wait()? {
+            anyhow::ensure!(
+                status.success(),
+                "selected-path daemon failed shutdown: {status}"
+            );
+            break;
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "selected-path daemon did not stop"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let persisted: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(selected_state.join("state.json"))?)?;
+    let expected_bytes = 2 * b"explicit-path-selection-relay".len() as u64;
+    assert_eq!(
+        persisted["proxies"]["test-proxy"]["bytes_sent"],
+        expected_bytes
+    );
+    assert_eq!(
+        persisted["proxies"]["test-proxy"]["bytes_received"],
+        expected_bytes
+    );
+    assert!(selected_state.join("runtime.json").is_file());
+    assert_eq!(std::fs::read(&harness.config_path)?, original_config);
+    assert_eq!(
+        std::fs::read(harness.state_dir.join("state.json")).ok(),
+        original_state
+    );
+    Ok(())
+}
