@@ -61,6 +61,12 @@ async def peer(ready, log, upstream=UPSTREAM, target=TARGET, control=CONTROL):
             # TCP latency probes can connect and close without a CONNECT.
             if not (request := await asyncio.wait_for(reader.readline(), timeout=4)):
                 return
+            if request == b"CONNECT health.test:443 HTTP/1.1\r\n":
+                await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=4)
+                status = b"503 Unavailable" if (ready.parent / "outage").exists() else b"200 OK"
+                writer.write(b"HTTP/1.1 " + status + b"\r\n\r\n")
+                await writer.drain()
+                return
             with log.open("ab") as stream:
                 stream.write(request)
             expected = f"CONNECT {target}:{ORIGIN_PORT} HTTP/1.1\r\n".encode()
@@ -116,6 +122,7 @@ def firewall():
 
 def write_config(config, resources):
     chain, ipset, listen_port = resources
+    health = resources == RESTART
     config.write_text(f'''active_proxy = "peer"
 targets = ["selected.test"]
 [[proxies]]
@@ -131,7 +138,14 @@ ipset_name = "{ipset}"
 include_aws_ip_ranges = false
 include_cloudflare_ip_ranges = false
 include_google_ip_ranges = false
-health_check_enabled = false
+health_check_enabled = {str(health).lower()}
+health_check_target = "CONNECT health.test:443"
+health_check_interval_secs = 1
+health_check_timeout_ms = 1000
+consecutive_failures_threshold = 1
+degradation_policy = "{'direct' if health else 'fail_closed'}"
+allow_direct_fallback = {str(health).lower()}
+degradation_delay_secs = 0
 metrics_enabled = false
 ''')
 
@@ -202,6 +216,48 @@ def isolated(binary, namespace_fds):
     return 0
 
 
+def routing_counters(chain):
+    counters = {}
+    for line in run("iptables-save", "-c", "-t", "nat").splitlines():
+        fields = line.split()
+        if fields[1:3] != ["-A", chain]:
+            continue
+        if "--mark" in fields and fields[-2:] == ["-j", "RETURN"]:
+            rule = "marked"
+        elif "REDIRECT" in fields and "--match-set" in fields:
+            rule = "redirect"
+        else:
+            continue
+        require(rule not in counters, f"duplicate {rule} rule in {chain}")
+        counters[rule] = int(fields[0].removeprefix("[").split(":")[0])
+    require(counters.keys() == {"marked", "redirect"}, f"missing routing counters: {counters}")
+    return counters
+
+
+def qualify_direct_recovery(binary, daemon, env, log, chain, expected):
+    outage = WORK / "outage"
+
+    def degraded():
+        return json.loads(run(binary, "status", "--json", env=env))["degradation"]["active"]
+
+    before_requests = log.read_text().splitlines()
+    outage.touch()
+    wait_for(daemon, "direct degradation after failed health check", lambda: degraded() is True)
+    before = routing_counters(chain)
+    exchange("selected.test", CLIENT, "target reached directly during upstream outage")
+    after = routing_counters(chain)
+    require(after["redirect"] > before["redirect"] and after["marked"] > before["marked"],
+            f"expected a redirected client and a marked daemon connection: {before} -> {after}")
+    require(log.read_text().splitlines() == before_requests, "fallback used an upstream tunnel")
+    print(f"PASS SO_MARK during outage: packet counters {before} -> {after}", flush=True)
+
+    outage.unlink()
+    wait_for(daemon, "upstream health recovery", lambda: degraded() is False)
+    exchange("selected.test", UPSTREAM, "recovered upstream carries new target traffic")
+    require(log.read_text().splitlines() == before_requests + [expected],
+            "recovery did not establish exactly one target tunnel")
+
+
 def qualify_daemon(binary, env, log, resources, baseline, stop_signal):
     chain, ipset, listen_port = resources
     previous_requests = log.read_text().splitlines()
@@ -247,6 +303,8 @@ def qualify_daemon(binary, env, log, resources, baseline, stop_signal):
                 require(log.read_text().splitlines() == previous_requests + [expected, expected],
                         f"unexpected CONNECT authorities: {log.read_text()!r}")
                 print(f"PASS original destination: peer received {expected} twice")
+                if resources == RESTART:
+                    qualify_direct_recovery(binary, daemon, env, log, chain, expected)
                 daemon.send_signal(stop_signal)
                 status = daemon.wait(timeout=15)
                 if stop_signal == signal.SIGKILL:
@@ -279,7 +337,7 @@ def main():
         return 2
     if sys.platform != "linux" or os.geteuid() != 0:
         return unavailable("requires Linux root with namespace and firewall capabilities")
-    for tool in ("unshare", "mount", "ip", "iptables", "iptables-restore", "ipset"):
+    for tool in ("unshare", "mount", "ip", "iptables", "iptables-restore", "iptables-save", "ipset"):
         if not shutil.which(tool):
             return unavailable(f"missing {tool}")
     binary = str(Path(sys.argv[1]).resolve(strict=True))

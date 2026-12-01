@@ -32,3 +32,14 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+      - name: Install Linux routing tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends iproute2 iptables ipset
+
+      - name: Verify production routing and recovery in private namespaces
+        timeout-minutes: 5
+        run: |
+          cargo build --locked --bin rust_proxy
+          sudo python3 tests/e2e/kernel_routing.py target/debug/rust_proxy
