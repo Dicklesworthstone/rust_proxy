@@ -13,17 +13,17 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
 ExecStart=/usr/local/bin/rust_proxy daemon
 # Post-crash recovery: clear stale rules/pidfile before starting (idempotent;
 # refuses while a live daemon holds the pidfile).
 ExecStartPre=/usr/local/bin/rust_proxy cleanup-stale
 ExecReload=/bin/kill -HUP $MAINPID
 
-# Restart on failure with exponential backoff
+# Retry a failed daemon after five seconds.
 Restart=on-failure
 RestartSec=5
-RestartMaxDelaySec=60
 
 # Security hardening (limited due to iptables requirement)
 # Daemon requires root for iptables/ipset manipulation

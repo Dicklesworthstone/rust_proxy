@@ -679,6 +679,7 @@ sudo systemctl stop rust_proxy
 - Proxy credentials can be set in `/etc/rust_proxy.env`
 - Hardened units allow writes to `/run` for the daemon pidfile, ownership lock, and firewall recovery record. Firewall commands use the shared host lock at `/run/xtables.lock`.
 - The hardened service retains `CAP_DAC_OVERRIDE` to access private operator config/state paths and `CAP_CHOWN` to preserve their ownership on replacement. Files are populated and chmodded before ownership transfer; `CAP_FOWNER` is not required.
+- `systemctl start` waits for the daemon to bind its listeners, apply routing and publish its initial status. Startup errors fail the start job. Large target inventories or slow DNS can take longer; systemd's configured `TimeoutStartSec` governs this wait and can be adjusted in a unit drop-in.
 - The installed unit asks systemd to restart a failed daemon after five seconds.
 
 ## Architecture

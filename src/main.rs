@@ -4879,6 +4879,9 @@ async fn run_daemon() -> Result<()> {
     } else {
         tracing::info!("test mode: skipping root privilege requirement");
     }
+    let readiness_socket =
+        util::service_readiness_socket(std::env::var_os("NOTIFY_SOCKET").as_deref())
+            .context("Could not connect to the systemd readiness socket")?;
     let watch_config_path = config::config_path()?;
     // Subscribe before reading the startup snapshot or advertising a listener.
     // Otherwise an edit after that read but before the spawned watcher starts
@@ -5135,6 +5138,25 @@ async fn run_daemon() -> Result<()> {
     // observes the published receipt and can remove this generation normally.
     drop(publication);
     let identity = state::ProcessIdentity::current()?;
+    runtime_state.set_ready(true).await;
+    if let Some(socket) = readiness_socket {
+        // The listener and optional metrics endpoint are bound, routing is
+        // committed, and status must describe this PID when systemctl returns.
+        // Keep failure before worker spawn so DaemonResources rolls back.
+        publish_live_runtime(
+            &runtime_state,
+            &state,
+            &load_balancer,
+            &identity,
+            &watch_config_path,
+            test_mode,
+        )
+        .await
+        .context("Could not publish initial service status")?;
+        socket
+            .send(b"READY=1")
+            .context("Failed to notify systemd of daemon readiness")?;
+    }
     let observation_config_path = watch_config_path.clone();
     let flush_task = state.clone().start_flush_loop(Duration::from_secs(5));
     let (reload_requests, reload_rx) = tokio::sync::mpsc::channel(1);
@@ -5252,7 +5274,6 @@ async fn run_daemon() -> Result<()> {
         }
     });
 
-    runtime_state.set_ready(true).await;
     let observed_runtime = runtime_state.clone();
     let observed_state = state.clone();
     let observed_balancer = load_balancer.clone();

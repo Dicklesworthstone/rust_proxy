@@ -38,10 +38,7 @@ fn require_non_root() {
 
 /// Path to the freshly built rust_proxy binary (cargo test harness).
 fn proxy_binary() -> PathBuf {
-    PathBuf::from(
-        std::env::var("CARGO_BIN_EXE_rust_proxy")
-            .expect("CARGO_BIN_EXE_rust_proxy must be set by the cargo test harness"),
-    )
+    PathBuf::from(env!("CARGO_BIN_EXE_rust_proxy"))
 }
 
 /// Reserve a free TCP port by binding and releasing an OS-assigned listener.
@@ -94,7 +91,7 @@ fn write_test_config(mock_port: u16, listen_port: u16) -> Result<TestHome> {
 /// Spawn the real binary as `daemon` with the isolated HOME. When `test_mode`
 /// is true the runtime seam envs are injected; otherwise the daemon runs its
 /// production startup path (which refuses non-root users).
-fn spawn_daemon(home: &TestHome, test_mode: bool, stderr_file: &Path) -> Result<Child> {
+fn daemon_command(home: &TestHome, test_mode: bool, stderr_file: &Path) -> Result<Command> {
     let stderr = std::fs::File::create(stderr_file)?;
     let mut cmd = Command::new(proxy_binary());
     cmd.args(["daemon"])
@@ -110,6 +107,7 @@ fn spawn_daemon(home: &TestHome, test_mode: bool, stderr_file: &Path) -> Result<
             home._temp.path().join(".state/rust_proxy"),
         )
         .env("RUST_LOG", "debug")
+        .env_remove("NOTIFY_SOCKET")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr));
@@ -117,7 +115,13 @@ fn spawn_daemon(home: &TestHome, test_mode: bool, stderr_file: &Path) -> Result<
         cmd.env("RUST_PROXY_TEST_MODE", "1")
             .env("RUST_PROXY_TEST_ORIGINAL_DST", ORIGINAL_DST);
     }
-    cmd.spawn().context("spawn rust_proxy daemon")
+    Ok(cmd)
+}
+
+fn spawn_daemon(home: &TestHome, test_mode: bool, stderr_file: &Path) -> Result<Child> {
+    daemon_command(home, test_mode, stderr_file)?
+        .spawn()
+        .context("spawn rust_proxy daemon")
 }
 
 fn read_stderr(path: &Path) -> String {
@@ -184,31 +188,38 @@ async fn test_mode_daemon_relays_tunnel_traffic_as_non_root() -> Result<()> {
     let workdir = TempDir::new()?;
     let stderr_path = workdir.path().join("daemon.stderr.log");
 
-    let mut child = spawn_daemon(&home, true, &stderr_path)?;
-    let listen_addr: std::net::SocketAddr = format!("127.0.0.1:{listen_port}").parse()?;
+    let notify_path = workdir.path().join("notify");
+    let receiver = tokio::net::UnixDatagram::bind(&notify_path)?;
+    let mut child = daemon_command(&home, true, &stderr_path)?
+        .env("NOTIFY_SOCKET", &notify_path)
+        .spawn()?;
 
-    // The daemon must stay alive (root bypass worked) and serve the listener.
-    let listener_result = wait_for_listener(listen_addr, &home, &mut child).await;
-    if let Err(err) = listener_result {
-        let _ = child.kill();
-        // ubs:ignore[rust.ownership.panic-macro] — fails the traffic test when daemon startup did not succeed.
-        panic!(
-            "daemon failed to serve listener: {err:#}\n--- stderr ---\n{}",
-            read_stderr(&stderr_path)
+    // Use the manager's readiness datagram as the only gate before the client.
+    let result: Result<Vec<u8>> = async {
+        let mut message = [0; 64];
+        let count = tokio::time::timeout(Duration::from_secs(5), receiver.recv(&mut message))
+            .await
+            .context("service readiness timed out")??;
+        anyhow::ensure!(&message[..count] == b"READY=1", "unexpected notification");
+        let runtime: serde_json::Value = serde_json::from_slice(&std::fs::read(
+            home._temp.path().join(".state/rust_proxy/runtime.json"),
+        )?)?;
+        anyhow::ensure!(
+            runtime["ready"] == true && runtime["identity"]["pid"] == child.id(),
+            "service notification preceded the owned readiness snapshot"
         );
+        let mut client = TcpStream::connect(("127.0.0.1", listen_port)).await?;
+        client.write_all(PAYLOAD).await?;
+        client.flush().await?;
+        let mut echoed = vec![0u8; PAYLOAD.len()];
+        tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut echoed))
+            .await
+            .context("tunnel echo timed out")??;
+        Ok(echoed)
     }
-
-    // Client -> daemon listener -> mock tunnel -> back. Byte-exact relay.
-    let mut client = TcpStream::connect(listen_addr).await?;
-    client.write_all(PAYLOAD).await?;
-    client.flush().await?;
-    let mut echoed = vec![0u8; PAYLOAD.len()];
-    tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut echoed))
-        .await
-        .context("tunnel echo timed out")??;
-
-    // Clean shutdown regardless of assertion outcome below.
+    .await;
     let shutdown = graceful_shutdown(&mut child);
+    let echoed = result.with_context(|| read_stderr(&stderr_path))?;
 
     assert_eq!(
         echoed, PAYLOAD,
@@ -432,7 +443,12 @@ async fn occupied_listener_and_invalid_config_fail_startup() -> Result<()> {
         }
         let logs = TempDir::new()?;
         let stderr_path = logs.path().join("daemon.stderr.log");
-        let mut child = spawn_daemon(&home, true, &stderr_path)?;
+        let notify_path = logs.path().join("notify");
+        let receiver = std::os::unix::net::UnixDatagram::bind(&notify_path)?;
+        receiver.set_nonblocking(true)?;
+        let mut child = daemon_command(&home, true, &stderr_path)?
+            .env("NOTIFY_SOCKET", &notify_path)
+            .spawn()?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let status = loop {
             if let Some(status) = child.try_wait()? {
@@ -446,6 +462,8 @@ async fn occupied_listener_and_invalid_config_fail_startup() -> Result<()> {
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
         assert!(!status.success());
+        let error = receiver.recv(&mut [0; 64]).expect_err("false readiness");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
         let expected = if invalid {
             "Invalid daemon configuration"
         } else {

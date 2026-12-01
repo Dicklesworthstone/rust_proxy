@@ -978,6 +978,37 @@ pub fn redact_target_input(raw: &str) -> String {
     }
 }
 
+/// Connect before firewall admission so an unusable manager socket cannot
+/// leave a redirect behind. Nonblocking sends also fail promptly on a full queue.
+pub(crate) fn service_readiness_socket(
+    address: Option<&std::ffi::OsStr>,
+) -> std::io::Result<Option<std::os::unix::net::UnixDatagram>> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+    let Some(address) = address.filter(|address| !address.is_empty()) else {
+        return Ok(None);
+    };
+    let destination = match address.as_bytes() {
+        [b'/', ..] => SocketAddr::from_pathname(Path::new(address))?,
+        #[cfg(target_os = "linux")]
+        [b'@', name @ ..] if !name.is_empty() => {
+            use std::os::linux::net::SocketAddrExt;
+            SocketAddr::from_abstract_name(name)?
+        }
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "NOTIFY_SOCKET must be an absolute Unix socket path or @abstract name",
+            ));
+        }
+    };
+    let socket = UnixDatagram::unbound()?;
+    socket.set_nonblocking(true)?;
+    socket.connect_addr(&destination)?;
+    Ok(Some(socket))
+}
+
 /// Render a unit using systemd's quoting rules, never shell interpolation.
 /// Account names use systemd's portable syntax, or a numeric UID/GID.
 pub fn generate_service_file(
@@ -1015,7 +1046,8 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
 ExecStart={binary} daemon
 ExecStartPre={binary} cleanup-stale
 ExecReload=/bin/kill -HUP $MAINPID
@@ -1941,6 +1973,45 @@ mod tests {
     }
 
     #[test]
+    fn service_readiness_notify_socket_contract() -> Result<()> {
+        use std::ffi::OsStr;
+        use std::os::unix::net::UnixDatagram;
+
+        assert!(service_readiness_socket(None)?.is_none());
+        assert!(service_readiness_socket(Some(OsStr::new("")))?.is_none());
+        assert!(service_readiness_socket(Some(OsStr::new("relative.sock"))).is_err());
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("notify");
+        assert!(service_readiness_socket(Some(path.as_os_str())).is_err());
+
+        let receiver = UnixDatagram::bind(&path)?;
+        receiver.set_read_timeout(Some(Duration::from_secs(1)))?;
+        let sender = service_readiness_socket(Some(path.as_os_str()))?.unwrap();
+        sender.send(b"READY=1")?;
+        let mut buf = [0; 32];
+        let received = receiver.recv(&mut buf)?;
+        assert_eq!(&buf[..received], b"READY=1");
+        drop(receiver);
+        assert!(sender.send(b"READY=1").is_err());
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::net::SocketAddrExt;
+            use std::os::unix::net::SocketAddr;
+
+            let name = format!("rp-readiness-{}", std::process::id());
+            let receiver = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(&name)?)?;
+            receiver.set_read_timeout(Some(Duration::from_secs(1)))?;
+            let address = format!("@{name}");
+            let sender = service_readiness_socket(Some(OsStr::new(&address)))?.unwrap();
+            sender.send(b"READY=1")?;
+            let received = receiver.recv(&mut buf)?;
+            assert_eq!(&buf[..received], b"READY=1");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_generate_service_file_basic() -> Result<()> {
         let _env_guard = crate::config::tests::CONFIG_ENV_LOCK.lock();
         let binary = std::path::Path::new("/usr/local/bin/rust_proxy");
@@ -1950,7 +2021,8 @@ mod tests {
             "Description=rust_proxy - Targeted transparent proxy daemon",
             "After=network-online.target",
             "Wants=network-online.target",
-            "Type=simple",
+            "Type=notify",
+            "NotifyAccess=main",
             "ExecStartPre=\":/usr/local/bin/rust_proxy\" cleanup-stale",
             "ExecStart=\":/usr/local/bin/rust_proxy\" daemon",
             "ExecReload=/bin/kill -HUP $MAINPID",
@@ -2051,15 +2123,20 @@ mod tests {
         // The shipped root service and generated hardened service need the
         // same permissions. Prevent either installation path from drifting.
         let shipped = include_str!("../rust_proxy.service");
-        for directive in ["AmbientCapabilities=", "CapabilityBoundingSet="] {
+        for directive in [
+            "Type=",
+            "NotifyAccess=",
+            "AmbientCapabilities=",
+            "CapabilityBoundingSet=",
+        ] {
             let generated = service
                 .lines()
                 .find(|line| line.starts_with(directive))
-                .context("Generated service lacks its capability profile")?;
+                .context("Generated service lacks a required directive")?;
             assert_eq!(
                 shipped.lines().find(|line| line.starts_with(directive)),
                 Some(generated),
-                "shipped and generated capability profiles differ"
+                "shipped and generated {directive} directives differ"
             );
             assert!(!generated.contains("CAP_FOWNER"));
             assert!(!generated.contains("CAP_SYS_ADMIN"));
