@@ -549,3 +549,70 @@ async fn live_test_without_inventory_reports_unknown_instead_of_direct() -> Resu
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn terminal_health_summary_uses_live_observations_or_labelled_history() -> Result<()> {
+    let mut fixture = InventoryFixture::new()?;
+    let id = "inventory-proxy";
+    let config = &mut fixture.runtime["applied"]["config"];
+    config["settings"]["health_check_enabled"] = true.into();
+    std::fs::write(&fixture.config_path, toml::to_string(config)?)?;
+    let history = json!({
+        "bytes_sent": 0, "bytes_received": 0, "ping_samples": 0,
+        "health_status": "unhealthy", "consecutive_failures": 7
+    });
+    std::fs::write(
+        fixture.state_dir.join("state.json"),
+        serde_json::to_vec(&json!({"proxies": {(id): history}}))?,
+    )?;
+    for (ready, sampled, expected, source) in [
+        (true, true, "Healthy", "running daemon"),
+        (true, false, "Unknown", "running daemon"),
+        (false, false, "Unhealthy", "persisted history"),
+    ] {
+        fixture.runtime["ready"] = ready.into();
+        fixture.runtime["proxy_health"] = if sampled {
+            let mut live = history.clone();
+            live["health_status"] = "healthy".into();
+            live["consecutive_failures"] = 0.into();
+            json!({(id): live})
+        } else {
+            json!({})
+        };
+        fixture.refresh_heartbeat()?;
+        fixture.publish(false)?;
+
+        // util-linux script supplies a real terminal; a pipe selects JSON.
+        // Limit PATH for the observed CLI so it cannot run firewall tools.
+        let mut terminal = Command::new("script");
+        terminal
+            .args([
+                "-qec",
+                r#"PATH="$EMPTY_PATH" exec "$STATUS_BINARY" status"#,
+                "/dev/null",
+            ])
+            .env("SHELL", "/bin/sh")
+            .env("STATUS_BINARY", env!("CARGO_BIN_EXE_rust_proxy"))
+            .env("EMPTY_PATH", &fixture.empty_path)
+            .env("RUST_PROXY_CONFIG", &fixture.config_path)
+            .env("RUST_PROXY_STATE_DIR", &fixture.state_dir)
+            .env_remove("CI")
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("CLAUDE_CODE")
+            .env_remove("CODEX_CLI")
+            .env_remove("NO_COLOR")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(5), terminal.output()).await??;
+        let text = String::from_utf8(output.stdout)?;
+        anyhow::ensure!(output.status.success(), "terminal status failed: {text}");
+        let row = text
+            .lines()
+            .find(|line| line.trim_start().starts_with(id))
+            .context("missing proxy row in terminal health summary")?;
+        assert!(row.contains(expected), "expected {expected} in {row}");
+        let label = format!("Proxy health source: {source}");
+        assert!(text.contains(&label), "{text}");
+    }
+    Ok(())
+}

@@ -1080,13 +1080,17 @@ fn status_cmd(output: &OutputDispatcher) -> Result<()> {
         return Ok(());
     };
 
+    // Missing observations in a ready daemon are unknown for this generation.
+    // Persisted health describes a previous observation of the same proxy ID.
+    let health = live.map_or(&state.proxies, |snapshot| &snapshot.proxy_health);
+
     if output.mode().is_json() {
         // Build health info for JSON output
         let proxy_health: Vec<_> = config
             .proxies
             .iter()
             .map(|p| {
-                let stats = live.and_then(|snapshot| snapshot.proxy_health.get(&p.id)).or_else(|| if live.is_none() { state.proxies.get(&p.id) } else { None });
+                let stats = health.get(&p.id);
                 serde_json::json!({
                     "id": p.id,
                     "status": stats.map(|s| s.health_status.to_string()).unwrap_or_else(|| "unknown".to_string()),
@@ -1102,22 +1106,14 @@ fn status_cmd(output: &OutputDispatcher) -> Result<()> {
             .collect();
 
         let active_health = config.active_proxy.as_ref().and_then(|id| {
-            live.and_then(|snapshot| snapshot.proxy_health.get(id))
-                .or_else(|| {
-                    if live.is_none() {
-                        state.proxies.get(id)
-                    } else {
-                        None
-                    }
+            health.get(id).map(|stats| {
+                serde_json::json!({
+                    "status": stats.health_status.to_string(),
+                    "last_check": stats.last_health_check,
+                    "latency_ms": stats.ping_avg_ms,
+                    "consecutive_failures": stats.consecutive_failures,
                 })
-                .map(|stats| {
-                    serde_json::json!({
-                        "status": stats.health_status.to_string(),
-                        "last_check": stats.last_health_check,
-                        "latency_ms": stats.ping_avg_ms,
-                        "consecutive_failures": stats.consecutive_failures,
-                    })
-                })
+            })
         });
 
         // Build load balancing info
@@ -1216,29 +1212,22 @@ fn status_cmd(output: &OutputDispatcher) -> Result<()> {
         println!("Configured file unavailable: {error}");
     }
 
-    // Show active proxy health if available
-    if let Some(ref active_id) = config.active_proxy {
-        let stats = live
-            .and_then(|snapshot| snapshot.proxy_health.get(active_id))
-            .or_else(|| {
-                if live.is_none() {
-                    state.proxies.get(active_id)
-                } else {
-                    None
-                }
-            });
-        if let Some(stats) = stats {
-            let health_str = format_health_status(stats.health_status);
-            let last_check = format_time_ago(stats.last_health_check);
-            let latency = stats
-                .ping_avg_ms
-                .map(|ms| format!("{:.0}ms", ms))
-                .unwrap_or_else(|| "-".to_string());
-            println!(
-                "Health: {} (last check: {}, latency: {})",
-                health_str, last_check, latency
-            );
+    println!(
+        "Proxy health source: {}",
+        if live.is_some() {
+            "running daemon"
+        } else {
+            "persisted history"
         }
+    );
+    if let Some(stats) = config.active_proxy.as_ref().and_then(|id| health.get(id)) {
+        let health_str = format_health_status(stats.health_status);
+        let last_check = format_time_ago(stats.last_health_check);
+        let latency = stats
+            .ping_avg_ms
+            .map(|ms| format!("{:.0}ms", ms))
+            .unwrap_or_else(|| "-".to_string());
+        println!("Health of {active}: {health_str} (last check: {last_check}, latency: {latency})");
     }
 
     println!(
@@ -1306,7 +1295,7 @@ fn status_cmd(output: &OutputDispatcher) -> Result<()> {
             );
         }
         for proxy in &config.proxies {
-            let stats = state.proxies.get(&proxy.id);
+            let stats = health.get(&proxy.id);
             let status = stats
                 .map(|s| format_health_status(s.health_status))
                 .unwrap_or_else(|| "? Unknown".dimmed().to_string());
