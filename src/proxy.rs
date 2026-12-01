@@ -17,7 +17,7 @@ use crate::config::{AppConfig, DegradationPolicy, ProxyConfig};
 use crate::iptables::DIRECT_BYPASS_MARK;
 use crate::load_balancer::LoadBalancer;
 use crate::metrics;
-use crate::state::{RuntimeState, StateStore};
+use crate::state::{RuntimeState, StateStore, TrafficRecorder};
 
 /// Total CONNECT establishment budget, shared across degraded/failover candidates.
 const TRY_ALL_TIMEOUT_PER_PROXY_SECS: u64 = 10;
@@ -313,14 +313,13 @@ async fn relay_tunnel<C, U>(
     upstream: U,
     trailer: &[u8],
     proxy_id: &str,
-    state: &StateStore,
+    traffic: TrafficRecorder,
 ) -> Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
     let _guard = ConnectionGuard::new(proxy_id.to_string());
-    let traffic = state.traffic_recorder(proxy_id);
     let mut client = AccountedStream::new(client, traffic.clone(), proxy_id, false);
     let mut upstream = AccountedStream::new(upstream, traffic, proxy_id, true);
     let outcome = async {
@@ -628,24 +627,26 @@ async fn accept_connections(
         // observations together. No generation guard survives network I/O.
         let generation = runtime.configuration_gate().read_owned().await;
         let config_clone = config_rx.borrow().clone();
-        let state_clone = Arc::new(state.routing_snapshot().await);
-        let runtime_clone = Arc::new(runtime.routing_snapshot().await);
-        let retry_config = RetryConfig {
-            max_retries: config_clone.settings.connect_max_retries,
-            initial_backoff_ms: config_clone.settings.connect_initial_backoff_ms,
-            max_backoff_ms: config_clone.settings.connect_max_backoff_ms,
-        };
+        let state_clone = state.routing_snapshot().await;
+        let runtime_clone = runtime.routing_snapshot().await;
         drop(generation);
+        let original = match get_original_dst(&client) {
+            Ok(address) => address,
+            Err(err) => {
+                tracing::warn!(%client_addr, error = %err, "Could not read original destination");
+                continue;
+            }
+        };
         let lb_clone = load_balancer.clone();
         connections.spawn(async move {
             if let Err(err) = handle_connection_with_load_balancing(
                 client,
                 client_addr,
+                original,
                 config_clone,
                 state_clone,
                 runtime_clone,
                 lb_clone,
-                retry_config,
             )
             .await
             {
@@ -659,14 +660,12 @@ async fn accept_connections(
 async fn handle_connection_with_load_balancing(
     mut client: TcpStream,
     client_addr: SocketAddr,
+    original: SocketAddr,
     config: Arc<AppConfig>,
-    state: Arc<StateStore>,
-    runtime: Arc<RuntimeState>,
+    state: StateStore,
+    runtime: RuntimeState,
     load_balancer: Arc<LoadBalancer>,
-    retry_config: RetryConfig,
 ) -> Result<()> {
-    // Get original destination first (needed for all code paths including try_all)
-    let original = get_original_dst(&client)?;
     let target = match original {
         SocketAddr::V4(v4) => v4,
         _ => {
@@ -675,6 +674,11 @@ async fn handle_connection_with_load_balancing(
     };
     let target_host = original_dst_connect_host(*target.ip());
     let target_port = target.port();
+    let retry_config = RetryConfig {
+        max_retries: config.settings.connect_max_retries,
+        initial_backoff_ms: config.settings.connect_initial_backoff_ms,
+        max_backoff_ms: config.settings.connect_max_backoff_ms,
+    };
 
     // Select proxy using load balancer
     let preferred = runtime.get_effective_proxy().await;
@@ -700,7 +704,7 @@ async fn handle_connection_with_load_balancing(
     };
 
     // If no healthy proxy, apply degradation policy
-    let (proxy_id, _upstream, upstream_socket, trailer) = match proxy_id {
+    let (proxy_id, upstream_socket, trailer) = match proxy_id {
         Some(id) => {
             tracing::debug!(
                 proxy = %id,
@@ -709,7 +713,7 @@ async fn handle_connection_with_load_balancing(
                 "Selected proxy for connection"
             );
 
-            let (id, upstream, socket, trailer) = connect_selected_with_failover(
+            let (id, _, socket, trailer) = connect_selected_with_failover(
                 id,
                 &config,
                 &state,
@@ -718,7 +722,7 @@ async fn handle_connection_with_load_balancing(
                 &retry_config,
             )
             .await?;
-            (id, upstream, socket, trailer)
+            (id, socket, trailer)
         }
         None => {
             // No healthy proxy - apply degradation policy
@@ -732,14 +736,14 @@ async fn handle_connection_with_load_balancing(
             )
             .await
             {
-                Ok(Some((socket, id, upstream, trailer))) => {
+                Ok(Some((socket, id, _, trailer))) => {
                     tracing::info!(
                         proxy = %id,
                         client = %client_addr,
                         policy = ?config.settings.degradation_policy,
                         "Degradation policy succeeded"
                     );
-                    (id, upstream, socket, trailer)
+                    (id, socket, trailer)
                 }
                 Ok(None) => {
                     // Degradation delay not yet elapsed - use fail_closed behavior
@@ -773,7 +777,11 @@ async fn handle_connection_with_load_balancing(
 
     // Establishment committed to this upstream. Delivery failures are terminal;
     // all successful writes, including partial early-byte delivery, stay counted.
-    relay_tunnel(client, upstream_socket, &trailer, &proxy_id, &state).await
+    let traffic = state.traffic_recorder(&proxy_id);
+    // Long-lived tunnels need only the chosen endpoint's counters. Release
+    // the admission generation (including config and credentials) before I/O.
+    drop((state, config, runtime, load_balancer));
+    relay_tunnel(client, upstream_socket, &trailer, &proxy_id, traffic).await
 }
 
 /// Establish a tunnel before consuming or relaying any application bytes.
@@ -1388,7 +1396,8 @@ async fn handle_connection(
 
     let (upstream_socket, trailer) =
         try_proxy_connect(&upstream, &target_host, target_port, &retry_config).await?;
-    relay_tunnel(client, upstream_socket, &trailer, &upstream.id, &state).await
+    let traffic = state.traffic_recorder(&upstream.id);
+    relay_tunnel(client, upstream_socket, &trailer, &upstream.id, traffic).await
 }
 
 /// Context wrappers must not hide transport timeouts in generic failures.
@@ -1561,17 +1570,10 @@ mod tests {
         let (client, client_socket) = loopback_pair().await;
         let (target, upstream_socket) = loopback_pair().await;
         let state = Arc::new(StateStore::new_for_testing());
-        let relay_state = state.clone();
+        let traffic = state.traffic_recorder(proxy_id);
         let proxy_id = proxy_id.to_string();
         let task = tokio::spawn(async move {
-            relay_tunnel(
-                client_socket,
-                upstream_socket,
-                &trailer,
-                &proxy_id,
-                &relay_state,
-            )
-            .await
+            relay_tunnel(client_socket, upstream_socket, &trailer, &proxy_id, traffic).await
         });
         (client, target, state, task)
     }
@@ -1832,6 +1834,44 @@ mod tests {
             }],
             ..AppConfig::default()
         }
+    }
+
+    #[tokio::test]
+    async fn established_tunnel_releases_its_admission_generation_before_eof() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let upstream =
+                spawn_scripted_proxy(&[(0, b"HTTP/1.1 200 OK\r\n\r\nREADY")], true).await;
+            let id = "released-admission-generation";
+            let mut config = single_proxy_config(upstream);
+            config.proxies[0].id = id.into();
+            let config = Arc::new(config);
+            let retired = Arc::downgrade(&config);
+            let state = StateStore::new_for_testing();
+            let admitted = state.routing_snapshot().await;
+            let (mut peer, client) = loopback_pair().await;
+            let relay = tokio::spawn(handle_connection_with_load_balancing(
+                client,
+                peer.local_addr()?,
+                SocketAddr::from(([192, 0, 2, 10], 443)),
+                config,
+                admitted,
+                RuntimeState::new(None),
+                Arc::new(LoadBalancer::new()),
+            ));
+            let mut ready = [0u8; 5];
+            peer.read_exact(&mut ready).await?;
+            assert_eq!(&ready, b"READY");
+            assert!(!relay.is_finished());
+            assert!(retired.upgrade().is_none());
+            peer.write_all(b"request").await?;
+            peer.shutdown().await?;
+            relay.await??;
+            let counters = state.get_all_stats().await;
+            assert_eq!(counters[id].bytes_sent, 7);
+            assert_eq!(counters[id].bytes_received, 5);
+            Ok(())
+        })
+        .await?
     }
 
     #[tokio::test]

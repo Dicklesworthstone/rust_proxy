@@ -686,7 +686,7 @@ pub struct StateStore {
     traffic: Arc<parking_lot::Mutex<HashMap<String, TrafficRecorder>>>,
     // Routing observations belong to this daemon/configuration, rather than
     // to persisted historical counters that a flush can merge back in.
-    live: Arc<RwLock<HashMap<String, ProxyStats>>>,
+    live: Arc<RwLock<Arc<HashMap<String, ProxyStats>>>>,
     persisted: Arc<tokio::sync::Mutex<State>>,
     flush_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<Result<()>>>>>,
     path: PathBuf,
@@ -699,7 +699,7 @@ impl StateStore {
         let state = tokio::task::spawn_blocking(move || State::load(&read_path)).await??;
         Ok(Self {
             traffic: Arc::new(parking_lot::Mutex::new(HashMap::new())),
-            live: Arc::new(RwLock::new(HashMap::new())),
+            live: Arc::default(),
             persisted: Arc::new(tokio::sync::Mutex::new(state.clone())),
             flush_task: Arc::new(tokio::sync::Mutex::new(None)),
             inner: Arc::new(RwLock::new(state)),
@@ -712,7 +712,7 @@ impl StateStore {
     pub fn new_for_testing() -> Self {
         Self {
             traffic: Arc::new(parking_lot::Mutex::new(HashMap::new())),
-            live: Arc::new(RwLock::new(HashMap::new())),
+            live: Arc::default(),
             inner: Arc::new(RwLock::new(State::default())),
             persisted: Arc::new(tokio::sync::Mutex::new(State::default())),
             flush_task: Arc::new(tokio::sync::Mutex::new(None)),
@@ -762,7 +762,13 @@ impl StateStore {
     pub async fn record_ping(&self, proxy_id: &str, ms: f64) {
         let now = Utc::now();
         let mut live = self.live.write().await;
-        add_ping_sample(live.entry(proxy_id.to_string()).or_default(), ms, now);
+        add_ping_sample(
+            Arc::make_mut(&mut live)
+                .entry(proxy_id.to_string())
+                .or_default(),
+            ms,
+            now,
+        );
         let mut state = self.inner.write().await;
         let stats = state.proxies.entry(proxy_id.to_string()).or_default();
         add_ping_sample(stats, ms, now);
@@ -780,7 +786,9 @@ impl StateStore {
     ) {
         let now = Utc::now();
         let mut live = self.live.write().await;
-        let stats = live.entry(proxy_id.to_string()).or_default();
+        let stats = Arc::make_mut(&mut live)
+            .entry(proxy_id.to_string())
+            .or_default();
 
         stats.last_health_check = Some(now);
 
@@ -879,11 +887,14 @@ impl StateStore {
     pub async fn invalidate_observations(&self, proxy_ids: &[String]) {
         let mut live = self.live.write().await;
         for id in proxy_ids {
-            live.remove(id);
+            if live.contains_key(id) {
+                Arc::make_mut(&mut live).remove(id);
+            }
         }
     }
 
-    /// A connection keeps the observations from its admitted generation.
+    /// Admissions in the same observation generation share the table. Writers
+    /// copy it only if an in-flight routing decision still uses the old version.
     /// Traffic still updates the shared durable counters through inner.
     pub async fn routing_snapshot(&self) -> Self {
         let mut snapshot = self.clone();
@@ -1921,7 +1932,7 @@ mod tests {
         let initial = State::load(&path)?;
         Ok(StateStore {
             traffic: Arc::new(parking_lot::Mutex::new(HashMap::new())),
-            live: Arc::new(RwLock::new(HashMap::new())),
+            live: Arc::default(),
             inner: Arc::new(RwLock::new(initial.clone())),
             persisted: Arc::new(tokio::sync::Mutex::new(initial)),
             flush_task: Arc::new(tokio::sync::Mutex::new(None)),
@@ -2013,6 +2024,37 @@ mod tests {
             *stats
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn admissions_share_observations_until_a_live_update() {
+        let store = StateStore::new_for_testing();
+        store
+            .record_health_check("edge", true, Some(12.0), None, 1)
+            .await;
+        let first = store.routing_snapshot().await;
+        let second = store.routing_snapshot().await;
+        let admitted_table = first.live.read().await.clone();
+        assert!(Arc::ptr_eq(&admitted_table, &*second.live.read().await));
+        store.invalidate_observations(&["unknown".into()]).await;
+        assert!(Arc::ptr_eq(&admitted_table, &*store.live.read().await));
+
+        store
+            .record_health_check("edge", false, None, Some("offline".into()), 1)
+            .await;
+        assert_eq!(first.get_health_status("edge").await, HealthStatus::Healthy);
+        assert_eq!(second.get_latency("edge").await, Some(12.0));
+        assert_eq!(
+            store.get_health_status("edge").await,
+            HealthStatus::Unhealthy
+        );
+        assert!(!Arc::ptr_eq(&admitted_table, &*store.live.read().await));
+
+        // Unobserved writes reuse the table, even with an older generation alive.
+        let current = Arc::as_ptr(&*store.live.read().await);
+        store.record_ping("edge", 24.0).await;
+        assert_eq!(Arc::as_ptr(&*store.live.read().await), current);
+        assert_eq!(first.get_latency("edge").await, Some(12.0));
     }
 
     #[tokio::test]
