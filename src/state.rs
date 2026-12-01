@@ -495,6 +495,32 @@ pub fn observe_runtime(config_path: &Path) -> RuntimeObservation {
     }
 }
 
+/// Configuration identity follows the file that the daemon actually reads,
+/// regardless of relative paths, directory aliases or a final-file symlink.
+/// Persistence publication deliberately retains different path semantics.
+fn configuration_identity_path(path: &Path) -> Result<PathBuf> {
+    let path = crate::util::publication_path(path)?;
+    match fs::canonicalize(&path) {
+        Ok(resolved) => Ok(resolved),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Editors may temporarily remove an ordinary configuration file.
+            // Keep the last-good daemon observable without inventing identity
+            // for a missing ancestor or an unresolved final-file symlink.
+            let absolute = std::path::absolute(&path)?;
+            let filename = absolute
+                .file_name()
+                .context("Configuration identity must name a file")?;
+            let parent = absolute
+                .parent()
+                .context("Configuration identity has no parent")?;
+            Ok(fs::canonicalize(parent)
+                .context("Cannot resolve configuration identity directory")?
+                .join(filename))
+        }
+        Err(error) => Err(error).context("Cannot resolve configuration identity"),
+    }
+}
+
 /// Signal only the process identified by a fresh, config-bound runtime
 /// snapshot. A numeric pidfile alone cannot distinguish a recycled PID from
 /// the daemon that originally wrote it.
@@ -568,7 +594,7 @@ fn observe_runtime_at(config_path: &Path, runtime_path: &Path) -> RuntimeObserva
             Err(error) => return Err(error.into()),
         };
         let snapshot: LiveRuntimeSnapshot = serde_json::from_slice(&bytes)?;
-        let expected = crate::util::publication_path(config_path)?;
+        let expected = configuration_identity_path(config_path)?;
         if snapshot.schema_version != 1 || snapshot.config_path != expected {
             return Ok(RuntimeObservation {
                 status: "foreign".into(),
@@ -1114,6 +1140,7 @@ impl RuntimeState {
         selections: crate::load_balancer::SelectionStats,
         test_mode: bool,
     ) -> Result<LiveRuntimeSnapshot> {
+        let config_path = configuration_identity_path(&config_path)?;
         let observations = state.live.read().await.clone();
         let mut inner = self.inner.write().await;
         let applied = inner
