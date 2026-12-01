@@ -21,8 +21,10 @@ TARGET = "198.18.0.3"
 CONTROL = "198.18.0.4"
 ORIGIN_PORT = 18080
 PROXY_PORT = 13128
-CHAIN = "RP_QUALIFY"
-IPSET = "rp_qualify"
+PID_FILE = Path("/run/rust_proxy.pid")
+RECEIPT = Path("/run/rust_proxy.firewall.json")
+FIRST = ("RP_QUALIFY", "rp_qualify", 19080)
+RESTART = ("RP_RESTART", "rp_restart", 19081)
 WORK = Path("/run/rp-qualification")
 SCRIPT = str(Path(__file__).resolve())
 
@@ -112,6 +114,28 @@ def firewall():
     return run("iptables", "-t", "nat", "-S"), run("ipset", "save")
 
 
+def write_config(config, resources):
+    chain, ipset, listen_port = resources
+    config.write_text(f'''active_proxy = "peer"
+targets = ["selected.test"]
+[[proxies]]
+id = "peer"
+url = "http://{UPSTREAM}:{PROXY_PORT}"
+[settings]
+listen_port = {listen_port}
+dns_refresh_secs = 3600
+ping_interval_secs = 3600
+ping_timeout_ms = 1000
+chain_name = "{chain}"
+ipset_name = "{ipset}"
+include_aws_ip_ranges = false
+include_cloudflare_ip_ranges = false
+include_google_ip_ranges = false
+health_check_enabled = false
+metrics_enabled = false
+''')
+
+
 def isolated(binary, namespace_fds):
     # Verify separation from the launching process using inherited namespace
     # descriptors, before mount, address, firewall or daemon operations.
@@ -122,6 +146,9 @@ def isolated(binary, namespace_fds):
         os.close(fd)
     try:
         run("mount", "-t", "tmpfs", "-o", "mode=0755,nosuid,nodev", "tmpfs", "/run")
+        if not os.path.samefile("/var/run", "/run"):
+            run("mount", "--bind", "/run", "/var/run")
+        os.environ["XTABLES_LOCKFILE"] = "/run/xtables.lock"
         WORK.mkdir(mode=0o700)
         hosts = WORK / "hosts"
         hosts.write_text(f"127.0.0.1 localhost\n{TARGET} selected.test shared.test\n"
@@ -148,24 +175,6 @@ def isolated(binary, namespace_fds):
         return unavailable(f"isolated namespace/kernel setup failed: {error}")
 
     config = WORK / "config.toml"
-    config.write_text(f'''active_proxy = "peer"
-targets = ["selected.test"]
-[[proxies]]
-id = "peer"
-url = "http://{UPSTREAM}:{PROXY_PORT}"
-[settings]
-listen_port = 19080
-dns_refresh_secs = 3600
-ping_interval_secs = 3600
-ping_timeout_ms = 1000
-chain_name = "{CHAIN}"
-ipset_name = "{IPSET}"
-include_aws_ip_ranges = false
-include_cloudflare_ip_ranges = false
-include_google_ip_ranges = false
-health_check_enabled = false
-metrics_enabled = false
-''')
     env = {k: v for k, v in os.environ.items() if not k.startswith("RUST_PROXY_")}
     env.update(RUST_PROXY_CONFIG=str(config), RUST_PROXY_STATE_DIR=str(WORK / "state"),
                RUST_LOG="info", RUST_PROXY_OUTPUT_FORMAT="json")
@@ -177,10 +186,15 @@ metrics_enabled = false
         try:
             wait_for(remote, "peer listeners", ready.exists)
             exchange("selected.test", CLIENT, "direct before startup")
-            qualify_daemon(binary, env, log)
+            write_config(config, FIRST)
+            qualify_daemon(binary, env, log, FIRST, baseline, signal.SIGKILL)
+            # No cleanup-stale invocation: the replacement must recover its
+            # predecessor using the old receipt even though every name changed.
+            write_config(config, RESTART)
+            qualify_daemon(binary, env, log, RESTART, baseline, signal.SIGTERM)
             require(firewall() == baseline, "firewall teardown differed from initial foreign state")
-            for path in ("/run/rust_proxy.pid", "/run/rust_proxy.firewall.json"):
-                require(not Path(path).exists(), f"owned state survived teardown: {path}")
+            for path in (PID_FILE, RECEIPT):
+                require(not path.exists(), f"owned state survived teardown: {path}")
             exchange("selected.test", CLIENT, "direct after shutdown")
             print("PASS clean teardown with foreign firewall rules and members preserved")
         finally:
@@ -188,8 +202,10 @@ metrics_enabled = false
     return 0
 
 
-def qualify_daemon(binary, env, log):
-    with (WORK / "daemon.log").open("w+") as daemon_log:
+def qualify_daemon(binary, env, log, resources, baseline, stop_signal):
+    chain, ipset, listen_port = resources
+    previous_requests = log.read_text().splitlines()
+    with (WORK / f"{chain}.log").open("w+") as daemon_log:
         with subprocess.Popen([binary, "daemon"], env=env, stdout=daemon_log,
                               stderr=subprocess.STDOUT) as daemon:
             try:
@@ -201,18 +217,48 @@ def qualify_daemon(binary, env, log):
                 wait_for(daemon, "owned daemon and live REDIRECT", ready)
                 rules, members = firewall()
                 print(rules, members, sep="\n", flush=True)
-                require(rules.splitlines().count(f"-A OUTPUT -j {CHAIN}") == 1,
-                        "expected exactly one OUTPUT jump")
-                run("ipset", "test", IPSET, TARGET)
+                require(rules.splitlines().count(f"-A OUTPUT -j {chain}") == 1,
+                        f"expected exactly one OUTPUT jump to {chain}")
+                require(all(line in rules.splitlines() for line in baseline[0].splitlines())
+                        and all(line in members.splitlines() for line in baseline[1].splitlines()),
+                        "foreign rules or set members changed during startup")
+                set_names = {line.split()[1] for line in members.splitlines()
+                             if line.startswith("create ")}
+                require({ipset, ipset + "_tmp"} <= set_names, "owned routing set missing")
+                run("ipset", "test", ipset, TARGET)
+                run("iptables", "-t", "nat", "-C", chain, "-p", "tcp", "-m", "set",
+                    "--match-set", ipset, "dst", "-j", "REDIRECT", "--to-ports", str(listen_port))
+                receipt_bytes = RECEIPT.read_bytes()
+                receipt = json.loads(receipt_bytes)
+                require(int(PID_FILE.read_text()) == receipt["identity"]["pid"] == daemon.pid
+                        and Path(receipt["config_path"]) == Path(env["RUST_PROXY_CONFIG"])
+                        and (receipt["chain_name"], receipt["ipset_name"], receipt["listen_port"])
+                        == resources, "PID or firewall receipt disagrees with running generation")
+                if resources == RESTART:
+                    old_chain, old_set, _ = FIRST
+                    require(old_chain not in rules.split()
+                            and {old_set, old_set + "_tmp"}.isdisjoint(set_names),
+                            "replacement left predecessor firewall objects behind")
+                    print("PASS replacement recovered the old chain and both sets before traffic")
                 exchange("selected.test", UPSTREAM, "target through CONNECT")
                 exchange("shared.test", UPSTREAM, "unlisted hostname sharing the target address")
                 exchange("unlisted.test", CLIENT, "distinct unlisted address stays direct")
                 expected = f"CONNECT {TARGET}:{ORIGIN_PORT} HTTP/1.1"
-                require(log.read_text().splitlines() == [expected, expected],
+                require(log.read_text().splitlines() == previous_requests + [expected, expected],
                         f"unexpected CONNECT authorities: {log.read_text()!r}")
                 print(f"PASS original destination: peer received {expected} twice")
-                daemon.send_signal(signal.SIGTERM)
-                require(daemon.wait(timeout=15) == 0, "daemon failed graceful termination")
+                daemon.send_signal(stop_signal)
+                status = daemon.wait(timeout=15)
+                if stop_signal == signal.SIGKILL:
+                    require(status == -signal.SIGKILL, f"unexpected crash status {status}")
+                    require(int(PID_FILE.read_text()) == daemon.pid
+                            and RECEIPT.read_bytes() == receipt_bytes,
+                            "crash did not preserve the old ownership evidence")
+                    require(firewall() == (rules, members),
+                            "crash control did not retain the original NAT and set contents")
+                    print(f"PASS SIGKILL left PID {daemon.pid}, receipt and old routing in place")
+                else:
+                    require(status == 0, f"graceful termination returned {status}")
             finally:
                 if daemon.poll() is None:
                     daemon.kill()
@@ -247,7 +293,7 @@ def main():
     fds = [os.open(f"/proc/self/ns/{ns}", os.O_RDONLY) for ns in ("mnt", "net", "pid")]
     try:
         return subprocess.run(options + [sys.executable, SCRIPT, "--isolated", binary,
-                                         *map(str, fds)], pass_fds=fds, timeout=90).returncode
+                                         *map(str, fds)], pass_fds=fds, timeout=120).returncode
     finally:
         for fd in fds:
             os.close(fd)

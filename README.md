@@ -712,8 +712,11 @@ sudo tests/e2e/kernel_routing.py ./target/debug/rust_proxy
 The fixture creates private network, mount and PID namespaces, mounts a
 temporary `/run`, and connects the daemon to a second namespace with a veth
 pair. It checks the CONNECT destination and payload observed by the peer, a
-shared-IP hostname, a distinct-IP direct control, and firewall cleanup after
-SIGTERM. Exit 0 means the packet and teardown checks passed. Exit 77 reports
+shared-IP hostname and a distinct-IP direct control. It kills the first daemon
+with SIGKILL, restarts the production binary with a different chain, ipset and
+listener port, and verifies the replacement recovers the old resources and
+routes traffic. SIGTERM must then restore the foreign firewall state and remove
+the PID file and ownership receipt. Exit 0 means the packet and teardown checks passed. Exit 77 reports
 missing Linux privileges, tools or kernel support. The test prints its binary
 hash, kernel, firewall backend and observed rules for the test record.
 
