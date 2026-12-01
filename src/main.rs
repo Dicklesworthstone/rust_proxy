@@ -5757,27 +5757,14 @@ fn upstream_outcomes_from_report(
     hosts: Vec<String>,
     report: &dns::DnsResolutionReport,
 ) -> Vec<SourceOutcome> {
+    let by_host = report.outcomes_by_host(|addresses| !addresses.is_empty());
     hosts
         .into_iter()
         .map(|host| {
-            let resolved = report
-                .resolved
-                .iter()
-                .find(|(name, ips)| name == &host && !ips.is_empty());
-            let outcome = resolved
-                .map(|(_, ips)| {
-                    ips.iter()
-                        .filter_map(|ip| match ip {
-                            std::net::IpAddr::V4(ip) => Some(ip.to_string()),
-                            // A mapped address uses the IPv4 network path and
-                            // needs the same exclusion as a native IPv4 answer.
-                            std::net::IpAddr::V6(ip) => {
-                                ip.to_ipv4_mapped().map(|ip| ip.to_string())
-                            }
-                        })
-                        .collect()
-                })
-                .ok_or_else(|| anyhow::anyhow!("Upstream DNS lookup failed for {host}"));
+            let outcome = match by_host.get(host.as_str()) {
+                Some(Ok(addresses)) => Ok(dns::ipv4_route_entries(addresses).collect()),
+                _ => Err(anyhow::anyhow!("Upstream DNS lookup failed for {host}")),
+            };
             (RouteSource::Upstream(host), outcome)
         })
         .collect()
@@ -6043,30 +6030,15 @@ where
             }
         },
     );
-    let mut outcomes = Vec::new();
+    let by_host = report.outcomes_by_host(|_| true);
+    let mut outcomes = Vec::with_capacity(domains.len());
     for domain in domains {
-        let outcome = report
-            .resolved
-            .iter()
-            .find(|(host, _)| host == &domain)
-            .map(|(_, ips)| {
-                ips.iter()
-                    .filter_map(|ip| match ip {
-                        std::net::IpAddr::V4(ip) => Some(ip.to_string()),
-                        std::net::IpAddr::V6(_) => None,
-                    })
-                    .collect()
-            })
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "DNS lookup failed for {domain}: {}",
-                    report
-                        .failed
-                        .iter()
-                        .find(|(host, _)| host == &domain)
-                        .map_or("missing resolution outcome", |(_, error)| error.as_str())
-                )
-            });
+        let outcome = by_host
+            .get(domain.as_str())
+            .copied()
+            .unwrap_or(Err("missing resolution outcome"))
+            .map(|addresses| dns::ipv4_route_entries(addresses).collect())
+            .map_err(|error| anyhow::anyhow!("DNS lookup failed for {domain}: {error}"));
         outcomes.push((RouteSource::Domain(domain), outcome));
     }
     for (name, result) in [("aws", aws), ("cloudflare", cloudflare), ("google", google)] {
@@ -6907,6 +6879,73 @@ mod tests {
         assert_eq!(source.entries, exclusions);
         assert!(source.last_success_at.is_some());
         assert!(source.last_error.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dns_route_outcomes_preserve_duplicate_requests_and_mapped_targets() -> Result<()> {
+        let domains = [
+            "mapped.test",
+            "empty.test",
+            "missing.test",
+            "failed.test",
+            "mapped.test",
+        ];
+        let config = AppConfig {
+            targets: domains
+                .iter()
+                .map(|name| TargetSpec::Simple((*name).into()))
+                .collect(),
+            settings: Settings {
+                include_aws_ip_ranges: false,
+                include_cloudflare_ip_ranges: false,
+                include_google_ip_ranges: false,
+                ..Settings::default()
+            },
+            ..AppConfig::default()
+        };
+        let report = dns::DnsResolutionReport {
+            resolved: vec![
+                ("empty.test".into(), Vec::new()),
+                (
+                    "mapped.test".into(),
+                    vec!["::ffff:192.0.2.8".parse()?, "2001:db8::8".parse()?],
+                ),
+                ("mapped.test".into(), vec!["192.0.2.9".parse()?]),
+                ("empty.test".into(), vec!["192.0.2.10".parse()?]),
+            ],
+            failed: vec![
+                ("failed.test".into(), "first diagnostic".into()),
+                ("mapped.test".into(), "later failure".into()),
+                ("failed.test".into(), "later failure".into()),
+            ],
+            total_domains: 7,
+            elapsed: Duration::ZERO,
+        };
+        let hosts = domains.iter().map(|host| (*host).to_string()).collect();
+        let upstreams = upstream_outcomes_from_report(hosts, &report);
+        let targets = target_source_outcomes_with_resolver(&config, |_| async { report }).await;
+        for (index, name) in domains.iter().enumerate() {
+            assert_eq!(upstreams[index].0, RouteSource::Upstream((*name).into()));
+            assert_eq!(targets[index].0, RouteSource::Domain((*name).into()));
+        }
+        let mapped = route_set(&["192.0.2.8"]);
+        for index in [0, 4] {
+            assert_eq!(targets[index].1.as_ref().unwrap(), &mapped);
+            assert_eq!(upstreams[index].1.as_ref().unwrap(), &mapped);
+        }
+        let nonempty = route_set(&["192.0.2.10"]);
+        assert_eq!(upstreams[1].1.as_ref().unwrap(), &nonempty);
+        assert!(targets[1].1.as_ref().unwrap().is_empty());
+        assert_eq!(
+            targets[2].1.as_ref().unwrap_err().to_string(),
+            "DNS lookup failed for missing.test: missing resolution outcome"
+        );
+        assert_eq!(
+            targets[3].1.as_ref().unwrap_err().to_string(),
+            "DNS lookup failed for failed.test: first diagnostic"
+        );
+        assert!(upstreams[2].1.is_err() && upstreams[3].1.is_err());
         Ok(())
     }
 

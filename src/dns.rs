@@ -1,6 +1,6 @@
 use anyhow::Result;
 use futures::{stream, StreamExt};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -22,18 +22,45 @@ pub struct DnsResolutionReport {
     pub elapsed: Duration,
 }
 
+/// IPv4-mapped IPv6 sockets emit IPv4 packets. Other IPv6 addresses never
+/// enter the IPv4 NAT rules, including IPv4-compatible and NAT64 addresses.
+pub(crate) fn ipv4_route_entries(addresses: &[IpAddr]) -> impl Iterator<Item = String> + '_ {
+    addresses
+        .iter()
+        .filter_map(|address| match address.to_canonical() {
+            IpAddr::V4(ip) => Some(ip.to_string()),
+            IpAddr::V6(_) => None,
+        })
+}
+
 impl DnsResolutionReport {
-    /// Get all resolved IPv4 addresses as strings
-    pub fn ipv4_addresses(&self) -> HashSet<String> {
-        let mut ips = HashSet::new();
-        for (_, addrs) in &self.resolved {
-            for addr in addrs {
-                if let IpAddr::V4(ipv4) = addr {
-                    ips.insert(ipv4.to_string());
-                }
+    /// Index the first accepted response for each hostname, with the first
+    /// resolver error as fallback. Duplicate requests can reuse this index
+    /// without consuming outcomes or changing the caller's order.
+    pub(crate) fn outcomes_by_host(
+        &self,
+        accept_answer: impl Fn(&[IpAddr]) -> bool,
+    ) -> HashMap<&str, Result<&[IpAddr], &str>> {
+        let mut index = HashMap::with_capacity(self.resolved.len() + self.failed.len());
+        for (host, addresses) in &self.resolved {
+            if accept_answer(addresses) {
+                index
+                    .entry(host.as_str())
+                    .or_insert(Ok(addresses.as_slice()));
             }
         }
-        ips
+        for (host, error) in &self.failed {
+            index.entry(host.as_str()).or_insert(Err(error.as_str()));
+        }
+        index
+    }
+
+    /// Get all resolved IPv4 addresses as strings
+    pub fn ipv4_addresses(&self) -> HashSet<String> {
+        self.resolved
+            .iter()
+            .flat_map(|(_, addresses)| ipv4_route_entries(addresses))
+            .collect()
     }
 
     /// Require usable IPv4 coverage after an attempted lookup batch.
@@ -449,12 +476,19 @@ mod tests {
         let addresses = resolve_ipv4(&[
             "::1".into(),
             "invalid\0hostname".into(),
+            "::ffff:192.0.2.8".into(),
+            "::ffff:127.0.0.1".into(),
+            "::192.0.2.9".into(),
+            "64:ff9b::c000:0209".into(),
             "127.0.0.1".into(),
             "127.0.0.1".into(),
         ])
         .await
         .unwrap();
-        assert_eq!(addresses, HashSet::from(["127.0.0.1".to_string()]));
+        assert_eq!(
+            addresses,
+            HashSet::from(["127.0.0.1".to_string(), "192.0.2.8".to_string()])
+        );
     }
 
     #[tokio::test]
