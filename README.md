@@ -699,6 +699,24 @@ Daemon
 Upstream Proxy → Internet
 ```
 
+### Qualifying Linux kernel routing
+
+On a Linux test host with Python 3.10+, util-linux, iproute2, iptables and
+ipset, run the opt-in packet-path test against a freshly built binary:
+
+```bash
+cargo build --locked
+sudo tests/e2e/kernel_routing.py ./target/debug/rust_proxy
+```
+
+The fixture creates private network, mount and PID namespaces, mounts a
+temporary `/run`, and connects the daemon to a second namespace with a veth
+pair. It checks the CONNECT destination and payload observed by the peer, a
+shared-IP hostname, a distinct-IP direct control, and firewall cleanup after
+SIGTERM. Exit 0 means the packet and teardown checks passed. Exit 77 reports
+missing Linux privileges, tools or kernel support. The test prints its binary
+hash, kernel, firewall backend and observed rules for the test record.
+
 ## Troubleshooting
 
 ### "This command must be run as root (sudo)."

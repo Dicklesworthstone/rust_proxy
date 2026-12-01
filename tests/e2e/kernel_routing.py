@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Run the production daemon and real IPv4 NAT in disposable Linux namespaces."""
+
+import asyncio
+import hashlib
+import json
+import os
+import platform
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+CLIENT = "198.18.0.1"
+UPSTREAM = "198.18.0.2"
+TARGET = "198.18.0.3"
+CONTROL = "198.18.0.4"
+ORIGIN_PORT = 18080
+PROXY_PORT = 13128
+CHAIN = "RP_QUALIFY"
+IPSET = "rp_qualify"
+WORK = Path("/run/rp-qualification")
+SCRIPT = str(Path(__file__).resolve())
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def run(*argv, **kwargs):
+    return subprocess.run(argv, check=True, text=True, stdout=subprocess.PIPE,
+                          timeout=8, **kwargs).stdout
+
+
+def unavailable(message):
+    print(f"UNAVAILABLE: {message}", file=sys.stderr, flush=True)
+    return 77
+
+
+async def peer(ready, log, upstream=UPSTREAM, target=TARGET, control=CONTROL):
+    """Serve two identifiable TCP origins and a CONNECT relay in the peer netns."""
+    async def origin(reader, writer):
+        try:
+            address = writer.get_extra_info("peername")[0].encode()
+            data = await asyncio.wait_for(reader.readline(), timeout=4)
+            writer.write(address + b" " + data)
+            await writer.drain()
+        finally:
+            writer.close()
+
+    async def connect(reader, writer):
+        backend = None
+        try:
+            # TCP latency probes can connect and close without a CONNECT.
+            if not (request := await asyncio.wait_for(reader.readline(), timeout=4)):
+                return
+            with log.open("ab") as stream:
+                stream.write(request)
+            expected = f"CONNECT {target}:{ORIGIN_PORT} HTTP/1.1\r\n".encode()
+            if request != expected:
+                writer.write(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                await writer.drain()
+                return
+            await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=4)
+            receiver, backend = await asyncio.open_connection(
+                target, ORIGIN_PORT, local_addr=(upstream, 0)
+            )
+            writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            await writer.drain()
+            backend.write(await asyncio.wait_for(reader.readline(), timeout=4))
+            await backend.drain()
+            writer.write(await asyncio.wait_for(receiver.readline(), timeout=4))
+            await writer.drain()
+        finally:
+            if backend:
+                backend.close()
+            writer.close()
+
+    async with await asyncio.start_server(origin, target, ORIGIN_PORT), \
+            await asyncio.start_server(origin, control, ORIGIN_PORT), \
+            await asyncio.start_server(connect, upstream, PROXY_PORT):
+        ready.touch()
+        await asyncio.Event().wait()
+
+
+def exchange(address, source, label):
+    frame = b"\x00\xff" + os.urandom(48).hex().encode() + b"\n"
+    with socket.create_connection((address, ORIGIN_PORT), timeout=4) as sock:
+        sock.sendall(frame)
+        with sock.makefile("rb") as response:
+            require(response.readline(256) == source.encode() + b" " + frame,
+                    f"{label}: wrong source address or changed payload")
+    print(f"PASS {label}: origin saw {source}, {len(frame)} payload bytes", flush=True)
+
+
+def wait_for(process, description, predicate):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        require(process.poll() is None, f"{description}: child exited {process.returncode}")
+        if predicate():
+            return
+        time.sleep(0.1)
+    raise RuntimeError(f"Timed out waiting for {description}")
+
+
+def firewall():
+    return run("iptables", "-t", "nat", "-S"), run("ipset", "save")
+
+
+def isolated(binary, namespace_fds):
+    # Verify separation from the launching process using inherited namespace
+    # descriptors, before mount, address, firewall or daemon operations.
+    require(os.getpid() == 1 and os.geteuid() == 0, "fresh PID namespace with root required")
+    for name, fd in zip(("mnt", "net", "pid"), namespace_fds, strict=True):
+        require(not os.path.samestat(os.stat(f"/proc/self/ns/{name}"), os.fstat(fd)),
+                f"refusing to run in the original {name} namespace")
+        os.close(fd)
+    try:
+        run("mount", "-t", "tmpfs", "-o", "mode=0755,nosuid,nodev", "tmpfs", "/run")
+        WORK.mkdir(mode=0o700)
+        hosts = WORK / "hosts"
+        hosts.write_text(f"127.0.0.1 localhost\n{TARGET} selected.test shared.test\n"
+                         f"{CONTROL} unlisted.test\n")
+        run("mount", "--bind", str(hosts), "/etc/hosts")
+        run("ip", "link", "set", "lo", "up")
+        run("ip", "netns", "add", "rp-peer")
+        run("ip", "link", "add", "rp-client", "type", "veth", "peer", "name", "rp-far")
+        run("ip", "link", "set", "rp-far", "netns", "rp-peer")
+        run("ip", "addr", "add", f"{CLIENT}/24", "dev", "rp-client")
+        run("ip", "link", "set", "rp-client", "up")
+        run("ip", "-n", "rp-peer", "link", "set", "lo", "up")
+        run("ip", "-n", "rp-peer", "addr", "add", f"{UPSTREAM}/24", "dev", "rp-far")
+        run("ip", "-n", "rp-peer", "link", "set", "rp-far", "up")
+        for address in (TARGET, CONTROL):
+            run("ip", "-n", "rp-peer", "addr", "add", f"{address}/32", "dev", "rp-far")
+        # Foreign entries must survive teardown, including their contents.
+        run("ipset", "create", "rp_foreign", "hash:net")
+        run("ipset", "add", "rp_foreign", "203.0.113.0/24")
+        run("iptables", "-t", "nat", "-N", "RP_FOREIGN")
+        run("iptables", "-t", "nat", "-A", "RP_FOREIGN", "-p", "tcp", "-m", "set",
+            "--match-set", "rp_foreign", "dst", "-j", "REDIRECT", "--to-ports", "1")
+    except subprocess.CalledProcessError as error:
+        return unavailable(f"isolated namespace/kernel setup failed: {error}")
+
+    config = WORK / "config.toml"
+    config.write_text(f'''active_proxy = "peer"
+targets = ["selected.test"]
+[[proxies]]
+id = "peer"
+url = "http://{UPSTREAM}:{PROXY_PORT}"
+[settings]
+listen_port = 19080
+dns_refresh_secs = 3600
+ping_interval_secs = 3600
+ping_timeout_ms = 1000
+chain_name = "{CHAIN}"
+ipset_name = "{IPSET}"
+include_aws_ip_ranges = false
+include_cloudflare_ip_ranges = false
+include_google_ip_ranges = false
+health_check_enabled = false
+metrics_enabled = false
+''')
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RUST_PROXY_")}
+    env.update(RUST_PROXY_CONFIG=str(config), RUST_PROXY_STATE_DIR=str(WORK / "state"),
+               RUST_LOG="info", RUST_PROXY_OUTPUT_FORMAT="json")
+    ready, log = WORK / "peer.ready", WORK / "connect.log"
+    log.touch()
+    baseline = firewall()
+    with subprocess.Popen(["ip", "netns", "exec", "rp-peer", sys.executable,
+                           SCRIPT, "--peer", str(ready), str(log)]) as remote:
+        try:
+            wait_for(remote, "peer listeners", ready.exists)
+            exchange("selected.test", CLIENT, "direct before startup")
+            qualify_daemon(binary, env, log)
+            require(firewall() == baseline, "firewall teardown differed from initial foreign state")
+            for path in ("/run/rust_proxy.pid", "/run/rust_proxy.firewall.json"):
+                require(not Path(path).exists(), f"owned state survived teardown: {path}")
+            exchange("selected.test", CLIENT, "direct after shutdown")
+            print("PASS clean teardown with foreign firewall rules and members preserved")
+        finally:
+            remote.kill()
+    return 0
+
+
+def qualify_daemon(binary, env, log):
+    with (WORK / "daemon.log").open("w+") as daemon_log:
+        with subprocess.Popen([binary, "daemon"], env=env, stdout=daemon_log,
+                              stderr=subprocess.STDOUT) as daemon:
+            try:
+                def ready():
+                    observation = json.loads(run(binary, "status", "--json", env=env))
+                    return (observation["daemon_running"] and observation["rules_active"]
+                            and observation["daemon"]["snapshot"]["identity"]["pid"] == daemon.pid)
+
+                wait_for(daemon, "owned daemon and live REDIRECT", ready)
+                rules, members = firewall()
+                print(rules, members, sep="\n", flush=True)
+                require(rules.splitlines().count(f"-A OUTPUT -j {CHAIN}") == 1,
+                        "expected exactly one OUTPUT jump")
+                run("ipset", "test", IPSET, TARGET)
+                exchange("selected.test", UPSTREAM, "target through CONNECT")
+                exchange("shared.test", UPSTREAM, "unlisted hostname sharing the target address")
+                exchange("unlisted.test", CLIENT, "distinct unlisted address stays direct")
+                expected = f"CONNECT {TARGET}:{ORIGIN_PORT} HTTP/1.1"
+                require(log.read_text().splitlines() == [expected, expected],
+                        f"unexpected CONNECT authorities: {log.read_text()!r}")
+                print(f"PASS original destination: peer received {expected} twice")
+                daemon.send_signal(signal.SIGTERM)
+                require(daemon.wait(timeout=15) == 0, "daemon failed graceful termination")
+            finally:
+                if daemon.poll() is None:
+                    daemon.kill()
+                    daemon.wait(timeout=3)
+                if sys.exc_info()[0]:
+                    daemon_log.seek(0)
+                    print(daemon_log.read(), file=sys.stderr)
+
+
+def main():
+    if sys.argv[1:2] == ["--peer"]:
+        asyncio.run(peer(*map(Path, sys.argv[2:])))
+        return 0
+    if sys.argv[1:2] == ["--isolated"] and len(sys.argv) == 6:
+        return isolated(sys.argv[2], list(map(int, sys.argv[3:])))
+    if len(sys.argv) != 2:
+        print(f"Usage: {sys.argv[0]} /path/to/built/rust_proxy", file=sys.stderr)
+        return 2
+    if sys.platform != "linux" or os.geteuid() != 0:
+        return unavailable("requires Linux root with namespace and firewall capabilities")
+    for tool in ("unshare", "mount", "ip", "iptables", "iptables-restore", "ipset"):
+        if not shutil.which(tool):
+            return unavailable(f"missing {tool}")
+    binary = str(Path(sys.argv[1]).resolve(strict=True))
+    require(os.path.isfile(binary) and os.access(binary, os.X_OK), "binary must be executable")
+    options = ["unshare", "--net", "--mount", "--propagation", "private",
+               "--pid", "--fork", "--kill-child", "--mount-proc"]
+    if subprocess.run(options + ["true"], timeout=5).returncode:
+        return unavailable("cannot create disposable network, mount and PID namespaces")
+    print(f"Linux {platform.release()}, {run('iptables', '--version').strip()}, "
+          f"binary SHA256 {hashlib.sha256(Path(binary).read_bytes()).hexdigest()}", flush=True)
+    fds = [os.open(f"/proc/self/ns/{ns}", os.O_RDONLY) for ns in ("mnt", "net", "pid")]
+    try:
+        return subprocess.run(options + [sys.executable, SCRIPT, "--isolated", binary,
+                                         *map(str, fds)], pass_fds=fds, timeout=90).returncode
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
