@@ -9,6 +9,7 @@ import platform
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -124,7 +125,7 @@ def write_config(config, resources):
     chain, ipset, listen_port = resources
     health = resources == RESTART
     config.write_text(f'''active_proxy = "peer"
-targets = ["selected.test"]
+targets = []
 [[proxies]]
 id = "peer"
 url = "http://{UPSTREAM}:{PROXY_PORT}"
@@ -189,7 +190,8 @@ def isolated(binary, namespace_fds):
         return unavailable(f"isolated namespace/kernel setup failed: {error}")
 
     config = WORK / "config.toml"
-    env = {k: v for k, v in os.environ.items() if not k.startswith("RUST_PROXY_")}
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("RUST_PROXY_") and k != "NOTIFY_SOCKET"}
     env.update(RUST_PROXY_CONFIG=str(config), RUST_PROXY_STATE_DIR=str(WORK / "state"),
                RUST_LOG="info", RUST_PROXY_OUTPUT_FORMAT="json")
     ready, log = WORK / "peer.ready", WORK / "connect.log"
@@ -260,9 +262,20 @@ def qualify_direct_recovery(binary, daemon, env, log, chain, expected):
 
 def qualify_daemon(binary, env, log, resources, baseline, stop_signal):
     chain, ipset, listen_port = resources
+    # Exercise normal custom-domain onboarding, including the canonical name
+    # that reaches DNS and the absence of an inferred provider.
+    added = json.loads(run(binary, "targets", "add", "Selected.Test.", env=env))
+    require(added == {"added": True, "domain": "selected.test", "provider": None},
+            f"unexpected custom-domain registration: {added}")
     previous_requests = log.read_text().splitlines()
-    with (WORK / f"{chain}.log").open("w+") as daemon_log:
-        with subprocess.Popen([binary, "daemon"], env=env, stdout=daemon_log,
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as manager, \
+            (WORK / f"{chain}.log").open("w+") as daemon_log:
+        notify_path = str(WORK / f"{chain}.notify")
+        manager.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        manager.bind(notify_path)
+        manager.settimeout(15)
+        with subprocess.Popen([binary, "daemon"], env=dict(env, NOTIFY_SOCKET=notify_path),
+                              stdout=daemon_log,
                               stderr=subprocess.STDOUT) as daemon:
             try:
                 def ready():
@@ -270,7 +283,17 @@ def qualify_daemon(binary, env, log, resources, baseline, stop_signal):
                     return (observation["daemon_running"] and observation["rules_active"]
                             and observation["daemon"]["snapshot"]["identity"]["pid"] == daemon.pid)
 
-                wait_for(daemon, "owned daemon and live REDIRECT", ready)
+                # A real manager receives the sender's kernel credentials. Check
+                # readiness immediately at notification, without a polling grace.
+                cred_size = struct.calcsize("3i")
+                message, controls, flags, _ = manager.recvmsg(256, socket.CMSG_SPACE(cred_size))
+                senders = [struct.unpack("3i", value) for level, kind, value in controls
+                           if (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS)]
+                require(message == b"READY=1" and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+                        and len(senders) == 1 and senders[0][0] == daemon.pid,
+                        f"unexpected service notification {message!r} from {senders}")
+                require(ready(), "daemon announced readiness before its listener or routes were ready")
+                print(f"PASS service readiness from PID {daemon.pid} with live routing", flush=True)
                 rules, members = firewall()
                 print(rules, members, sep="\n", flush=True)
                 require(rules.splitlines().count(f"-A OUTPUT -j {chain}") == 1,

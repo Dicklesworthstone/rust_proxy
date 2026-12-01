@@ -703,7 +703,7 @@ Upstream Proxy → Internet
 ### Qualifying Linux kernel routing
 
 On a Linux test host with Python 3.10+, util-linux, iproute2, iptables and
-ipset, run the opt-in packet-path test against a freshly built binary:
+ipset, run the same packet-path test used by Linux CI against a freshly built binary:
 
 ```bash
 cargo build --locked
@@ -712,8 +712,12 @@ sudo tests/e2e/kernel_routing.py ./target/debug/rust_proxy
 
 The fixture creates private network, mount and PID namespaces, mounts a
 temporary `/run`, and connects the daemon to a second namespace with a veth
-pair. It checks the CONNECT destination and payload observed by the peer, a
-shared-IP hostname and a distinct-IP direct control. It kills the first daemon
+pair. Each generation registers a custom domain through the CLI. The fixture
+receives the daemon's systemd readiness datagram, checks the sender PID and
+immediately verifies the listener and routing state. It checks the original
+CONNECT destination, payload, shared-IP hostname and distinct-IP direct control.
+During an upstream outage it verifies direct fallback using NAT packet counters
+and the origin's observed source address, then checks that recovery restores CONNECT. It kills the first daemon
 with SIGKILL, restarts the production binary with a different chain, ipset and
 listener port, and verifies the replacement recovers the old resources and
 routes traffic. SIGTERM must then restore the foreign firewall state and remove
