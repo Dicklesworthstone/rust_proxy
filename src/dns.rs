@@ -1,7 +1,7 @@
 use anyhow::Result;
 use futures::{stream, StreamExt};
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
@@ -116,23 +116,42 @@ impl DnsResolutionReport {
 
 /// Resolve a single domain to its IP addresses
 async fn resolve_domain(domain: &str) -> Result<Vec<IpAddr>> {
-    if let Ok(address) = domain.parse::<IpAddr>() {
-        return Ok(vec![address]);
+    Ok(lookup_socket_addrs(domain, 0)
+        .await?
+        .into_iter()
+        .map(|address| address.ip())
+        .collect())
+}
+
+/// Share one bound on native resolver workers across routing refreshes,
+/// forwarding, and probes. Caller deadlines include waiting for a worker slot;
+/// cancellation never admits another lookup until the original worker exits.
+/// Preserve resolver order and full socket addresses, including IPv6 scope IDs.
+pub(crate) async fn lookup_socket_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    lookup_socket_addrs_with_slots(host, port, &SYSTEM_LOOKUP_SLOTS).await
+}
+
+async fn lookup_socket_addrs_with_slots(
+    host: &str,
+    port: u16,
+    slots: &'static Semaphore,
+) -> Result<Vec<SocketAddr>> {
+    // Numeric endpoints need no system resolver and must remain usable even
+    // when stalled native lookups have exhausted the shared worker budget.
+    if let Ok(address) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(address, port)]);
     }
-    let domain = domain.to_owned();
-    bounded_system_lookup(&SYSTEM_LOOKUP_SLOTS, move || {
-        Ok((domain.as_str(), 0)
-            .to_socket_addrs()?
-            .map(|addr| addr.ip())
-            .collect())
+    let host = host.to_owned();
+    bounded_system_lookup(slots, move || {
+        Ok((host.as_str(), port).to_socket_addrs()?.collect())
     })
     .await
 }
 
 async fn bounded_system_lookup(
     slots: &'static Semaphore,
-    lookup: impl FnOnce() -> std::io::Result<Vec<IpAddr>> + Send + 'static,
-) -> Result<Vec<IpAddr>> {
+    lookup: impl FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+) -> Result<Vec<SocketAddr>> {
     let slot = slots.acquire().await?;
     // getaddrinfo may keep running after its async caller times out or the
     // refresh is cancelled. Only the blocking worker can release this slot.
@@ -299,7 +318,7 @@ mod tests {
         );
 
         release.send(()).unwrap();
-        let localhost = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let localhost = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 443));
         let recovered = tokio::time::timeout(
             Duration::from_secs(2),
             bounded_system_lookup(&SLOTS, move || Ok(vec![localhost])),
@@ -308,6 +327,44 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(recovered, vec![localhost]);
+    }
+
+    #[tokio::test]
+    async fn socket_literals_remain_usable_when_resolver_workers_are_exhausted() -> Result<()> {
+        static SLOTS: Semaphore = Semaphore::const_new(1);
+        let occupied = SLOTS.acquire().await?;
+        for host in ["127.0.0.1", "::1", "::ffff:192.0.2.8"] {
+            for port in [0, u16::MAX] {
+                let addresses = tokio::time::timeout(
+                    Duration::from_millis(100),
+                    lookup_socket_addrs_with_slots(host, port, &SLOTS),
+                )
+                .await??;
+                assert_eq!(addresses, vec![SocketAddr::new(host.parse()?, port)]);
+                assert_eq!(SLOTS.available_permits(), 0);
+            }
+        }
+
+        // A hostname shares the same worker limit and its caller's deadline
+        // covers queueing. Timing out while queued must not leak a permit.
+        assert!(tokio::time::timeout(
+            Duration::from_millis(30),
+            lookup_socket_addrs_with_slots("localhost", 3128, &SLOTS),
+        )
+        .await
+        .is_err());
+        drop(occupied);
+        let addresses = tokio::time::timeout(
+            Duration::from_secs(2),
+            lookup_socket_addrs_with_slots("localhost", 3128, &SLOTS),
+        )
+        .await??;
+        assert!(!addresses.is_empty());
+        assert!(addresses
+            .iter()
+            .all(|address| address.ip().is_loopback() && address.port() == 3128));
+        assert_eq!(SLOTS.available_permits(), 1);
+        Ok(())
     }
 
     #[test]

@@ -2401,12 +2401,12 @@ async fn check_dns_resolution() -> DoctorCheck {
 
     match tokio::time::timeout(
         Duration::from_secs(5),
-        tokio::net::lookup_host((test_domain, 80)),
+        dns::lookup_socket_addrs(test_domain, 80),
     )
     .await
     {
         Ok(Ok(addrs)) => {
-            let count = addrs.count();
+            let count = addrs.len();
             if count > 0 {
                 DoctorCheck::ok(
                     "DNS Resolution",
@@ -5136,13 +5136,14 @@ async fn run_daemon() -> Result<()> {
         let prepare = async {
             let addr = tokio::time::timeout(
                 Duration::from_secs(5),
-                tokio::net::lookup_host((
+                dns::lookup_socket_addrs(
                     config.settings.metrics_bind.as_str(),
                     config.settings.metrics_port,
-                )),
+                ),
             )
             .await
             .context("Metrics bind resolution timed out")??
+            .into_iter()
             .next()
             .context("Metrics bind resolved to no addresses")?;
             metrics_server::prepare_metrics_server(addr, &config.settings.metrics_path).await

@@ -136,10 +136,10 @@ pub async fn check_target_reachable(
     let timeout_dur = Duration::from_millis(timeout_ms);
     let start = Instant::now();
 
-    let addr: String = match target {
-        HealthCheckTarget::Connect { host, port } => format!("{host}:{port}"),
-        HealthCheckTarget::Get { url } => match probe_address_for_url(url) {
-            Ok(addr) => addr,
+    let (host, port) = match target {
+        HealthCheckTarget::Connect { host, port } => (host.clone(), *port),
+        HealthCheckTarget::Get { url } => match probe_endpoint_for_url(url) {
+            Ok(endpoint) => endpoint,
             Err(e) => {
                 return HealthCheckResult {
                     success: false,
@@ -150,7 +150,21 @@ pub async fn check_target_reachable(
         },
     };
 
-    let result = timeout(timeout_dur, TcpStream::connect(&addr)).await;
+    // CONNECT authorities and URL hosts can contain IPv6 brackets. Local
+    // tuple-based resolution needs the literal address without those brackets;
+    // retain an unambiguous authority only for diagnostic messages.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(&host);
+    let addr = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    // Use the same bounded resolver and address racing as forwarding without
+    // selecting a proxy or inheriting the daemon's firewall socket policy.
+    let result = timeout(timeout_dur, crate::proxy::connect_direct_tcp(host, port)).await;
     let latency_ms = start.elapsed().as_millis() as f64;
     match result {
         Ok(Ok(_)) => HealthCheckResult {
@@ -171,14 +185,14 @@ pub async fn check_target_reachable(
     }
 }
 
-/// Extract "host:port" from a Get-target URL, defaulting the port by scheme.
-fn probe_address_for_url(url: &str) -> Result<String> {
+/// Extract the host and port separately so IPv6 is never reparsed as a hostname.
+fn probe_endpoint_for_url(url: &str) -> Result<(String, u16)> {
     let parsed = url::Url::parse(url)?;
     let host = parsed
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("URL missing host"))?;
     let port = parsed.port_or_known_default().unwrap_or(80);
-    Ok(format!("{host}:{port}"))
+    Ok((host.to_string(), port))
 }
 
 /// Test that the proxy is reachable using the configured health check target
@@ -2199,14 +2213,18 @@ mod tests {
     }
 
     #[test]
-    fn test_probe_address_for_url_defaults_port_by_scheme() {
+    fn test_probe_endpoint_for_url_defaults_port_by_scheme() {
         assert_eq!(
-            probe_address_for_url("https://example.com/health").unwrap(),
-            "example.com:443"
+            probe_endpoint_for_url("https://example.com/health").unwrap(),
+            ("example.com".to_string(), 443)
         );
         assert_eq!(
-            probe_address_for_url("http://example.com:8080/health").unwrap(),
-            "example.com:8080"
+            probe_endpoint_for_url("http://example.com:8080/health").unwrap(),
+            ("example.com".to_string(), 8080)
+        );
+        assert_eq!(
+            probe_endpoint_for_url("https://[::1]/health").unwrap(),
+            ("[::1]".to_string(), 443)
         );
     }
 
@@ -2224,6 +2242,71 @@ mod tests {
             "expected success, got {:?}",
             result.failure_reason
         );
+    }
+
+    #[tokio::test]
+    async fn direct_health_probes_normalize_ipv6_authorities_and_release_sockets() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        let targets = [
+            HealthCheckTarget::Connect {
+                host: "::1".into(),
+                port,
+            },
+            HealthCheckTarget::parse(&format!("CONNECT [::1]:{port}"))?,
+            HealthCheckTarget::parse(&format!("GET http://[::1]:{port}/health"))?,
+            HealthCheckTarget::parse(&format!("GET https://[::1]:{port}/health"))?,
+        ];
+        for target in targets {
+            let result = check_target_reachable(1000, &target).await;
+            assert!(
+                result.success,
+                "direct IPv6 target {target:?}: {:?}",
+                result.failure_reason
+            );
+            let (mut accepted, peer) = timeout(Duration::from_secs(1), listener.accept()).await??;
+            assert!(peer.ip().is_ipv6());
+            let mut byte = [0];
+            assert_eq!(
+                timeout(Duration::from_secs(1), accepted.read(&mut byte)).await??,
+                0,
+                "the supplemental direct probe must close without sending CONNECT, GET or TLS"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_health_probe_resolves_hostname_and_reports_closed_target() -> Result<()> {
+        // Only the IPv4 endpoint listens. A resolver returning IPv6 localhost
+        // first must still reach this socket rather than failing that address.
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let target = HealthCheckTarget::Connect {
+            host: "localhost".into(),
+            port: address.port(),
+        };
+        let result = check_target_reachable(1000, &target).await;
+        assert!(result.success, "{:?}", result.failure_reason);
+        let (mut accepted, _) = timeout(Duration::from_secs(1), listener.accept()).await??;
+        let mut byte = [0];
+        assert_eq!(
+            timeout(Duration::from_secs(1), accepted.read(&mut byte)).await??,
+            0
+        );
+        drop(listener);
+
+        let target = HealthCheckTarget::Connect {
+            host: address.ip().to_string(),
+            port: address.port(),
+        };
+        let result = check_target_reachable(1000, &target).await;
+        assert!(!result.success, "a closed target cannot be reported reachable");
+        assert!(result
+            .failure_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains(&address.to_string())));
+        Ok(())
     }
 
     #[test]

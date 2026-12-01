@@ -92,8 +92,15 @@ pub async fn connect_daemon_tcp(host: &str, port: u16) -> Result<TcpStream> {
         .read()
         .map_err(|_| anyhow!("Daemon socket policy is unavailable"))?
         .clone();
-    let addresses = tokio::net::lookup_host((host, port)).await?;
-    connect_approved_addresses(addresses, &policy).await
+    let addresses = crate::dns::lookup_socket_addrs(host, port).await?;
+    connect_approved_addresses(addresses.into_iter(), &policy).await
+}
+
+/// Supplemental CLI probes intentionally use ordinary direct sockets, while
+/// sharing the daemon's bounded resolver and address fallback behavior.
+pub(crate) async fn connect_direct_tcp(host: &str, port: u16) -> Result<TcpStream> {
+    let addresses = crate::dns::lookup_socket_addrs(host, port).await?;
+    connect_approved_addresses(addresses.into_iter(), &DaemonSocketPolicy::default()).await
 }
 
 async fn connect_approved_addresses(
@@ -2584,6 +2591,43 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         })
         .await?
+    }
+
+    #[tokio::test]
+    async fn bounded_resolver_connectors_relay_ipv4_and_ipv6_literals() -> Result<()> {
+        let ipv4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let ipv6 = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).await?;
+        for (host, listener) in [
+            ("127.0.0.1", &ipv4),
+            ("::ffff:127.0.0.1", &ipv4),
+            ("::1", &ipv6),
+        ] {
+            let port = listener.local_addr()?.port();
+            let upstream =
+                tokio::time::timeout(Duration::from_secs(2), connect_daemon_tcp(host, port))
+                    .await??;
+            assert_approved_socket_relays(upstream, listener, b"resolved upstream socket").await?;
+            let direct =
+                tokio::time::timeout(Duration::from_secs(2), connect_direct_tcp(host, port))
+                    .await??;
+            assert_approved_socket_relays(direct, listener, b"resolved direct probe").await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bounded_resolver_connectors_preserve_native_lookup_errors() -> Result<()> {
+        // A NUL is rejected by getaddrinfo before any network request.
+        for result in [
+            connect_daemon_tcp("invalid\0hostname", 443).await,
+            connect_direct_tcp("invalid\0hostname", 443).await,
+        ] {
+            let error = result.expect_err("invalid hostname must not produce a socket");
+            assert!(error.chain().any(|cause| cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::InvalidInput)));
+        }
+        Ok(())
     }
 
     #[tokio::test]
