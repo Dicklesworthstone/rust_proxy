@@ -10,15 +10,16 @@ const MAX_FEED_BYTES: usize = 16 * 1024 * 1024;
 type FeedClient = futures::future::Shared<
     futures::future::BoxFuture<'static, std::result::Result<reqwest::Client, String>>,
 >;
-/// Provider feeds share the same native DNS worker budget as proxy traffic.
-/// Cancelling a request must not release a resolver slot while getaddrinfo is
-/// still running on Tokio's blocking pool.
+/// Provider feeds use the background DNS quota before the global worker pool.
+/// Cancelling a request retains both permits while native resolution runs,
+/// so repeated feed timeouts cannot consume the capacity reserved from bulk
+/// discovery for proxy traffic and health probes.
 struct FeedResolver;
 
 impl reqwest::dns::Resolve for FeedResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         Box::pin(async move {
-            let addresses = crate::dns::lookup_socket_addrs(name.as_str(), 0)
+            let addresses = crate::dns::lookup_background_socket_addrs(name.as_str(), 0)
                 .await
                 .map_err(anyhow::Error::into_boxed_dyn_error)?;
             Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)

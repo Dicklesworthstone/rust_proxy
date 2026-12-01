@@ -8,6 +8,10 @@ use tokio::sync::Semaphore;
 /// Maximum concurrent DNS lookups to avoid overwhelming the resolver
 const MAX_CONCURRENT_DNS: usize = 32;
 static SYSTEM_LOOKUP_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_DNS);
+/// Bulk discovery cannot consume the entire native resolver budget. The
+/// remaining eight slots stay available to forwarding and health probes.
+const MAX_BACKGROUND_DNS: usize = 24;
+static BACKGROUND_LOOKUP_SLOTS: Semaphore = Semaphore::const_new(MAX_BACKGROUND_DNS);
 
 /// Default timeout for individual DNS lookups
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -116,7 +120,7 @@ impl DnsResolutionReport {
 
 /// Resolve a single domain to its IP addresses
 async fn resolve_domain(domain: &str) -> Result<Vec<IpAddr>> {
-    Ok(lookup_socket_addrs(domain, 0)
+    Ok(lookup_background_socket_addrs(domain, 0)
         .await?
         .into_iter()
         .map(|address| address.ip())
@@ -131,10 +135,34 @@ pub(crate) async fn lookup_socket_addrs(host: &str, port: u16) -> Result<Vec<Soc
     lookup_socket_addrs_with_slots(host, port, &SYSTEM_LOOKUP_SLOTS).await
 }
 
+/// Routing batches and provider feeds share a smaller quota before entering
+/// the global worker pool, so stalled discovery alone cannot starve traffic.
+pub(crate) async fn lookup_background_socket_addrs(
+    host: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>> {
+    lookup_socket_addrs_with_quotas(
+        host,
+        port,
+        &SYSTEM_LOOKUP_SLOTS,
+        Some(&BACKGROUND_LOOKUP_SLOTS),
+    )
+    .await
+}
+
 async fn lookup_socket_addrs_with_slots(
     host: &str,
     port: u16,
     slots: &'static Semaphore,
+) -> Result<Vec<SocketAddr>> {
+    lookup_socket_addrs_with_quotas(host, port, slots, None).await
+}
+
+async fn lookup_socket_addrs_with_quotas(
+    host: &str,
+    port: u16,
+    slots: &'static Semaphore,
+    background_slots: Option<&'static Semaphore>,
 ) -> Result<Vec<SocketAddr>> {
     // Numeric endpoints need no system resolver and must remain usable even
     // when stalled native lookups have exhausted the shared worker budget.
@@ -142,8 +170,30 @@ async fn lookup_socket_addrs_with_slots(
         return Ok(vec![SocketAddr::new(address, port)]);
     }
     let host = host.to_owned();
+    let lookup = move || Ok((host.as_str(), port).to_socket_addrs()?.collect());
+    match background_slots {
+        Some(background_slots) => {
+            bounded_background_system_lookup(slots, background_slots, lookup).await
+        }
+        None => bounded_system_lookup(slots, lookup).await,
+    }
+}
+
+async fn bounded_background_system_lookup(
+    slots: &'static Semaphore,
+    background_slots: &'static Semaphore,
+    lookup: impl FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+) -> Result<Vec<SocketAddr>> {
+    // Acquire the background quota first: waiting discovery must never hold
+    // the global slots reserved for foreground callers.
+    let background_slot = background_slots.acquire().await?;
+    // The closure moves into bounded_system_lookup's native worker together
+    // with its global permit. Cancelling after spawn keeps both permits until
+    // that worker exits; cancelling while it waits for a global slot drops
+    // this closure and returns the background permit without spawning work.
     bounded_system_lookup(slots, move || {
-        Ok((host.as_str(), port).to_socket_addrs()?.collect())
+        let _background_slot = background_slot;
+        lookup()
     })
     .await
 }
@@ -286,6 +336,114 @@ pub async fn resolve_ipv4(domains: &[String]) -> Result<HashSet<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_background_resolver_preserves_foreground_capacity() {
+        static GLOBAL: Semaphore = Semaphore::const_new(2);
+        static BACKGROUND: Semaphore = Semaphore::const_new(1);
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, blocker) = std::sync::mpsc::channel();
+        let first = tokio::spawn(bounded_background_system_lookup(
+            &GLOBAL,
+            &BACKGROUND,
+            move || {
+                started.send(()).unwrap();
+                blocker.recv().unwrap();
+                Ok(Vec::new())
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(2), running)
+            .await
+            .unwrap()
+            .unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert_eq!(BACKGROUND.available_permits(), 0);
+        assert_eq!(GLOBAL.available_permits(), 1);
+
+        // A replacement discovery caller cannot use the foreground reserve,
+        // even though the cancelled caller's native lookup is still running.
+        let (entered, mut observed) = tokio::sync::oneshot::channel();
+        let waiting = bounded_background_system_lookup(&GLOBAL, &BACKGROUND, move || {
+            let _ = entered.send(());
+            Ok(Vec::new())
+        });
+        assert!(tokio::time::timeout(Duration::from_millis(30), waiting)
+            .await
+            .is_err());
+        assert_eq!(
+            observed.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+        let localhost = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 443));
+        let foreground = tokio::time::timeout(
+            Duration::from_secs(1),
+            bounded_system_lookup(&GLOBAL, move || Ok(vec![localhost])),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(foreground, vec![localhost]);
+        assert_eq!(BACKGROUND.available_permits(), 0);
+        assert_eq!(GLOBAL.available_permits(), 1);
+
+        release.send(()).unwrap();
+        // Acquiring the complete budget observes native completion rather
+        // than assuming the blocking worker has exited after a fixed sleep.
+        let recovered = tokio::time::timeout(Duration::from_secs(2), GLOBAL.acquire_many(2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(BACKGROUND.available_permits(), 1);
+        drop(recovered);
+        assert_eq!(GLOBAL.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelling_background_wait_for_global_returns_its_quota() {
+        static GLOBAL: Semaphore = Semaphore::const_new(1);
+        static BACKGROUND: Semaphore = Semaphore::const_new(1);
+        let occupied = GLOBAL.acquire().await.unwrap();
+        let (entered, mut observed) = tokio::sync::oneshot::channel();
+        {
+            let waiting = bounded_background_system_lookup(&GLOBAL, &BACKGROUND, move || {
+                let _ = entered.send(());
+                Ok(Vec::new())
+            });
+            tokio::pin!(waiting);
+            assert!(futures::poll!(&mut waiting).is_pending());
+            assert_eq!(BACKGROUND.available_permits(), 0);
+            assert_eq!(GLOBAL.available_permits(), 0);
+        }
+        assert_eq!(BACKGROUND.available_permits(), 1);
+        assert_eq!(
+            observed.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+        drop(occupied);
+        assert_eq!(GLOBAL.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn background_socket_literals_bypass_both_exhausted_quotas() -> Result<()> {
+        static GLOBAL: Semaphore = Semaphore::const_new(1);
+        static BACKGROUND: Semaphore = Semaphore::const_new(1);
+        let _global = GLOBAL.acquire().await?;
+        let _background = BACKGROUND.acquire().await?;
+        for host in ["127.0.0.1", "::1", "::ffff:192.0.2.8"] {
+            for port in [0, u16::MAX] {
+                let addresses = tokio::time::timeout(
+                    Duration::from_millis(100),
+                    lookup_socket_addrs_with_quotas(host, port, &GLOBAL, Some(&BACKGROUND)),
+                )
+                .await??;
+                assert_eq!(addresses, vec![SocketAddr::new(host.parse()?, port)]);
+                assert_eq!(GLOBAL.available_permits(), 0);
+                assert_eq!(BACKGROUND.available_permits(), 0);
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn cancelled_resolver_keeps_slot_until_system_lookup_exits() {
