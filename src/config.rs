@@ -3,10 +3,50 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 const APP_QUALIFIER: &str = "dev";
 const APP_ORG: &str = "rustproxy";
 const APP_NAME: &str = "rust_proxy";
+
+/// One immutable selection shared by every command, daemon task and service
+/// renderer. Explicit CLI paths never require mutating the process environment.
+pub(crate) struct CommandPaths {
+    config: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+}
+
+static COMMAND_PATHS: OnceLock<CommandPaths> = OnceLock::new();
+
+pub(crate) fn select_command_paths(
+    config: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+) -> Result<&'static CommandPaths> {
+    anyhow::ensure!(
+        !config
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty()),
+        "--config must name a configuration file"
+    );
+    anyhow::ensure!(
+        !state_dir
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty()),
+        "--state-dir must name a state directory"
+    );
+    if config.is_some() || state_dir.is_some() {
+        COMMAND_PATHS
+            .set(CommandPaths { config, state_dir })
+            .map_err(|_| anyhow::anyhow!("Command paths have already been selected"))?;
+    }
+
+    // Callers outside CLI dispatch may resolve paths without an explicit
+    // selection. Retain that immutable default or the selection made at startup.
+    Ok(COMMAND_PATHS.get_or_init(|| CommandPaths {
+        config: None,
+        state_dir: None,
+    }))
+}
 
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct ProxyAuth {
@@ -1227,13 +1267,13 @@ fn insert_metrics_comments(content: &str) -> String {
 
 /// Resolve the config file path.
 ///
-/// Precedence: `RUST_PROXY_CONFIG` environment variable (as emitted by
-/// `service generate` into systemd units via `Environment=RUST_PROXY_CONFIG=...`)
-/// wins over the XDG default so manual runs and service runs see the same
-/// file. Callers with their own explicit `--config` flag pass that path
-/// directly instead of consulting this function. State paths are NOT
-/// affected: RUST_PROXY_STATE_DIR selects them independently of this config path.
+/// Precedence: explicit `--config`, then `RUST_PROXY_CONFIG`, then the XDG
+/// default. Service generation uses this same selected path. State locations
+/// are independent, selected by `--state-dir` or `RUST_PROXY_STATE_DIR`.
 pub fn config_path() -> Result<PathBuf> {
+    if let Some(path) = select_command_paths(None, None)?.config.as_ref() {
+        return Ok(path.clone());
+    }
     if let Ok(path) = std::env::var("RUST_PROXY_CONFIG") {
         if !path.is_empty() {
             return Ok(PathBuf::from(path));
@@ -1245,6 +1285,9 @@ pub fn config_path() -> Result<PathBuf> {
 }
 
 pub fn state_dir() -> Result<PathBuf> {
+    if let Some(path) = select_command_paths(None, None)?.state_dir.as_ref() {
+        return Ok(path.clone());
+    }
     // Match the explicit config-path override with a separately selectable
     // state directory. Operators and concurrent CLI tests must not share the
     // default stats file when they request an isolated state location.
