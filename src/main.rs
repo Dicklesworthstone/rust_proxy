@@ -440,8 +440,8 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     let result = runtime.block_on(async_main());
-    // Native DNS resolution uses Tokio's blocking pool. Its OS call can
-    // outlive an async lookup timeout; it must not hold process exit forever.
+    // Native DNS and filesystem work can outlive an async timeout. These
+    // blocking workers must not hold process exit forever after shutdown.
     runtime.shutdown_timeout(Duration::from_secs(3));
     result
 }
@@ -5569,7 +5569,18 @@ async fn run_daemon() -> Result<()> {
     } else if test_mode {
         tracing::info!("test mode: skipping iptables cleanup");
     }
-    let flush_result = state.flush().await;
+    // A cancelled flush caller leaves its owned persistence worker intact.
+    // Bound shutdown even if that worker is stuck in native filesystem I/O;
+    // runtime shutdown below main's block_on bounds the remaining wait for it.
+    let flush_result = match tokio::time::timeout(Duration::from_secs(3), state.flush()).await {
+        Ok(result) => result,
+        Err(error) => {
+            let error = anyhow::Error::new(error)
+                .context("Final state flush exceeded its three-second shutdown budget");
+            tracing::warn!(%error, "State persistence exceeded the shutdown budget");
+            Err(error)
+        }
+    };
     let stopped_publication = publish_live_runtime(
         &runtime_state,
         &state,

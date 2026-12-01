@@ -426,6 +426,141 @@ async fn sigint_and_sigterm_drain_an_open_tunnel_and_exit_normally() -> Result<(
 }
 
 #[tokio::test]
+async fn sigterm_bounds_final_flush_with_a_stalled_native_state_reader() -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+
+    require_non_root();
+    let mock = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let listen_port = free_listen_port();
+    let mut home = write_test_config(mock.port, listen_port)?;
+    home._temp.disable_cleanup(true);
+    let state_dir = home._temp.path().join(".state/rust_proxy");
+    std::fs::create_dir_all(&state_dir)?;
+    let state_path = state_dir.join("state.json");
+    let preserved_path = state_dir.join("state.before-stall.json");
+    std::fs::write(&state_path, b"{\"proxies\":{}}\n")?;
+    let stderr_path = home._temp.path().join("stalled-state-daemon.stderr.log");
+    eprintln!(
+        "stalled-state shutdown fixture {}, daemon log {}",
+        home._temp.path().display(),
+        stderr_path.display()
+    );
+    let mut child = spawn_daemon(&home, true, &stderr_path)?;
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], listen_port));
+    let result: Result<()> = async {
+        wait_for_listener(address, &home, &mut child).await?;
+
+        // Serialize fixture replacement with the real directory-scoped state
+        // writer. Preserve the existing file; only the new FIFO is stalled.
+        let directory = std::fs::File::open(&state_dir)?;
+        let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            // SAFETY: directory owns the live descriptor; flock touches no
+            // borrowed memory and closing the file releases this fixture lock.
+            if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            anyhow::ensure!(
+                error.kind() == std::io::ErrorKind::WouldBlock,
+                "cannot lock state fixture: {error}"
+            );
+            anyhow::ensure!(
+                tokio::time::Instant::now() < lock_deadline,
+                "state fixture remained busy before fault injection"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let preserved = std::fs::read(&state_path)?;
+        std::fs::rename(&state_path, &preserved_path)?;
+        let fifo_path = std::ffi::CString::new(state_path.as_os_str().as_bytes())?;
+        // SAFETY: fifo_path is a live NUL-terminated path inside this fixture.
+        anyhow::ensure!(
+            unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) } == 0,
+            "cannot create stalled state FIFO: {}",
+            std::io::Error::last_os_error()
+        );
+        drop(directory);
+
+        // A nonblocking write-only open succeeds only once the daemon has
+        // entered the FIFO as a reader. Keep this writer open without bytes
+        // through process exit, so the native read can neither finish nor EOF.
+        let reader_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let _fifo_writer = loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&state_path)
+            {
+                Ok(writer) => break writer,
+                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {}
+                Err(error) => return Err(error).context("open stalled-state fixture writer"),
+            }
+            anyhow::ensure!(
+                child.try_wait()?.is_none(),
+                "daemon exited before stalled read"
+            );
+            anyhow::ensure!(
+                tokio::time::Instant::now() < reader_deadline,
+                "periodic state worker never entered the real FIFO read"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+
+        let signal = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .output()?;
+        anyhow::ensure!(
+            signal.status.success(),
+            "SIGTERM delivery failed: {signal:?}"
+        );
+        // This fault case allows the production flush, stopped-publication,
+        // and runtime worker budgets. Normal shutdown retains its five-second
+        // gate in shutdown_with_signal; no timeout setting is changed here.
+        let status = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    break Ok::<_, anyhow::Error>(status);
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .context("daemon did not exit after SIGTERM with its native state reader stalled")??;
+        anyhow::ensure!(
+            status.code().is_some_and(|code| code != 0),
+            "incomplete final persistence must report a failure exit: {status}"
+        );
+        let stderr = read_stderr(&stderr_path);
+        anyhow::ensure!(
+            stderr.contains("Final state flush exceeded its three-second shutdown budget"),
+            "missing final persistence timeout: {stderr}"
+        );
+        anyhow::ensure!(
+            stderr.contains("test mode: skipping iptables cleanup")
+                && stderr.contains("Stopped runtime observation exceeded its one-second budget"),
+            "stalled persistence bypassed cleanup or stopped publication: {stderr}"
+        );
+        anyhow::ensure!(
+            std::fs::read(&preserved_path)? == preserved
+                && std::fs::symlink_metadata(&state_path)?
+                    .file_type()
+                    .is_fifo(),
+            "fault fixture did not preserve the original state and blocked FIFO"
+        );
+        Ok(())
+    }
+    .await;
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result.with_context(|| read_stderr(&stderr_path))
+}
+
+#[tokio::test]
 async fn occupied_listener_and_invalid_config_fail_startup() -> Result<()> {
     require_non_root();
     let mock = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
