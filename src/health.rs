@@ -632,26 +632,17 @@ fn find_best_healthy_proxy(
     observations: &[Option<bool>],
     exclude: &str,
 ) -> Option<String> {
-    // Get all proxies sorted by priority (lower = higher priority)
-    let mut candidates: Vec<_> = config
+    // Retain pending candidates in the priority comparison. If the best one
+    // is pending, its result must arrive before choosing a lower priority.
+    // min_by_key preserves configuration order on ties without sorting or
+    // allocating inside the publication lock.
+    let (index, candidate) = config
         .proxies
         .iter()
         .enumerate()
-        .filter(|(_, proxy)| proxy.id != exclude)
-        .collect();
-
-    // Sort by priority (None treated as lowest priority, i.e., 100)
-    candidates.sort_by_key(|(_, proxy)| proxy.priority.unwrap_or(100));
-
-    for (index, proxy) in candidates {
-        // An earlier healthy observation is not proof that a pending or
-        // failed candidate's current probe can establish a usable tunnel.
-        if observations[index]? {
-            return Some(proxy.id.clone());
-        }
-    }
-
-    None // No healthy alternatives
+        .filter(|(index, proxy)| proxy.id != exclude && observations[*index] != Some(false))
+        .min_by_key(|(_, proxy)| proxy.priority.unwrap_or(100))?;
+    observations[index]?.then(|| candidate.id.clone())
 }
 
 /// Check if failback should occur (original proxy recovered)
@@ -762,6 +753,7 @@ async fn reconcile_health_routing(
     state: &StateStore,
     runtime: &RuntimeState,
     observations: &[Option<bool>],
+    original_checked: bool,
 ) {
     if let Some(event) = check_and_perform_failover(config, state, runtime, observations).await {
         tracing::warn!(
@@ -778,15 +770,10 @@ async fn reconcile_health_routing(
         );
     }
 
-    let original = runtime.get_original_proxy().await;
-    let original_checked = config
-        .proxies
-        .iter()
-        .position(|proxy| Some(&proxy.id) == original.as_ref())
-        .is_some_and(|index| observations[index] == Some(true));
     // Recovery can proceed as soon as the original's current probe succeeds,
     // but never from an older success while that probe is still pending.
     if original_checked && check_and_perform_failback(config, state, runtime).await {
+        let original = runtime.get_original_proxy().await;
         let effective = runtime.get_effective_proxy().await;
         tracing::info!(to = ?original, "Failback triggered - returning to original proxy");
         if let (Some(from), Some(to)) = (effective, original.clone()) {
@@ -818,6 +805,10 @@ async fn run_health_checks(
     let target = &config.settings.health_check_target;
     let effective = runtime.get_effective_proxy().await;
     let original = runtime.get_original_proxy().await;
+    let original_index = config
+        .proxies
+        .iter()
+        .position(|proxy| Some(&proxy.id) == original.as_ref());
     let mut order: Vec<_> = (0..config.proxies.len()).collect();
     order.sort_by_key(|&index| {
         let proxy = &config.proxies[index];
@@ -846,7 +837,10 @@ async fn run_health_checks(
         .buffer_unordered(MAX_CONCURRENT_HEALTH_CHECKS);
 
     while let Some((index, result)) = checks.next().await {
-        let generation = runtime.configuration_gate().read_owned().await;
+        // Admission and status both read endpoint health and runtime policy.
+        // Publish these together so readers cannot combine opposite sides of
+        // a failover or degradation transition. The probe I/O finished above.
+        let generation = runtime.configuration_gate().write_owned().await;
         if !Arc::ptr_eq(config, &observed.borrow()) {
             return false;
         }
@@ -883,7 +877,7 @@ async fn run_health_checks(
             // Clear the recovery window as soon as the failed observation is
             // published. A reload can cancel the round before its failback
             // decision, and a later successful round must not reuse that window.
-            if runtime.get_original_proxy().await.as_deref() == Some(proxy.id.as_str()) {
+            if original_index == Some(index) {
                 runtime.clear_recovery_detected().await;
             }
             tracing::warn!(
@@ -908,7 +902,8 @@ async fn run_health_checks(
                 .await;
             availability_published = true;
         }
-        reconcile_health_routing(config, state, runtime, &observations).await;
+        let original_checked = original_index.is_some_and(|i| observations[i] == Some(true));
+        reconcile_health_routing(config, state, runtime, &observations, original_checked).await;
         drop(generation);
     }
     true
@@ -1070,6 +1065,59 @@ mod tests {
         config.settings.health_check_interval_secs = 3600;
         config.settings.consecutive_failures_threshold = 1;
         config
+    }
+
+    #[tokio::test]
+    async fn recovery_publishes_health_and_degradation_together_for_admissions() -> Result<()> {
+        let (url, mut probes, server) = pending_probe_server(1).await?;
+        let config = Arc::new(concurrent_probe_config(&url, 1));
+        let id = config.proxies[0].id.clone();
+        let state = Arc::new(StateStore::new_for_testing());
+        state.record_health_check(&id, false, None, None, 1).await;
+        let runtime = RuntimeState::new(Some(id.clone()));
+        runtime.update_degradation_state(&[], 0).await;
+        assert!(runtime.is_degraded().await);
+
+        // Hold the admission gate between capturing its health and policy views.
+        let gate = runtime.configuration_gate();
+        let admission = gate.read().await;
+        let admitted_health = state.routing_snapshot().await;
+        let (_tx, rx) = watch::channel(config.clone());
+        let round_state = state.clone();
+        let round_runtime = runtime.clone();
+        let round = tokio::spawn(async move {
+            run_health_checks(&config, &rx, &round_state, &round_runtime).await
+        });
+        let mut probe = timeout(Duration::from_secs(2), probes.recv())
+            .await?
+            .context("health probe did not run while admission was open")?;
+        probe.write_all(b"HTTP/1.1 200 Established\r\n\r\n").await?;
+
+        // Tokio queues writers before new readers. Wait for the result to
+        // reach publication; an unprotected implementation finishes instead.
+        timeout(Duration::from_secs(2), async {
+            while gate.try_read().is_ok() && !round.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let admitted_runtime = runtime.routing_snapshot().await;
+        assert_eq!(
+            admitted_health.get_health_status(&id).await,
+            HealthStatus::Unhealthy
+        );
+        assert!(
+            admitted_runtime.is_degraded().await,
+            "admission lost the active degradation policy"
+        );
+        assert_eq!(state.get_health_status(&id).await, HealthStatus::Unhealthy);
+        drop(admission);
+
+        assert!(timeout(Duration::from_secs(2), round).await??);
+        assert_eq!(state.get_health_status(&id).await, HealthStatus::Healthy);
+        assert!(!runtime.is_degraded().await);
+        server.await??;
+        Ok(())
     }
 
     #[tokio::test]
