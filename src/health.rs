@@ -911,9 +911,21 @@ impl<'a> HealthScheduler<'a> {
         }
         if self.config.settings.auto_failover {
             if let Some(effective) = effective {
-                if let Some(index) =
+                let candidate =
                     preferred_alternative_index(self.config, &self.observations(now), &effective)
-                {
+                        .or_else(|| {
+                            // When all alternatives failed, use the idle reservation
+                            // to detect recovery. The failed observation still keeps
+                            // this peer ineligible for failover until a probe succeeds.
+                            self.config
+                                .proxies
+                                .iter()
+                                .enumerate()
+                                .filter(|(index, _)| !reserved.contains(index))
+                                .min_by_key(|(_, proxy)| proxy.priority.unwrap_or(100))
+                                .map(|(index, _)| index)
+                        });
+                if let Some(index) = candidate {
                     if !reserved.contains(&index) {
                         reserved.push(index);
                     }
@@ -1762,6 +1774,124 @@ mod tests {
             .await
             .context("health probe missed its independent deadline")?
             .context("probe listener ended before admission")
+    }
+
+    #[tokio::test]
+    async fn all_failed_proxies_reserve_capacity_for_backup_recovery() -> Result<()> {
+        let count = MAX_CONCURRENT_HEALTH_CHECKS + 4;
+        let mut config = concurrent_probe_config("", count);
+        config.settings.health_check_interval_secs = 1;
+        config.settings.health_check_timeout_ms = 10_000;
+        config.settings.degradation_delay_secs = 0;
+        config.active_proxy = Some(config.proxies[0].id.clone());
+        let mut receivers = Vec::new();
+        let mut servers = Vec::new();
+        for (index, proxy) in config.proxies.iter_mut().enumerate() {
+            let (url, receiver, server) = pending_probe_server(4).await?;
+            proxy.url = url;
+            proxy.priority = Some(index as u32);
+            receivers.push(receiver);
+            servers.push(server);
+        }
+        let config = Arc::new(config);
+        let state = Arc::new(StateStore::new_for_testing());
+        let runtime = RuntimeState::new(config.active_proxy.clone());
+        let (_config_tx, config_rx) = watch::channel(config.clone());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut task = tokio::spawn(health_check_loop(
+            config_rx,
+            state.clone(),
+            runtime.clone(),
+            stop_rx,
+        ));
+        let mut open = Vec::new();
+        let outcome = timeout(Duration::from_secs(8), async {
+            // Every endpoint has a real negative observation. Recovery must
+            // not rely on an untested peer still counting as available.
+            for receiver in &mut receivers {
+                next_pending_probe(receiver)
+                    .await?
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                    .await?;
+            }
+            timeout(Duration::from_secs(2), async {
+                while !available_proxy_ids(&config, &state).await.is_empty()
+                    || !runtime.is_degraded().await
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+
+            // Fill ordinary retry capacity with silent known-failed peers.
+            // The backup fails quickly once more, then is ready to recover
+            // before any of those ten-second probes can finish.
+            open.push(next_pending_probe(&mut receivers[0]).await?);
+            next_pending_probe(&mut receivers[1])
+                .await?
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                .await?;
+            for receiver in receivers
+                .iter_mut()
+                .take(MAX_CONCURRENT_HEALTH_CHECKS - 1)
+                .skip(2)
+            {
+                open.push(next_pending_probe(receiver).await?);
+            }
+            timeout(Duration::from_secs(2), async {
+                while state.get_all_stats().await[&config.proxies[1].id].consecutive_failures < 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            anyhow::ensure!(
+                state.get_health_status(&config.proxies[1].id).await == HealthStatus::Unhealthy,
+                "a failed backup became eligible without a successful probe"
+            );
+
+            let mut recovered = next_pending_probe(&mut receivers[1]).await.context(
+                "recovered backup was starved behind silent failed peers despite reserved capacity",
+            )?;
+            recovered
+                .write_all(b"HTTP/1.1 200 Established\r\n\r\n")
+                .await?;
+            timeout(Duration::from_secs(2), async {
+                while runtime.get_effective_proxy().await.as_deref()
+                    != Some(config.proxies[1].id.as_str())
+                    || state.get_health_status(&config.proxies[1].id).await != HealthStatus::Healthy
+                    || runtime.is_degraded().await
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("all-failed recovery scenario exceeded its bounded window")
+        .and_then(|result| result);
+
+        // Reap the health loop and every listener even when the regression
+        // fails, rather than leaving the silent cohort alive until its timeout.
+        let _ = stop_tx.send(true);
+        let stopped = timeout(Duration::from_secs(1), &mut task).await;
+        if stopped.is_err() {
+            task.abort();
+            let _ = task.await;
+        }
+        for server in servers {
+            server.abort();
+            let _ = server.await;
+        }
+        outcome?;
+        stopped.context("health loop did not stop after recovery test")??;
+        for mut probe in open {
+            anyhow::ensure!(
+                timeout(Duration::from_secs(1), probe.read(&mut [0])).await?? == 0,
+                "shutdown left a known-failed probe open"
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

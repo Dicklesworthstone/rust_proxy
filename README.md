@@ -952,10 +952,12 @@ Health checks run continuously with at most 32 probes open and no overlapping
 probes for the same proxy. Each proxy's next check becomes due one configured
 interval after its previous result. The scheduler reserves capacity for the
 effective proxy, the preferred proxy, and the highest-priority alternative
-without a known failure. Silent standby proxies therefore cannot consume all
-the slots needed for repeated failure detection and recovery. Other proxies
-receive capacity in order of when their checks became due, with configured
-priority breaking ties.
+without a known failure. When every alternative has failed, that alternative
+reservation instead probes the highest-priority remaining backup for recovery;
+it stays excluded from health-driven failover until a probe succeeds. Silent
+standby proxies therefore cannot consume all the slots needed for repeated
+failure detection and recovery. Other proxies receive capacity in order of
+when their checks became due, with configured priority breaking ties.
 
 Failover requires a fresh successful replacement after all higher-priority
 alternatives have failed. A success expires when its next probe becomes due;
