@@ -615,6 +615,85 @@ async fn degradation_deadline_is_cancelled_when_reload_disables_health_checks() 
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failover_commits_while_an_unrelated_lower_priority_probe_is_still_pending() -> Result<()> {
+    require_non_root();
+    let primary = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let secondary = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let unrelated = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    let home = failover_config(primary.port, secondary.port, port)?;
+    let path = runtime_config_path(&home);
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
+    let mut third = config["proxies"][1].clone();
+    third["id"] = "unrelated".into();
+    third["url"] = format!("http://{}", unrelated.addr).into();
+    third["priority"] = 200.into();
+    config["proxies"]
+        .as_array_mut()
+        .context("proxy fixture")?
+        .push(third);
+    // Complete one baseline round, then use SIGHUP to start the controlled
+    // round. The long interval prevents an intervening automatic round.
+    config["settings"]["health_check_interval_secs"] = 30.into();
+    config["settings"]["health_check_timeout_ms"] = 10_000.into();
+    config["settings"]["consecutive_failures_threshold"] = 1.into();
+    std::fs::write(&path, toml::to_string(&config)?)?;
+    let mut daemon = spawn_runtime_daemon(&home)?;
+    let baseline = wait_runtime(&home, &mut daemon, |status| {
+        status["effective_proxy"] == "primary"
+            && ["primary", "secondary", "unrelated"].iter().all(|id| {
+                status["daemon"]["snapshot"]["proxy_health"][id]["health_status"] == "healthy"
+            })
+    })
+    .await?;
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    assert_runtime_tunnels(address, &primary, &secondary).await?;
+    let third_probe_count = health_probe_count(&unrelated);
+    let third_last_check =
+        baseline["daemon"]["snapshot"]["proxy_health"]["unrelated"]["last_health_check"].clone();
+    assert!(third_probe_count > 0);
+    assert!(third_last_check.is_string());
+
+    unrelated.set_behavior(MockBehavior::Failing {
+        error: MockError::Timeout,
+    });
+    primary.set_behavior(MockBehavior::Failing {
+        error: MockError::AuthRequired,
+    });
+    runtime_signal(&daemon, "-HUP")?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while health_probe_count(&unrelated) == third_probe_count {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .context("controlled slow probe was never admitted")?;
+    let failed_over = wait_runtime(&home, &mut daemon, |status| {
+        status["effective_proxy"] == "secondary"
+            && status["daemon"]["snapshot"]["proxy_health"]["primary"]["health_status"]
+                == "unhealthy"
+    })
+    .await?;
+    // The third request has reached its server, but its ten-second deadline
+    // has not completed. A whole-round barrier would update this observation
+    // to unhealthy before publishing the failover and fails these assertions.
+    let snapshot = &failed_over["daemon"]["snapshot"];
+    assert_eq!(
+        snapshot["proxy_health"]["unrelated"]["health_status"],
+        "healthy"
+    );
+    assert_eq!(
+        snapshot["proxy_health"]["unrelated"]["last_health_check"],
+        third_last_check
+    );
+    assert_eq!(snapshot["runtime"]["is_failed_over"], true);
+    assert_runtime_tunnels(address, &secondary, &primary).await?;
+    assert_eq!(client_connect_count(&unrelated), 0);
+    assert!(graceful_shutdown(&mut daemon.0)?.success());
+    Ok(())
+}
+
 #[tokio::test]
 async fn runtime_observation_failover_recovery_matches_byte_exact_recipients() -> Result<()> {
     use base64::Engine as _;

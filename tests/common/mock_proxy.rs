@@ -224,6 +224,7 @@ impl MockProxy {
         // Parse request
         let mut lines = request_str.lines();
         let request_line = lines.next().unwrap_or_default().to_string();
+        let is_connect = request_line.starts_with("CONNECT ");
         let mut headers = Vec::new();
 
         for line in lines {
@@ -246,6 +247,7 @@ impl MockProxy {
             _ => true,
         };
         let tunnel_echo = authorized
+            && is_connect
             && matches!(
                 &behavior,
                 MockBehavior::TunnelEcho | MockBehavior::AuthenticatedTunnelEcho { .. }
@@ -283,9 +285,12 @@ impl MockProxy {
                 if latency_ms > 0 {
                     sleep(Duration::from_millis(latency_ms)).await;
                 }
-                socket
-                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    .await?;
+                let response: &[u8] = if is_connect {
+                    b"HTTP/1.1 200 Connection Established\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                };
+                socket.write_all(response).await?;
                 success_count.fetch_add(1, Ordering::SeqCst);
                 if tunnel_echo {
                     // Tunnel established: echo every subsequent byte back to

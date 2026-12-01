@@ -6,6 +6,7 @@ use crate::proxy::{
 use crate::state::{HealthStatus, RuntimeState, StateStore};
 use anyhow::{Context, Result};
 use futures::{stream, FutureExt, StreamExt};
+use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -596,6 +597,7 @@ pub async fn check_and_perform_failover(
     config: &AppConfig,
     state: &StateStore,
     runtime: &RuntimeState,
+    observations: &[Option<bool>],
 ) -> Option<FailoverEvent> {
     // Only proceed if auto_failover is enabled
     if !config.settings.auto_failover {
@@ -612,7 +614,7 @@ pub async fn check_and_perform_failover(
     }
 
     // Find the best healthy alternative
-    let alternative = find_best_healthy_proxy(config, state, &effective).await?;
+    let alternative = find_best_healthy_proxy(config, observations, &effective)?;
 
     // Create the failover event
     Some(FailoverEvent {
@@ -622,22 +624,29 @@ pub async fn check_and_perform_failover(
     })
 }
 
-/// Find the highest-priority healthy proxy (excluding the current one)
-pub async fn find_best_healthy_proxy(
+/// Find a successful alternative from this round without letting response
+/// order override configured priority. A pending higher-priority candidate
+/// must finish first; lower-priority pending probes cannot delay the choice.
+fn find_best_healthy_proxy(
     config: &AppConfig,
-    state: &StateStore,
+    observations: &[Option<bool>],
     exclude: &str,
 ) -> Option<String> {
     // Get all proxies sorted by priority (lower = higher priority)
-    let mut candidates: Vec<_> = config.proxies.iter().filter(|p| p.id != exclude).collect();
+    let mut candidates: Vec<_> = config
+        .proxies
+        .iter()
+        .enumerate()
+        .filter(|(_, proxy)| proxy.id != exclude)
+        .collect();
 
     // Sort by priority (None treated as lowest priority, i.e., 100)
-    candidates.sort_by_key(|p| p.priority.unwrap_or(100));
+    candidates.sort_by_key(|(_, proxy)| proxy.priority.unwrap_or(100));
 
-    // Find the first healthy proxy
-    for proxy in candidates {
-        let health = state.get_health_status(&proxy.id).await;
-        if health == HealthStatus::Healthy {
+    for (index, proxy) in candidates {
+        // An earlier healthy observation is not proof that a pending or
+        // failed candidate's current probe can establish a usable tunnel.
+        if observations[index]? {
             return Some(proxy.id.clone());
         }
     }
@@ -730,7 +739,7 @@ pub async fn health_check_loop(
             _ = tokio::time::sleep(delay) => {}
         }
         let observed = config_rx.clone();
-        let completed = tokio::select! {
+        tokio::select! {
             biased;
             _ = shutdown.changed() => break,
             changed = config_rx.changed() => {
@@ -738,71 +747,66 @@ pub async fn health_check_loop(
                 delay = Duration::ZERO;
                 continue;
             }
-            complete = run_health_checks(&config, &observed, &state, &runtime) => complete,
+            _ = run_health_checks(&config, &observed, &state, &runtime) => {},
         };
-        if completed {
-            let generation = runtime.configuration_gate().read_owned().await;
-            if Arc::ptr_eq(&config, &config_rx.borrow()) {
-                // Update degradation state (debounced) based on current health
-                let available = available_proxy_ids(&config, &state).await;
-                runtime
-                    .update_degradation_state(&available, config.settings.degradation_delay_secs)
-                    .await;
-
-                // Check for failover if enabled
-                if config.settings.auto_failover {
-                    if let Some(event) = check_and_perform_failover(&config, &state, &runtime).await
-                    {
-                        tracing::warn!(
-                            from = %event.from_proxy,
-                            to = %event.to_proxy,
-                            reason = %event.reason,
-                            "Failover triggered"
-                        );
-                        // Record failover metric
-                        metrics::record_failover(&event.from_proxy, &event.to_proxy);
-                        runtime.failover_to(&event.to_proxy).await;
-                        metrics::set_effective_proxy(
-                            config.proxies.iter().map(|p| p.id.as_str()),
-                            Some(&event.to_proxy),
-                        );
-                    }
-                }
-
-                // Check for failback if enabled and we're in failover state
-                if config.settings.auto_failback
-                    && check_and_perform_failback(&config, &state, &runtime).await
-                {
-                    let original = runtime.get_original_proxy().await;
-                    let effective = runtime.get_effective_proxy().await;
-                    tracing::info!(
-                        to = ?original,
-                        "Failback triggered - returning to original proxy"
-                    );
-                    // Record failback metric (counts as a failover from current to original)
-                    if let (Some(from), Some(to)) = (effective, original.clone()) {
-                        metrics::record_failover(&from, &to);
-                    }
-                    runtime.failback().await;
-                    metrics::set_effective_proxy(
-                        config.proxies.iter().map(|p| p.id.as_str()),
-                        original.as_deref(),
-                    );
-                }
-            }
-            drop(generation);
-        }
         delay = Duration::from_secs(config.settings.health_check_interval_secs);
     }
     tracing::info!("Health check loop shutting down");
 }
 
-/// Run a bounded round, publishing observations as each probe completes.
+/// Reconcile routing while the caller holds the current configuration's gate.
+/// Each observation and the routing decision it permits form one publication,
+/// so an unrelated reload cannot cancel a round between those two steps.
+async fn reconcile_health_routing(
+    config: &AppConfig,
+    state: &StateStore,
+    runtime: &RuntimeState,
+    observations: &[Option<bool>],
+) {
+    if let Some(event) = check_and_perform_failover(config, state, runtime, observations).await {
+        tracing::warn!(
+            from = %event.from_proxy,
+            to = %event.to_proxy,
+            reason = %event.reason,
+            "Failover triggered"
+        );
+        metrics::record_failover(&event.from_proxy, &event.to_proxy);
+        runtime.failover_to(&event.to_proxy).await;
+        metrics::set_effective_proxy(
+            config.proxies.iter().map(|proxy| proxy.id.as_str()),
+            Some(&event.to_proxy),
+        );
+    }
+
+    let original = runtime.get_original_proxy().await;
+    let original_checked = config
+        .proxies
+        .iter()
+        .position(|proxy| Some(&proxy.id) == original.as_ref())
+        .is_some_and(|index| observations[index] == Some(true));
+    // Recovery can proceed as soon as the original's current probe succeeds,
+    // but never from an older success while that probe is still pending.
+    if original_checked && check_and_perform_failback(config, state, runtime).await {
+        let effective = runtime.get_effective_proxy().await;
+        tracing::info!(to = ?original, "Failback triggered - returning to original proxy");
+        if let (Some(from), Some(to)) = (effective, original.clone()) {
+            metrics::record_failover(&from, &to);
+        }
+        runtime.failback().await;
+        metrics::set_effective_proxy(
+            config.proxies.iter().map(|proxy| proxy.id.as_str()),
+            original.as_deref(),
+        );
+    }
+}
+
+/// Run a bounded round, publishing observations and permitted routing changes
+/// as each probe completes.
 ///
 /// These futures are owned by the round rather than spawned: dropping it on a
-/// reload or shutdown closes all outstanding network probes. Failover/failback
-/// stays at the round boundary so proxy priority is not decided by response
-/// order or stale observations from peers still awaiting a result.
+/// reload or shutdown closes all outstanding network probes. Effective/original
+/// proxies are admitted first, then alternatives in priority order; a large
+/// list of silent, lower-priority peers cannot monopolize the admission slots.
 async fn run_health_checks(
     config: &Arc<AppConfig>,
     observed: &watch::Receiver<Arc<AppConfig>>,
@@ -812,20 +816,42 @@ async fn run_health_checks(
     let timeout_ms = config.settings.health_check_timeout_ms;
     let threshold = config.settings.consecutive_failures_threshold;
     let target = &config.settings.health_check_target;
+    let effective = runtime.get_effective_proxy().await;
+    let original = runtime.get_original_proxy().await;
+    let mut order: Vec<_> = (0..config.proxies.len()).collect();
+    order.sort_by_key(|&index| {
+        let proxy = &config.proxies[index];
+        let role = if Some(&proxy.id) == effective.as_ref() {
+            0
+        } else if Some(&proxy.id) == original.as_ref() {
+            1
+        } else {
+            2
+        };
+        (role, proxy.priority.unwrap_or(100))
+    });
+    let mut observations = vec![None; config.proxies.len()];
+    let mut available: HashSet<_> = available_proxy_ids(config, state)
+        .await
+        .into_iter()
+        .collect();
+    let mut availability_published = false;
 
-    let mut checks = stream::iter(0..config.proxies.len())
+    let mut checks = stream::iter(order)
         .map(|index| async move {
             let proxy = &config.proxies[index];
             let result = check_proxy_health(proxy, timeout_ms, target).await;
-            (proxy, result)
+            (index, result)
         })
         .buffer_unordered(MAX_CONCURRENT_HEALTH_CHECKS);
 
-    while let Some((proxy, result)) = checks.next().await {
+    while let Some((index, result)) = checks.next().await {
         let generation = runtime.configuration_gate().read_owned().await;
         if !Arc::ptr_eq(config, &observed.borrow()) {
             return false;
         }
+        let proxy = &config.proxies[index];
+        observations[index] = Some(result.success);
 
         tracing::debug!(
             proxy_id = %proxy.id,
@@ -865,6 +891,24 @@ async fn run_health_checks(
                 "Proxy health check failed"
             );
         }
+        let previously_available = !available.is_empty();
+        if state.get_health_status(&proxy.id).await == HealthStatus::Unhealthy {
+            available.remove(&proxy.id);
+        } else {
+            available.insert(proxy.id.clone());
+        }
+        let now_available = !available.is_empty();
+        if !availability_published || previously_available != now_available {
+            // The delay is fixed within this generation. Update on the first
+            // result and availability transitions; its monotonic deadline is
+            // evaluated by consumers between probes without rescanning peers.
+            let available: Vec<_> = available.iter().cloned().collect();
+            runtime
+                .update_degradation_state(&available, config.settings.degradation_delay_secs)
+                .await;
+            availability_published = true;
+        }
+        reconcile_health_routing(config, state, runtime, &observations).await;
         drop(generation);
     }
     true
@@ -1070,6 +1114,250 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn health_round_commits_fresh_priority_winner_before_unrelated_probes_finish(
+    ) -> Result<()> {
+        let mut config = concurrent_probe_config("", 4);
+        config.active_proxy = Some(config.proxies[0].id.clone());
+        config.settings.consecutive_failures_threshold = 3;
+        let mut pending = Vec::new();
+        let mut servers = Vec::new();
+        for (index, proxy) in config.proxies.iter_mut().enumerate() {
+            let (url, receiver, server) = pending_probe_server(1).await?;
+            proxy.url = url;
+            proxy.priority = Some(index as u32);
+            pending.push(receiver);
+            servers.push(server);
+        }
+        let state = Arc::new(StateStore::new_for_testing());
+        for index in [0, 1] {
+            state
+                .record_health_check(&config.proxies[index].id, true, Some(1.0), None, 3)
+                .await;
+        }
+        for _ in 0..2 {
+            state
+                .record_health_check(&config.proxies[0].id, false, None, None, 3)
+                .await;
+        }
+        let runtime = RuntimeState::new(config.active_proxy.clone());
+        let config = Arc::new(config);
+        let (_config_tx, config_rx) = watch::channel(config.clone());
+        let round_config = config.clone();
+        let round_state = state.clone();
+        let round_runtime = runtime.clone();
+        let round = tokio::spawn(async move {
+            run_health_checks(&round_config, &config_rx, &round_state, &round_runtime).await
+        });
+        let mut open = Vec::new();
+        for receiver in &mut pending {
+            open.push(
+                timeout(Duration::from_secs(2), receiver.recv())
+                    .await?
+                    .context("probe was not admitted")?,
+            );
+        }
+
+        open[0]
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+            .await?;
+        open[2]
+            .write_all(b"HTTP/1.1 200 Established\r\n\r\n")
+            .await?;
+        timeout(Duration::from_secs(2), async {
+            while state.get_health_status(&config.proxies[0].id).await != HealthStatus::Unhealthy
+                || state.get_health_status(&config.proxies[2].id).await != HealthStatus::Healthy
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert_eq!(runtime.get_effective_proxy().await, config.active_proxy);
+        assert!(
+            !runtime.is_failed_over().await,
+            "a faster lower-priority response must not bypass the pending preferred alternative"
+        );
+
+        open[1]
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+            .await?;
+        timeout(Duration::from_secs(2), async {
+            while runtime.get_effective_proxy().await.as_deref()
+                != Some(config.proxies[2].id.as_str())
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("completed failover was blocked behind an unrelated lower-priority probe")?;
+        assert_eq!(
+            state.get_health_status(&config.proxies[1].id).await,
+            HealthStatus::Healthy,
+            "the tolerated failure retains aggregate health but cannot qualify a fresh failover candidate"
+        );
+        assert!(runtime.is_failed_over().await);
+        assert!(!round.is_finished());
+        open[3]
+            .write_all(b"HTTP/1.1 200 Established\r\n\r\n")
+            .await?;
+        assert!(timeout(Duration::from_secs(2), round).await??);
+        for server in servers {
+            server.await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn health_round_prioritizes_effective_and_backup_over_queued_silent_peers() -> Result<()>
+    {
+        let (url, mut pending, slow_server) =
+            pending_probe_server(MAX_CONCURRENT_HEALTH_CHECKS).await?;
+        let (failed, failed_server) =
+            response_server(b"HTTP/1.1 502 Bad Gateway\r\n\r\n".to_vec()).await?;
+        let (backup, backup_server) =
+            response_server(b"HTTP/1.1 200 Established\r\n\r\n".to_vec()).await?;
+        let mut config = concurrent_probe_config(&url, MAX_CONCURRENT_HEALTH_CHECKS + 2);
+        let backup_index = MAX_CONCURRENT_HEALTH_CHECKS;
+        let primary_index = backup_index + 1;
+        config.proxies[backup_index].url = backup.url;
+        config.proxies[backup_index].priority = Some(1);
+        config.proxies[primary_index].url = failed.url;
+        config.proxies[primary_index].priority = Some(0);
+        config.active_proxy = Some(config.proxies[primary_index].id.clone());
+        let backup_id = config.proxies[backup_index].id.clone();
+        let runtime = RuntimeState::new(config.active_proxy.clone());
+        let config = Arc::new(config);
+        let (_config_tx, config_rx) = watch::channel(config.clone());
+        let round_runtime = runtime.clone();
+        let round = tokio::spawn(async move {
+            run_health_checks(
+                &config,
+                &config_rx,
+                &StateStore::new_for_testing(),
+                &round_runtime,
+            )
+            .await
+        });
+        timeout(Duration::from_secs(2), async {
+            while runtime.get_effective_proxy().await.as_deref() != Some(backup_id.as_str()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("config ordering let silent peers occupy the active and backup probe slots")?;
+        let mut open = Vec::new();
+        for _ in 0..MAX_CONCURRENT_HEALTH_CHECKS {
+            open.push(
+                timeout(Duration::from_secs(2), pending.recv())
+                    .await?
+                    .context("silent probe did not fill a released slot")?,
+            );
+        }
+        assert!(!round.is_finished());
+        round.abort();
+        assert!(round.await.unwrap_err().is_cancelled());
+        for mut stream in open {
+            let mut byte = [0];
+            assert_eq!(
+                timeout(Duration::from_secs(1), stream.read(&mut byte)).await??,
+                0,
+                "round cancellation left a queued-peer probe open"
+            );
+        }
+        slow_server.await??;
+        failed_server.await??;
+        backup_server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn health_round_failback_requires_current_success_but_not_unrelated_completions(
+    ) -> Result<()> {
+        for recovered in [true, false] {
+            let mut config = concurrent_probe_config("", 3);
+            config.active_proxy = Some(config.proxies[0].id.clone());
+            config.settings.failback_delay_secs = 0;
+            config.settings.consecutive_failures_threshold = 3;
+            let mut pending = Vec::new();
+            let mut servers = Vec::new();
+            for proxy in &mut config.proxies {
+                let (url, receiver, server) = pending_probe_server(1).await?;
+                proxy.url = url;
+                pending.push(receiver);
+                servers.push(server);
+            }
+            let state = Arc::new(StateStore::new_for_testing());
+            state
+                .record_health_check(&config.proxies[0].id, true, Some(1.0), None, 3)
+                .await;
+            let runtime = RuntimeState::new(config.active_proxy.clone());
+            runtime.failover_to(&config.proxies[1].id).await;
+            runtime.record_recovery_detected().await;
+            let config = Arc::new(config);
+            let (_config_tx, config_rx) = watch::channel(config.clone());
+            let round_config = config.clone();
+            let round_state = state.clone();
+            let round_runtime = runtime.clone();
+            let round = tokio::spawn(async move {
+                run_health_checks(&round_config, &config_rx, &round_state, &round_runtime).await
+            });
+            let mut open = Vec::new();
+            for receiver in &mut pending {
+                open.push(
+                    timeout(Duration::from_secs(2), receiver.recv())
+                        .await?
+                        .context("probe was not admitted")?,
+                );
+            }
+            open[1]
+                .write_all(b"HTTP/1.1 200 Established\r\n\r\n")
+                .await?;
+            timeout(Duration::from_secs(2), async {
+                while state.get_health_status(&config.proxies[1].id).await != HealthStatus::Healthy
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            assert_eq!(
+                runtime.get_effective_proxy().await.as_deref(),
+                Some(config.proxies[1].id.as_str()),
+                "an old primary success must not satisfy its pending current probe"
+            );
+
+            let response: &[u8] = if recovered {
+                b"HTTP/1.1 200 Established\r\n\r\n"
+            } else {
+                b"HTTP/1.1 502 Bad Gateway\r\n\r\n"
+            };
+            open[0].write_all(response).await?;
+            timeout(Duration::from_secs(2), async {
+                if recovered {
+                    while runtime.is_failed_over().await {
+                        tokio::task::yield_now().await;
+                    }
+                } else {
+                    while runtime.failback_delay_passed(0).await {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            })
+            .await?;
+            let expected = &config.proxies[usize::from(!recovered)].id;
+            assert_eq!(runtime.get_effective_proxy().await.as_ref(), Some(expected));
+            assert!(!round.is_finished());
+            open[2]
+                .write_all(b"HTTP/1.1 200 Established\r\n\r\n")
+                .await?;
+            assert!(timeout(Duration::from_secs(2), round).await??);
+            assert_eq!(runtime.get_effective_proxy().await.as_ref(), Some(expected));
+            for server in servers {
+                server.await??;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn failed_probe_clears_recovery_before_an_incomplete_round_is_cancelled() -> Result<()> {
         let (url, mut pending, slow_server) = pending_probe_server(1).await?;
         let (failed, failed_server) =
@@ -1243,11 +1531,15 @@ mod tests {
     #[tokio::test]
     async fn health_round_rejects_completed_results_after_generation_changes() -> Result<()> {
         let (url, mut pending, server) = pending_probe_server(2).await?;
-        let config = Arc::new(concurrent_probe_config(&url, 2));
+        let mut config = concurrent_probe_config(&url, 2);
+        config.active_proxy = Some(config.proxies[0].id.clone());
+        config.settings.failback_delay_secs = 0;
+        let config = Arc::new(config);
         let (config_tx, config_rx) = watch::channel(config.clone());
         let state = Arc::new(StateStore::new_for_testing());
         let state_task = state.clone();
-        let runtime = RuntimeState::new(None);
+        let runtime = RuntimeState::new(config.active_proxy.clone());
+        runtime.failover_to(&config.proxies[1].id).await;
         let runtime_task = runtime.clone();
         let old_config = config.clone();
         let round = tokio::spawn(async move {
@@ -1271,6 +1563,12 @@ mod tests {
         drop(generation);
         assert!(!timeout(Duration::from_secs(2), round).await??);
         assert!(state.get_all_stats().await.is_empty());
+        assert!(runtime.is_failed_over().await);
+        assert_eq!(
+            runtime.get_effective_proxy().await.as_deref(),
+            Some(config.proxies[1].id.as_str()),
+            "an obsolete successful primary probe must not publish failback"
+        );
         server.await??;
         Ok(())
     }
