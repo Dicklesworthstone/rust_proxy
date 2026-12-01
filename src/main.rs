@@ -4996,6 +4996,76 @@ fn startup_publication_lock(
     Ok(Some(mutation))
 }
 
+struct DaemonStartup {
+    config: AppConfig,
+    config_watcher: watcher::ConfigWatcher,
+    readiness_socket: Option<std::os::unix::net::UnixDatagram>,
+}
+
+/// A crashed predecessor's routing must be recovered before the next run can
+/// fail on a missing config directory, invalid edit, or broken notify socket.
+/// Its private receipt names the actual resources independently of the newly
+/// requested configuration. Legacy recovery still needs a valid configuration.
+fn prepare_daemon_startup(
+    resources: &DaemonResources,
+    config_path: &std::path::Path,
+    readiness_address: Option<&std::ffi::OsStr>,
+) -> Result<DaemonStartup> {
+    let recovered_receipt = if let Some(ownership) = resources.ownership.as_ref() {
+        if state::FirewallReceipt::load(&resources.receipt_path)?.is_some() {
+            cleanup_stale_locked(
+                None,
+                &resources.pid_path,
+                &resources.receipt_path,
+                ownership,
+                None,
+            )?;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    // Subscribe before reading the startup snapshot. Otherwise an edit made
+    // during startup can be lost before the watcher task begins polling.
+    let config_watcher = watcher::ConfigWatcher::new(config_path).with_context(|| {
+        format!(
+            "Failed watching configuration before startup: {}",
+            config_path.display()
+        )
+    })?;
+    let config = load_config_for_reload(config_path)?;
+    let report = validation::validate_config(&config, config_path);
+    if report.has_errors() {
+        bail!(
+            "Invalid daemon configuration ({} errors); run `rust_proxy check` for details",
+            report.error_count()
+        );
+    }
+    if !recovered_receipt {
+        if let Some(ownership) = resources.ownership.as_ref() {
+            cleanup_stale_locked(
+                Some(&config),
+                &resources.pid_path,
+                &resources.receipt_path,
+                ownership,
+                None,
+            )?;
+        }
+    }
+    if !config.settings.routing_enabled {
+        bail!("Routing is disabled; run `rust_proxy activate <id>` before starting the daemon");
+    }
+    let readiness_socket = util::service_readiness_socket(readiness_address)
+        .context("Could not connect to the systemd readiness socket")?;
+    Ok(DaemonStartup {
+        config,
+        config_watcher,
+        readiness_socket,
+    })
+}
+
 async fn run_daemon() -> Result<()> {
     // Runtime-gated test mode: the production binary behaves identically unless
     // the operator explicitly opts in via RUST_PROXY_TEST_MODE=1.
@@ -5005,32 +5075,8 @@ async fn run_daemon() -> Result<()> {
     } else {
         tracing::info!("test mode: skipping root privilege requirement");
     }
-    let readiness_socket =
-        util::service_readiness_socket(std::env::var_os("NOTIFY_SOCKET").as_deref())
-            .context("Could not connect to the systemd readiness socket")?;
-    let watch_config_path = config::config_path()?;
-    // Subscribe before reading the startup snapshot or advertising a listener.
-    // Otherwise an edit after that read but before the spawned watcher starts
-    // can be lost for the lifetime of the daemon.
-    let mut config_watcher =
-        watcher::ConfigWatcher::new(&watch_config_path).with_context(|| {
-            format!(
-                "Failed watching configuration before startup: {}",
-                watch_config_path.display()
-            )
-        })?;
-    let config = AppConfig::load()?;
-    if !config.settings.routing_enabled {
-        bail!("Routing is disabled; run `rust_proxy activate <id>` before starting the daemon");
-    }
-    let report = validation::validate_config(&config, &watch_config_path);
-    if report.has_errors() {
-        bail!(
-            "Invalid daemon configuration ({} errors); run `rust_proxy check` for details",
-            report.error_count()
-        );
-    }
-    // Register all stop/reload handlers before publishing any owned state.
+    // Register stop/reload handlers before acquiring ownership or recovering
+    // a crashed predecessor's routing, including when admission later fails.
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -5048,21 +5094,16 @@ async fn run_daemon() -> Result<()> {
         pid_path: PathBuf::from(state::DEFAULT_PID_PATH),
         pid_written: false,
     };
-    if !test_mode {
-        // Recover the predecessor's actual names before DNS/provider HTTP
-        // work or listener admission. Otherwise old REDIRECTs can blackhole
-        // startup requests, or survive a restart with newly configured names.
-        cleanup_stale_locked(
-            Some(&config),
-            &resources.pid_path,
-            &resources.receipt_path,
-            resources
-                .ownership
-                .as_ref()
-                .context("Missing daemon ownership lock")?,
-            None,
-        )?;
-    }
+    let watch_config_path = config::config_path()?;
+    let DaemonStartup {
+        config,
+        mut config_watcher,
+        readiness_socket,
+    } = prepare_daemon_startup(
+        &resources,
+        &watch_config_path,
+        std::env::var_os("NOTIFY_SOCKET").as_deref(),
+    )?;
 
     // Initialize metrics registry (safe to call even if already initialized)
     if let Err(e) = metrics::init_metrics() {
@@ -6229,7 +6270,13 @@ mod tests {
                     Ok(String::new())
                 }
                 ("iptables", "-t") if args == ["-t", "nat", "-S", "OUTPUT"] => {
-                    Ok("-P OUTPUT ACCEPT".into())
+                    if backend.missing_output
+                        || backend.missing_output_after_chain && !backend.chains.is_empty()
+                    {
+                        Ok("-P OUTPUT ACCEPT\n".into())
+                    } else {
+                        Ok("-P OUTPUT ACCEPT\n-A OUTPUT -j OWNER_CHAIN\n".into())
+                    }
                 }
                 ("iptables-restore", "--noflush") => {
                     assert_eq!(args, ["--noflush", "--wait", "2"]);
@@ -8638,6 +8685,17 @@ mod tests {
                 )
             })
         }
+
+        fn startup_resources(&self) -> Result<DaemonResources> {
+            Ok(DaemonResources {
+                ownership: Some(state::DaemonOwnership::acquire(&self.lock_path)?),
+                firewall: None,
+                firewall_started: false,
+                receipt_path: self.receipt_path.clone(),
+                pid_path: self.pid_path.clone(),
+                pid_written: false,
+            })
+        }
     }
 
     fn receipt_cleanup_backend(
@@ -8907,6 +8965,197 @@ mod tests {
         assert!(cleanup_ran("ipset", &["destroy", "recorded_targets"]));
         assert!(!fixture.receipt_path.exists());
         assert!(!fixture.pid_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn startup_recovers_receipt_before_rejecting_unusable_requested_admission() -> Result<()> {
+        for (case, expected) in [
+            ("invalid_toml", "Failed parsing config"),
+            ("invalid_settings", "Invalid daemon configuration"),
+            ("disabled", "Routing is disabled"),
+            ("missing_file", "Failed reading config"),
+            ("missing_directory", "Failed watching configuration"),
+            (
+                "notify_socket",
+                "Could not connect to the systemd readiness socket",
+            ),
+        ] {
+            let mut fixture = CleanupReceiptFixture::new()?;
+            fixture.receipt.identity.start_ticks += 1;
+            fixture.publish(true)?;
+            let work = fixture
+                .receipt_path
+                .parent()
+                .context("Missing fixture directory")?;
+            let mut config = startup_admission_config();
+            config.settings.routing_enabled = case != "disabled";
+            if case == "invalid_settings" {
+                config.settings.listen_port = 0;
+            }
+            std::fs::write(&fixture.receipt.config_path, toml::to_string(&config)?)?;
+            let mut requested_path = fixture.receipt.config_path.clone();
+            match case {
+                "invalid_toml" => std::fs::write(&requested_path, "[settings\ninvalid =")?,
+                "missing_file" => std::fs::rename(&requested_path, work.join("saved.toml"))?,
+                "missing_directory" => requested_path = work.join("absent/config.toml"),
+                _ => {}
+            }
+            let original_config = std::fs::read(&requested_path).ok();
+            let notify_path = work.join("missing-notify.sock");
+            let notify = (case == "notify_socket").then_some(notify_path.as_os_str());
+            fixture.prepare_backend(false);
+            let resources = fixture.startup_resources()?;
+
+            let error = iptables::with_test_spawn(receipt_cleanup_backend, || {
+                prepare_daemon_startup(&resources, &requested_path, notify)
+            })
+            .err()
+            .context("Unusable startup unexpectedly succeeded")?;
+
+            assert!(format!("{error:#}").contains(expected), "{case}: {error:#}");
+            assert!(
+                cleanup_ran(
+                    "iptables",
+                    &["-t", "nat", "-D", "OUTPUT", "-j", "RECORDED_CHAIN"]
+                ),
+                "{case}: stale redirect was not removed before admission failed"
+            );
+            for set in ["recorded_targets", "recorded_targets_tmp"] {
+                assert!(cleanup_ran("ipset", &["destroy", set]), "{case}: {set}");
+            }
+            assert!(
+                !fixture.receipt_path.exists(),
+                "{case}: receipt survived recovery"
+            );
+            assert!(
+                !fixture.pid_path.exists(),
+                "{case}: stale PID survived recovery"
+            );
+            assert_eq!(std::fs::read(&requested_path).ok(), original_config);
+            assert!(state::DaemonOwnership::acquire(&fixture.lock_path).is_err());
+            drop(resources);
+            assert!(state::DaemonOwnership::acquire(&fixture.lock_path).is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn startup_recovery_preserves_live_foreign_and_failed_ownership_evidence() -> Result<()> {
+        for case in ["live", "foreign", "cleanup_failure"] {
+            let mut fixture = CleanupReceiptFixture::new()?;
+            if case != "live" {
+                fixture.receipt.identity.start_ticks += 1;
+            }
+            if case == "foreign" {
+                fixture.receipt.chain_name = "RUST_PROXY".into();
+                fixture.receipt.ipset_name = "rust_proxy_targets".into();
+            }
+            fixture.publish(true)?;
+            let original_receipt = std::fs::read(&fixture.receipt_path)?;
+            let original_pid = std::fs::read(&fixture.pid_path)?;
+            fixture.prepare_backend(case == "cleanup_failure");
+            let resources = fixture.startup_resources()?;
+            // Recovery refusal must win over this unrelated admission error.
+            let requested_path = fixture.receipt_path.with_file_name("absent/config.toml");
+            let backend = if case == "foreign" {
+                foreign_firewall_backend
+            } else {
+                receipt_cleanup_backend
+            };
+            let error = iptables::with_test_spawn(backend, || {
+                prepare_daemon_startup(&resources, &requested_path, None)
+            })
+            .err()
+            .context("Unsafe startup unexpectedly succeeded")?;
+
+            let message = format!("{error:#}");
+            match case {
+                "live" => {
+                    assert!(message.contains("Daemon is alive"), "{message}");
+                    CLEANUP_COMMANDS.with(|commands| assert!(commands.borrow().is_empty()));
+                }
+                "foreign" => assert_only_foreign_firewall_inspections(),
+                _ => assert!(
+                    message.contains("controlled ipset destruction failure"),
+                    "{message}"
+                ),
+            }
+            assert_eq!(
+                std::fs::read(&fixture.receipt_path)?,
+                original_receipt,
+                "{case}"
+            );
+            assert_eq!(std::fs::read(&fixture.pid_path)?, original_pid, "{case}");
+            assert!(state::DaemonOwnership::acquire(&fixture.lock_path).is_err());
+            drop(resources);
+            assert!(state::DaemonOwnership::acquire(&fixture.lock_path).is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn startup_without_receipt_requires_valid_config_before_legacy_recovery() -> Result<()> {
+        for case in [
+            "valid",
+            "invalid_toml",
+            "invalid_settings",
+            "disabled",
+            "missing",
+        ] {
+            let fixture = CleanupReceiptFixture::new()?;
+            let mut config = startup_admission_config();
+            config
+                .settings
+                .chain_name
+                .clone_from(&fixture.receipt.chain_name);
+            config
+                .settings
+                .ipset_name
+                .clone_from(&fixture.receipt.ipset_name);
+            config.settings.routing_enabled = case != "disabled";
+            if case == "invalid_settings" {
+                config.settings.listen_port = 0;
+            }
+            let mut requested_path = fixture.receipt.config_path.clone();
+            std::fs::write(&requested_path, toml::to_string(&config)?)?;
+            if case == "invalid_toml" {
+                std::fs::write(&requested_path, "broken [config")?;
+            } else if case == "missing" {
+                requested_path.set_file_name("missing.toml");
+            }
+            state::write_pidfile(&fixture.pid_path, i32::MAX as u32)?;
+            fixture.prepare_backend(false);
+            let resources = fixture.startup_resources()?;
+            let result = iptables::with_test_spawn(receipt_cleanup_backend, || {
+                prepare_daemon_startup(&resources, &requested_path, None)
+            });
+            if matches!(case, "valid" | "disabled") {
+                if case == "valid" {
+                    let startup = result?;
+                    assert_eq!(startup.config.active_proxy, config.active_proxy);
+                } else {
+                    let error = result.err().context("Disabled routing was admitted")?;
+                    assert!(error.to_string().contains("Routing is disabled"));
+                }
+                assert!(cleanup_ran("ipset", &["destroy", "recorded_targets"]));
+                assert!(!fixture.pid_path.exists());
+            } else {
+                assert!(
+                    result.is_err(),
+                    "{case}: invalid legacy config was admitted"
+                );
+                CLEANUP_COMMANDS.with(|commands| assert!(commands.borrow().is_empty()));
+                assert_eq!(
+                    state::read_pidfile(&fixture.pid_path),
+                    Some(i32::MAX as u32)
+                );
+            }
+            assert!(!fixture.receipt_path.exists());
+            assert!(state::DaemonOwnership::acquire(&fixture.lock_path).is_err());
+            drop(resources);
+            assert!(state::DaemonOwnership::acquire(&fixture.lock_path).is_ok());
+        }
         Ok(())
     }
 

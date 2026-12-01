@@ -395,8 +395,12 @@ Before its first firewall mutation, the daemon records its chain, ipset, listene
 port, configuration path, and process/boot identity in
 `/run/rust_proxy.firewall.json`. Startup and `cleanup-stale` recover those recorded
 resources even after the configuration's names or path change. A valid record
-also permits cleanup when the configuration is missing or invalid. Failed
-removal keeps the record and pidfile for a later retry. Reused PIDs and unreaped
+also permits cleanup when the configuration is missing or invalid. Direct daemon
+startup performs this recovery before watching or validating the requested
+configuration and before connecting to systemd's readiness socket. Errors in
+these admission steps do not prevent recovery of the predecessor's recorded
+redirects. Failed removal keeps the record and pidfile for a later
+retry. Reused PIDs and unreaped
 exited processes do not count as live owners; a record from a previous boot
 does not authorize changing the current boot's kernel objects.
 
@@ -408,8 +412,10 @@ between kernel creation and its durable checkpoint remains ambiguous and
 requires operator inspection; configured names alone never authorize cleanup.
 
 Older daemons without an ownership record still require their original
-configuration for recovery. Startup removes stale redirects before DNS and
-provider-feed requests, so those requests cannot be trapped by the old listener.
+valid configuration for recovery. A valid configuration with routing disabled
+can recover those marked legacy resources, but does not start a new daemon.
+Startup removes stale redirects before DNS and provider-feed requests, so those
+requests cannot be trapped by the old listener.
 
 ```bash
 sudo rust_proxy cleanup-stale
