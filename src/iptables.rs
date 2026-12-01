@@ -953,16 +953,19 @@ pub fn clear_rules(chain_name: &str, ipset_name: &str) -> Result<()> {
     clear_recorded_rules(chain_name, ipset_name, None)
 }
 
-/// Recover a confirmed startup checkpoint as well as a fully published routing
-/// namespace. Only a private, identity-checked receipt may supply a checkpoint;
-/// legacy cleanup without one still requires the final kernel ownership marker.
-pub fn clear_recorded_rules(
+/// Kernel objects that passed the same ownership checks used for teardown.
+#[derive(Debug)]
+pub(crate) struct RuleRemoval {
+    acquiring: bool,
+    pub primary_present: bool,
+    pub temporary_present: bool,
+}
+
+pub(crate) fn inspect_rule_removal(
     chain_name: &str,
     ipset_name: &str,
     acquisition: Option<RoutingAcquisition>,
-) -> Result<()> {
-    // Teardown must not spend a fresh ten seconds on every duplicate jump and
-    // every removal: service stop has a finite budget for the whole cleanup.
+) -> Result<Option<RuleRemoval>> {
     let _deadline = OperationDeadline::within(COMMAND_TIMEOUT);
     validate_chain_name(chain_name)?;
     validate_ipset_name(ipset_name)?;
@@ -979,7 +982,7 @@ pub fn clear_recorded_rules(
             primary.is_none() && temporary.is_none(),
             "Refusing to remove unowned ipsets without chain '{chain_name}' and its matching rust_proxy ownership marker; inspect legacy/foreign resources explicitly"
         );
-        return Ok(());
+        return Ok(None);
     };
     let acquiring = has_unique_marker(chain_name, &acquisition_marker(ipset_name), &rules);
     if acquiring {
@@ -1018,11 +1021,33 @@ pub fn clear_recorded_rules(
             require_owned_set_shape(name, snapshot)?;
         }
     }
-    if acquiring {
+    Ok(Some(RuleRemoval {
+        acquiring,
+        primary_present: primary.is_some(),
+        temporary_present: temporary.is_some(),
+    }))
+}
+
+/// Recover a confirmed startup checkpoint as well as a fully published routing
+/// namespace. Only a private, identity-checked receipt may supply a checkpoint;
+/// legacy cleanup without one still requires the final kernel ownership marker.
+pub fn clear_recorded_rules(
+    chain_name: &str,
+    ipset_name: &str,
+    acquisition: Option<RoutingAcquisition>,
+) -> Result<()> {
+    // Teardown must not spend a fresh ten seconds on every duplicate jump and
+    // every removal: service stop has a finite budget for the whole cleanup.
+    let _deadline = OperationDeadline::within(COMMAND_TIMEOUT);
+    let Some(removal) = inspect_rule_removal(chain_name, ipset_name, acquisition)? else {
+        return Ok(());
+    };
+    let temporary_name = format!("{ipset_name}_tmp");
+    if removal.acquiring {
         let mut errors = Vec::new();
         for (name, present) in [
-            (ipset_name, primary.is_some()),
-            (temporary_name.as_str(), temporary.is_some()),
+            (ipset_name, removal.primary_present),
+            (temporary_name.as_str(), removal.temporary_present),
         ] {
             if present {
                 if let Err(error) = run("ipset", &["destroy", name]) {

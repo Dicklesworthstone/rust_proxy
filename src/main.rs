@@ -91,6 +91,15 @@ enum Commands {
     Deactivate {
         #[arg(long)]
         keep_rules: bool,
+        /// Inspect the selected configuration and owned firewall resources without modifying them
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+        /// Print the dry-run plan as JSON
+        #[arg(long, requires = "dry_run")]
+        json: bool,
+        /// Machine format for the dry-run plan
+        #[arg(long, value_enum, requires = "dry_run")]
+        format: Option<OutputFormatArg>,
     },
     /// Clear stale firewall/pid state left by a crashed daemon
     CleanupStale,
@@ -481,9 +490,14 @@ async fn async_main() -> Result<()> {
             let output = OutputDispatcher::from_flags(false, false, None);
             activate_cmd(id, select, run, &output).await?
         }
-        Commands::Deactivate { keep_rules } => {
-            let output = OutputDispatcher::from_flags(false, false, None);
-            deactivate_cmd(keep_rules, &output)?
+        Commands::Deactivate {
+            keep_rules,
+            dry_run,
+            json,
+            format,
+        } => {
+            let output = OutputDispatcher::from_flags(json, false, format.map(Into::into));
+            deactivate_cmd(keep_rules, dry_run, &output)?
         }
         Commands::CleanupStale => {
             let output = OutputDispatcher::from_flags(false, false, None);
@@ -1415,17 +1429,29 @@ async fn activate_cmd(
     Ok(())
 }
 
-fn deactivate_cmd(keep_rules: bool, _output: &OutputDispatcher) -> Result<()> {
+fn deactivate_cmd(keep_rules: bool, dry_run: bool, output: &OutputDispatcher) -> Result<()> {
     let config_path = config::config_path()?;
+    let receipt_path = std::path::Path::new(state::DEFAULT_FIREWALL_RECEIPT_PATH);
+    let is_root = iptables::require_root().is_ok();
+    if dry_run {
+        // Taking the writer lock can create directories and a lock file.
+        // A preview is a read-only observation; execution inspects again.
+        let config = AppConfig::load()?;
+        let plan = inspect_deactivation(&config, &config_path, receipt_path, keep_rules, is_root)
+            .with_context(|| {
+                format!(
+                    "Could not preview deactivation for {}. Reading the installed firewall state may require sudo",
+                    config_path.display()
+                )
+            })?;
+        plan.print_preview(&config, &config_path, output);
+        return Ok(());
+    }
+
     let _mutation = util::PersistenceLock::acquire(&config_path)?;
     let mut config = AppConfig::load()?;
-    let (action, chain_name, ipset_name) = deactivate_config_routing(
-        &mut config,
-        &config_path,
-        std::path::Path::new(state::DEFAULT_FIREWALL_RECEIPT_PATH),
-        keep_rules,
-        iptables::require_root().is_ok(),
-    )?;
+    let (action, chain_name, ipset_name) =
+        deactivate_config_routing(&mut config, &config_path, receipt_path, keep_rules, is_root)?;
 
     match action {
         DeactivateAction::ProceedClear => {
@@ -1462,44 +1488,151 @@ fn deactivate_config_routing(
     keep_rules: bool,
     is_root: bool,
 ) -> Result<(DeactivateAction, String, String)> {
-    let (chain_name, ipset_name) = if keep_rules {
-        // An explicit keep-rules request never inspects or adopts kernel state.
-        (
-            config.settings.chain_name.clone(),
-            config.settings.ipset_name.clone(),
-        )
-    } else {
-        let receipt = state::FirewallReceipt::load(receipt_path)?;
-        let observation = state::observe_runtime(config_path);
-        deactivation_firewall_names(
-            &config.settings,
-            config_path,
-            receipt.as_ref(),
-            &observation,
-        )?
-    };
-    let rules_present = if keep_rules {
-        false
-    } else {
-        let chain = iptables::chain_snapshot(&chain_name)?.present;
-        let set = iptables::ipset_present(&ipset_name)?;
-        chain || set
-    };
-    let action = deactivate_action(rules_present, is_root, keep_rules);
-    match action {
-        DeactivateAction::ProceedClear => {
-            if rules_present {
-                iptables::clear_rules(&chain_name, &ipset_name)?;
-            }
-            config.active_proxy = None;
-            config.settings.routing_enabled = false;
-        }
-        DeactivateAction::NoteKept => config.active_proxy = None,
-        DeactivateAction::WarnRemains => {}
+    let plan = inspect_deactivation(config, config_path, receipt_path, keep_rules, is_root)?;
+    if plan.action == DeactivateAction::ProceedClear && plan.removal.is_some() {
+        iptables::clear_rules(&plan.chain_name, &plan.ipset_name)?;
     }
-    // The owner or cleanup-stale removes its receipt only after all recorded
-    // resources are gone. A failed or concurrent cleanup retains that evidence.
-    Ok((action, chain_name, ipset_name))
+    (config.active_proxy, config.settings.routing_enabled) = plan.intent_after(config);
+    Ok((plan.action, plan.chain_name, plan.ipset_name))
+}
+
+struct DeactivationPlan {
+    action: DeactivateAction,
+    chain_name: String,
+    ipset_name: String,
+    receipt: Option<state::FirewallReceipt>,
+    removal: Option<iptables::RuleRemoval>,
+}
+
+fn inspect_deactivation(
+    config: &AppConfig,
+    config_path: &std::path::Path,
+    receipt_path: &std::path::Path,
+    keep_rules: bool,
+    is_root: bool,
+) -> Result<DeactivationPlan> {
+    if keep_rules {
+        // An explicit keep-rules request never inspects or adopts kernel state.
+        return Ok(DeactivationPlan {
+            action: DeactivateAction::NoteKept,
+            chain_name: config.settings.chain_name.clone(),
+            ipset_name: config.settings.ipset_name.clone(),
+            receipt: None,
+            removal: None,
+        });
+    }
+    let receipt = state::FirewallReceipt::load(receipt_path)?;
+    let (chain_name, ipset_name) = deactivation_firewall_names(
+        &config.settings,
+        config_path,
+        receipt.as_ref(),
+        &state::observe_runtime(config_path),
+    )?;
+    let removal = iptables::inspect_rule_removal(&chain_name, &ipset_name, None)?;
+    Ok(DeactivationPlan {
+        action: deactivate_action(removal.is_some(), is_root, false),
+        chain_name,
+        ipset_name,
+        receipt,
+        removal,
+    })
+}
+
+impl DeactivationPlan {
+    fn intent_after(&self, config: &AppConfig) -> (Option<String>, bool) {
+        match self.action {
+            DeactivateAction::ProceedClear => (None, false),
+            DeactivateAction::NoteKept => (None, config.settings.routing_enabled),
+            DeactivateAction::WarnRemains => {
+                (config.active_proxy.clone(), config.settings.routing_enabled)
+            }
+        }
+    }
+
+    fn print_preview(&self, config: &AppConfig, path: &std::path::Path, output: &OutputDispatcher) {
+        let (active_after, routing_after) = self.intent_after(config);
+        let mut actions = Vec::new();
+        if self.action == DeactivateAction::WarnRemains {
+            actions.push(
+                "Root is required to remove these rules. The configuration would be preserved."
+                    .into(),
+            );
+        } else {
+            if let Some(removal) = &self.removal {
+                actions.push(format!(
+                    "Detach matching NAT OUTPUT jumps and remove chain {}.",
+                    self.chain_name
+                ));
+                if removal.primary_present {
+                    actions.push(format!("Remove ipset {}.", self.ipset_name));
+                }
+                if removal.temporary_present {
+                    actions.push(format!("Remove ipset {}_tmp.", self.ipset_name));
+                }
+            } else if self.action == DeactivateAction::NoteKept {
+                actions.push("Keep firewall rules without inspecting them.".into());
+            } else {
+                actions.push("No selected firewall resources are present.".into());
+            }
+            actions.push(format!(
+                "Save {} with active_proxy unset and routing_enabled = {routing_after}.",
+                path.display()
+            ));
+        }
+
+        if output.mode().is_json() {
+            let firewall = (self.action != DeactivateAction::NoteKept).then(|| {
+                serde_json::json!({
+                    "name_source": if self.receipt.is_some() { "ownership_receipt" } else { "configuration" },
+                    "recorded_owner_pid": self.receipt.as_ref().map(|receipt| receipt.identity.pid),
+                    "recorded_owner_config": self.receipt.as_ref().map(|receipt| &receipt.config_path),
+                    "chain": self.chain_name,
+                    "chain_present": self.removal.is_some(),
+                    "ipset": self.ipset_name,
+                    "ipset_present": self.removal.as_ref().is_some_and(|r| r.primary_present),
+                    "temporary_ipset": (self.ipset_name.len() <= 27).then(|| format!("{}_tmp", self.ipset_name)),
+                    "temporary_ipset_present": self.removal.as_ref().is_some_and(|r| r.temporary_present),
+                })
+            });
+            output.print_json(&serde_json::json!({
+                "dry_run": true,
+                "blocked_by_privileges": self.action == DeactivateAction::WarnRemains,
+                "would_save_config": self.action != DeactivateAction::WarnRemains,
+                "config_path": path,
+                "before": {"active_proxy": config.active_proxy, "routing_enabled": config.settings.routing_enabled},
+                "after": {"active_proxy": active_after, "routing_enabled": routing_after},
+                "firewall": firewall,
+                "actions": actions,
+            }));
+        } else {
+            println!("Deactivation preview for {}", path.display());
+            println!(
+                "Current active proxy: {} (routing_enabled = {})",
+                config.active_proxy.as_deref().unwrap_or("none"),
+                config.settings.routing_enabled
+            );
+            if self.action != DeactivateAction::NoteKept {
+                println!(
+                    "Selected NAT chain {} and ipset {}",
+                    self.chain_name, self.ipset_name
+                );
+                if let Some(receipt) = &self.receipt {
+                    println!(
+                        "Recorded owner PID {} using {}",
+                        receipt.identity.pid,
+                        receipt.config_path.display()
+                    );
+                } else {
+                    println!(
+                        "Resource names come from the configuration. No owner PID is recorded."
+                    );
+                }
+            }
+            for action in actions {
+                println!("{action}");
+            }
+        }
+    }
 }
 
 fn deactivation_firewall_names(
@@ -7358,6 +7491,72 @@ mod tests {
     }
 
     #[test]
+    fn deactivation_preview_reads_recorded_resources_without_changing_them() -> Result<()> {
+        let fixture = CleanupReceiptFixture::new()?;
+        fixture.publish(true)?;
+        let _owner = state::DaemonOwnership::acquire(&fixture.lock_path)?;
+        let config_path = &fixture.receipt.config_path;
+        let before = std::fs::read(config_path)?;
+        let receipt_bytes = std::fs::read(&fixture.receipt_path)?;
+        let mut requested = load_config_for_reload(config_path)?;
+        requested.settings.chain_name = "PENDING_CHAIN".into();
+        requested.settings.ipset_name = "pending_targets".into();
+        fixture.prepare_backend(false);
+
+        let plan = iptables::with_test_spawn(receipt_cleanup_backend, || {
+            inspect_deactivation(&requested, config_path, &fixture.receipt_path, false, true)
+        })?;
+        assert_eq!(plan.action, DeactivateAction::ProceedClear);
+        assert_eq!(plan.chain_name, fixture.receipt.chain_name);
+        assert_eq!(plan.ipset_name, fixture.receipt.ipset_name);
+        assert_eq!(plan.receipt, Some(fixture.receipt.clone()));
+        let removal = plan.removal.context("missing owned resource plan")?;
+        assert!(removal.primary_present && removal.temporary_present);
+        CLEANUP_COMMANDS.with(|commands| {
+            assert_eq!(commands.borrow().len(), 3);
+            assert!(commands.borrow().iter().all(|(program, args)| {
+                program == "iptables" && args == &["-t", "nat", "-S", "RECORDED_CHAIN"]
+                    || program == "ipset"
+                        && (args == &["list", "recorded_targets"]
+                            || args == &["list", "recorded_targets_tmp"])
+            }));
+        });
+        assert_eq!(std::fs::read(config_path)?, before);
+        assert_eq!(std::fs::read(&fixture.receipt_path)?, receipt_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn deactivation_refuses_an_orphaned_scratch_set_before_changing_intent() -> Result<()> {
+        let fixture = CleanupReceiptFixture::new()?;
+        let path = &fixture.receipt.config_path;
+        let mut config = load_config_for_reload(path)?;
+        config.active_proxy = Some("primary".into());
+        let error = iptables::with_test_spawn(
+            |program, args, _| match (program, args) {
+                ("iptables", ["-t", "nat", "-S", _]) => Err(iptables::test_command_failure(
+                    program,
+                    1,
+                    "No chain/target/match by that name.",
+                )),
+                ("ipset", ["list", name]) if name.ends_with("_tmp") => Ok("Name: orphan".into()),
+                ("ipset", ["list", _]) => Err(iptables::test_command_failure(
+                    program,
+                    1,
+                    "The set with the given name does not exist",
+                )),
+                _ => panic!("unexpected mutation {program} {args:?}"),
+            },
+            || deactivate_config_routing(&mut config, path, &fixture.receipt_path, false, true),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unowned ipsets"));
+        assert_eq!(config.active_proxy.as_deref(), Some("primary"));
+        assert!(config.settings.routing_enabled);
+        Ok(())
+    }
+
+    #[test]
     fn deactivation_clears_applied_names_and_preserves_pending_config_fields() -> Result<()> {
         let fixture = CleanupReceiptFixture::new()?;
         fixture.publish(true)?;
@@ -7537,7 +7736,9 @@ mod tests {
         CLEANUP_COMMANDS.with(|commands| {
             assert!(commands.borrow().iter().all(|(program, args)| {
                 program == "iptables" && args == &["-t", "nat", "-S", "RECORDED_CHAIN"]
-                    || program == "ipset" && args == &["list", "recorded_targets"]
+                    || program == "ipset"
+                        && (args == &["list", "recorded_targets"]
+                            || args == &["list", "recorded_targets_tmp"])
             }));
         });
         assert_eq!(toml::to_string(&requested)?, original_config);

@@ -1862,9 +1862,22 @@ async fn deactivate_reports_permission_failure_and_accepts_confirmed_absence() -
     let before = std::fs::read(&harness.config_path)?;
     let bin_dir = harness.temp_dir.path().join("fault-tools");
     std::fs::create_dir(&bin_dir)?;
-    let run = || {
+    // Acquiring a writer lock would create this directory even without a
+    // config save. Keep-rules previews also need no firewall executables.
+    let missing_dir = harness.temp_dir.path().join("uninitialized");
+    let missing = std::process::Command::new(env!("CARGO_BIN_EXE_rust_proxy"))
+        .args(["deactivate", "--dry-run", "--keep-rules", "--json"])
+        .env("RUST_PROXY_CONFIG", missing_dir.join("config.toml"))
+        .env("RUST_PROXY_STATE_DIR", missing_dir.join("state"))
+        .env("PATH", &bin_dir)
+        .output()?;
+    assert!(missing.status.success());
+    assert!(!missing_dir.exists());
+
+    let run = |args: &[&str]| {
         std::process::Command::new(env!("CARGO_BIN_EXE_rust_proxy"))
             .arg("deactivate")
+            .args(args)
             .env("RUST_PROXY_CONFIG", &harness.config_path)
             .env("RUST_PROXY_STATE_DIR", &harness.state_dir)
             .env("PATH", &bin_dir)
@@ -1885,7 +1898,24 @@ async fn deactivate_reports_permission_failure_and_accepts_confirmed_absence() -
         )?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
     }
-    let denied = run()?;
+    let kept = run(&["--dry-run", "--keep-rules", "--format", "toon"])?;
+    assert!(kept.status.success());
+    let kept: serde_json::Value =
+        toon_rust::try_decode(std::str::from_utf8(&kept.stdout)?, None)?.into();
+    assert_eq!(kept["dry_run"], true);
+    assert!(kept["firewall"].is_null());
+    assert_eq!(kept["before"]["active_proxy"], "upstream");
+    assert!(kept["after"]["active_proxy"].is_null());
+    assert_eq!(kept["after"]["routing_enabled"], true);
+    assert_eq!(std::fs::read(&harness.config_path)?, before);
+
+    // Preview may read firewall state. A denied probe cannot be presented as
+    // confirmed absence or mutate the selected configuration.
+    let refused = run(&["--dry-run", "--json"])?;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("Permission denied"));
+    assert_eq!(std::fs::read(&harness.config_path)?, before);
+    let denied = run(&[])?;
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("Permission denied"));
     assert!(!String::from_utf8_lossy(&denied.stdout).contains("deactivated"));
@@ -1899,7 +1929,15 @@ async fn deactivate_reports_permission_failure_and_accepts_confirmed_absence() -
             format!("#!/bin/sh\nprintf '%s\\n' '{message}' >&2\nexit 1\n"),
         )?;
     }
-    let absent = run()?;
+    let preview = run(&["-n", "--json"])?;
+    assert!(preview.status.success());
+    let preview: serde_json::Value = serde_json::from_slice(&preview.stdout)?;
+    assert_eq!(preview["would_save_config"], true);
+    assert_eq!(preview["firewall"]["name_source"], "configuration");
+    assert_eq!(preview["firewall"]["chain_present"], false);
+    assert_eq!(preview["after"]["routing_enabled"], false);
+    assert_eq!(std::fs::read(&harness.config_path)?, before);
+    let absent = run(&[])?;
     assert!(
         absent.status.success(),
         "{}",
