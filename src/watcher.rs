@@ -10,7 +10,9 @@ use anyhow::{Context, Result};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
@@ -20,9 +22,42 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Default debounce duration to coalesce rapid events.
 const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(500);
 
+// Parent subscriptions can see unrelated traffic in a busy directory. Bound
+// both queued memory and each poll; a dropped event requests a complete rescan.
+const MAX_PENDING_EVENTS: usize = 1024;
+
+/// A constant-size fallback for missed native notifications. Do not include
+/// access time: reading the configuration must not cause another reload.
+#[derive(Debug, PartialEq, Eq)]
+enum ConfigFileState {
+    Present {
+        device: u64,
+        inode: u64,
+        size: u64,
+        modified: (i64, i64),
+        changed: (i64, i64),
+    },
+    Unavailable(std::io::ErrorKind, Option<i32>),
+}
+
+impl ConfigFileState {
+    fn read(path: &Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(metadata) => Self::Present {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                size: metadata.len(),
+                modified: (metadata.mtime(), metadata.mtime_nsec()),
+                changed: (metadata.ctime(), metadata.ctime_nsec()),
+            },
+            Err(error) => Self::Unavailable(error.kind(), error.raw_os_error()),
+        }
+    }
+}
+
 /// Keep the requested filename visible even when it is a symlink. Atomic
 /// publication replaces the resolved file, while retargeting replaces the link.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct WatchPaths {
     requested: PathBuf,
     resolved: Option<PathBuf>,
@@ -96,17 +131,38 @@ impl WatchPaths {
     fn contains(&self, path: &Path) -> bool {
         path == self.requested || self.resolved.as_deref() == Some(path)
     }
+
+    fn is_relevant_event(&self, event: &Event) -> bool {
+        // Overflow/rescan notices can have neither a normal file-event kind
+        // nor any paths. notify requires consumers to distrust their old view.
+        if event.need_rescan() {
+            return true;
+        }
+        // A path-specific unclassified event can also represent a change.
+        // Access-only events (including our own config reads) stay ignored.
+        let is_relevant_kind = matches!(
+            event.kind,
+            EventKind::Any
+                | EventKind::Other
+                | EventKind::Modify(_)
+                | EventKind::Create(_)
+                | EventKind::Remove(_)
+        );
+        // Parent watches use canonical absolute paths. A basename match would
+        // also accept unrelated files in the second subscribed directory.
+        is_relevant_kind && event.paths.iter().any(|path| self.contains(path))
+    }
 }
 
 fn subscribe(
     paths: &WatchPaths,
     poll_interval: Duration,
-    tx: Sender<Result<Event, notify::Error>>,
+    tx: SyncSender<Result<Event, notify::Error>>,
+    overflowed: Arc<AtomicBool>,
 ) -> Result<RecommendedWatcher> {
+    let event_paths = paths.clone();
     let mut watcher = RecommendedWatcher::new(
-        move |res| {
-            let _ = tx.send(res);
-        },
+        move |event| enqueue_event(event, &event_paths, &tx, &overflowed),
         Config::default().with_poll_interval(poll_interval),
     )
     .context("Failed to create file watcher")?;
@@ -118,6 +174,28 @@ fn subscribe(
     Ok(watcher)
 }
 
+fn enqueue_event(
+    event: Result<Event, notify::Error>,
+    paths: &WatchPaths,
+    tx: &SyncSender<Result<Event, notify::Error>>,
+    overflowed: &AtomicBool,
+) {
+    // Reject unrelated parent-directory traffic before it consumes capacity.
+    // Otherwise busy sibling files could force perpetual overflow rescans and
+    // repeatedly cancel a daemon's pending configuration transition.
+    if event
+        .as_ref()
+        .is_ok_and(|event| !paths.is_relevant_event(event))
+    {
+        return;
+    }
+    if let Err(TrySendError::Full(_)) = tx.try_send(event) {
+        // Never block the native backend while the daemon is busy. A rescan
+        // observes the latest file regardless of which event was dropped.
+        overflowed.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Watches a configuration file for changes and provides a polling interface.
 ///
 /// The watcher internally debounces rapid file system events (e.g., multiple
@@ -127,15 +205,19 @@ pub struct ConfigWatcher {
     /// The underlying notify watcher (kept alive to maintain watch).
     watcher: RecommendedWatcher,
     /// Replacements share the same channel, including already queued events.
-    tx: Sender<Result<Event, notify::Error>>,
+    tx: SyncSender<Result<Event, notify::Error>>,
     /// Receiver for file system events.
     rx: Receiver<Result<Event, notify::Error>>,
+    overflowed: Arc<AtomicBool>,
     /// Path being watched.
     config_path: PathBuf,
     paths: WatchPaths,
+    file_state: ConfigFileState,
     poll_interval: Duration,
     /// Suppress repeated warnings while a missing/inaccessible directory recovers.
     last_watch_error: Option<String>,
+    /// Rebuild a failed backend even when the watched paths did not change.
+    rearm_required: bool,
     /// Duration to debounce rapid events.
     debounce: Duration,
     /// Timestamp of last change notification.
@@ -171,12 +253,16 @@ impl ConfigWatcher {
         poll_interval: Duration,
         debounce: Duration,
     ) -> Result<Self> {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(MAX_PENDING_EVENTS);
+        let overflowed = Arc::new(AtomicBool::new(false));
         let paths = WatchPaths::resolve(config_path, None)?;
+        // Observe before subscribing so an edit during subscription setup is
+        // still detected by the first poll even if no event was delivered.
+        let file_state = ConfigFileState::read(config_path);
         // Both filenames are replaced by common save operations. Parent
         // subscriptions survive those inode changes without following only
         // the symlink's original target for the daemon's entire lifetime.
-        let watcher = subscribe(&paths, poll_interval, tx.clone())?;
+        let watcher = subscribe(&paths, poll_interval, tx.clone(), overflowed.clone())?;
 
         info!(
             path = %config_path.display(),
@@ -187,10 +273,13 @@ impl ConfigWatcher {
             watcher,
             tx,
             rx,
+            overflowed,
             config_path: config_path.to_path_buf(),
             paths,
+            file_state,
             poll_interval,
             last_watch_error: None,
+            rearm_required: false,
             debounce,
             last_change: None,
             pending_relevant: false,
@@ -206,10 +295,10 @@ impl ConfigWatcher {
     /// # Returns
     /// `true` if the configuration file changed and should be reloaded.
     pub fn poll(&mut self) -> bool {
-        // Drain all pending events, accumulating relevance across polls. The
+        // Drain a bounded batch, accumulating relevance across polls. The
         // flag must live on `self`: draining before the debounce check means a
         // per-call local would silently drop events observed mid-window.
-        loop {
+        for _ in 0..MAX_PENDING_EVENTS {
             match self.rx.try_recv() {
                 Ok(Ok(event)) => {
                     if self.is_relevant_event(&event) {
@@ -222,14 +311,32 @@ impl ConfigWatcher {
                     }
                 }
                 Ok(Err(e)) => {
-                    warn!(error = %e, "File watcher error");
+                    warn!(error = %e, "File watcher error; requesting a rescan and rebuilding subscriptions");
+                    self.pending_relevant = true;
+                    self.rearm_required = true;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     warn!("File watcher channel disconnected");
+                    self.pending_relevant = true;
+                    self.rearm_required = true;
                     break;
                 }
             }
+        }
+
+        if self.overflowed.swap(false, Ordering::Relaxed) {
+            warn!("File watcher event queue overflowed; requesting a config rescan");
+            self.pending_relevant = true;
+        }
+
+        // Native delivery may be silent on some filesystems or after a lost
+        // event. A single metadata lookup catches replacement, in-place writes,
+        // removal and recovery without reading config bytes or parsing TOML.
+        let file_state = ConfigFileState::read(&self.config_path);
+        if file_state != self.file_state {
+            self.file_state = file_state;
+            self.pending_relevant = true;
         }
 
         // Resolution on each existing poll also detects directory-symlink
@@ -266,35 +373,44 @@ impl ConfigWatcher {
 
     /// Check if an event is relevant to our watched config file.
     fn is_relevant_event(&self, event: &Event) -> bool {
-        // Only care about modifications, creates, and renames
-        let is_relevant_kind = matches!(
-            event.kind,
-            EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
-        );
-
-        if !is_relevant_kind {
-            return false;
-        }
-
-        // Parent watches use canonical absolute paths. A basename match would
-        // also accept unrelated files in the second subscribed directory.
-        event.paths.iter().any(|path| self.paths.contains(path))
+        self.paths.is_relevant_event(event)
     }
 
     fn refresh_subscriptions(&mut self) -> Result<()> {
         let paths = WatchPaths::resolve(&self.config_path, Some(&self.paths))?;
-        if paths == self.paths && self.last_watch_error.is_none() {
+        if paths == self.paths && self.last_watch_error.is_none() && !self.rearm_required {
             return Ok(());
         }
-        // The edit which established this new target may have happened before
-        // its watch existed. The topology change itself must request a reload.
-        self.pending_relevant = true;
         // Fully subscribe before replacing anything. Failed setup drops only
         // the candidate; success drops all obsolete subscriptions at once, so
         // repeated retargeting never accumulates watches or receivers.
-        let watcher = subscribe(&paths, self.poll_interval, self.tx.clone())?;
+        let watcher = if self.rearm_required {
+            // A disconnected/failed event channel must not be reused. Pending
+            // relevance survives replacement and the validated loader reads
+            // the latest complete file after this subscription is established.
+            let (tx, rx) = mpsc::sync_channel(MAX_PENDING_EVENTS);
+            let overflowed = Arc::new(AtomicBool::new(false));
+            let watcher = subscribe(&paths, self.poll_interval, tx.clone(), overflowed.clone())?;
+            self.tx = tx;
+            self.rx = rx;
+            self.overflowed = overflowed;
+            watcher
+        } else {
+            subscribe(
+                &paths,
+                self.poll_interval,
+                self.tx.clone(),
+                self.overflowed.clone(),
+            )?
+        };
         self.watcher = watcher;
         self.paths = paths;
+        self.rearm_required = false;
+        // The edit which established this new target may have happened before
+        // its watch existed. Successful recovery requests a reload too. Failed
+        // retries must not cause a reload storm on an unchanged configuration;
+        // file metadata still detects edits while native delivery is broken.
+        self.pending_relevant = true;
         Ok(())
     }
 
@@ -351,10 +467,33 @@ impl ConfigWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::{DataChange, ModifyKind};
+    use notify::event::{AccessKind, DataChange, Flag, ModifyKind};
     use std::fs;
     use std::os::unix::fs::symlink;
     use tempfile::TempDir;
+
+    /// Read directly from notify so metadata fallback cannot hide a broken
+    /// backend in the native-delivery and backend-recovery controls.
+    fn native_change(watcher: &ConfigWatcher, operation: &str) -> Event {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "notify backend missed {operation} within 5s"
+            );
+            let event = watcher
+                .rx
+                .recv_timeout(remaining)
+                .unwrap_or_else(|error| panic!("notify backend missed {operation}: {error}"))
+                .unwrap_or_else(|error| {
+                    panic!("notify backend failed during {operation}: {error}")
+                });
+            if watcher.is_relevant_event(&event) {
+                return event;
+            }
+        }
+    }
 
     fn wait_for_change(watcher: &mut ConfigWatcher, operation: &str) {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -407,16 +546,236 @@ mod tests {
         assert!(!watcher.poll(), "no event yet");
 
         std::fs::write(&config_path, "a = 2\n").unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut fired = false;
-        while std::time::Instant::now() < deadline {
-            if watcher.poll() {
-                fired = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+        let event = native_change(&watcher, "an in-place configuration edit");
+        watcher.tx.try_send(Ok(event)).unwrap();
+        assert!(watcher.poll(), "native event must request a reload");
+    }
+
+    #[test]
+    fn pathless_rescan_retains_reload_inside_debounce_window() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let path = work.join("config.toml");
+        fs::write(&path, "active_proxy = 'first'\n")?;
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = ConfigWatcher::with_receiver(&path, Duration::from_millis(30), rx);
+        let rescan = || Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan));
+
+        tx.send(rescan())?;
+        assert!(watcher.poll(), "pathless rescan must not be filtered out");
+        tx.send(rescan())?;
+        assert!(!watcher.poll(), "a repeated rescan is debounced");
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            watcher.poll(),
+            "the deferred rescan must survive without new events"
+        );
+        assert!(
+            !watcher.poll(),
+            "an unchanged file must settle after the rescan"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn event_queue_overflow_requests_rescan_and_remains_bounded() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let path = work.join("config.toml");
+        fs::write(&path, "active_proxy = 'first'\n")?;
+        let mut watcher =
+            ConfigWatcher::with_options(&path, DEFAULT_POLL_INTERVAL, Duration::ZERO)?;
+        // Fill with relevant changes using the exact callback admission path.
+        // One extra event must be dropped without blocking or growing memory,
+        // while retaining the request to read the latest complete file.
+        for _ in 0..MAX_PENDING_EVENTS {
+            enqueue_event(
+                modify_event(&path),
+                &watcher.paths,
+                &watcher.tx,
+                &watcher.overflowed,
+            );
         }
-        assert!(fired, "notify backend delivered no events within 5s");
+        assert!(!watcher.overflowed.load(Ordering::Relaxed));
+        enqueue_event(
+            modify_event(&path),
+            &watcher.paths,
+            &watcher.tx,
+            &watcher.overflowed,
+        );
+        assert!(watcher.overflowed.load(Ordering::Relaxed));
+        assert!(watcher.poll());
+        assert!(!watcher.overflowed.load(Ordering::Relaxed));
+        assert!(matches!(watcher.rx.try_recv(), Err(TryRecvError::Empty)));
+        assert!(
+            !watcher.poll(),
+            "overflow is consumed once, not on every poll"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_event_admission_ignores_noisy_siblings_and_config_reads() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let path = work.join("config.toml");
+        fs::write(&path, "generation = 0\n")?;
+        let mut watcher =
+            ConfigWatcher::with_options(&path, DEFAULT_POLL_INTERVAL, Duration::ZERO)?;
+        for _ in 0..MAX_PENDING_EVENTS + 1 {
+            for event in [
+                modify_event(&work.join("runtime.json")),
+                Ok(Event::new(EventKind::Access(AccessKind::Read)).add_path(path.clone())),
+            ] {
+                enqueue_event(event, &watcher.paths, &watcher.tx, &watcher.overflowed);
+            }
+        }
+        assert!(matches!(watcher.rx.try_recv(), Err(TryRecvError::Empty)));
+        assert!(!watcher.overflowed.load(Ordering::Relaxed));
+        assert!(
+            !watcher.poll(),
+            "sibling writes/config reads must not cause reload storms"
+        );
+
+        enqueue_event(
+            Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)),
+            &watcher.paths,
+            &watcher.tx,
+            &watcher.overflowed,
+        );
+        assert!(
+            watcher.poll(),
+            "native rescan must survive prequeue filtering"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missed_events_detect_same_size_write_atomic_save_removal_and_recovery() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let path = work.join("config.toml");
+        fs::write(&path, "generation = 0\n")?;
+        let original_modified = fs::metadata(&path)?.modified()?;
+        // Keep the injected sender alive but send no events. Native events go
+        // to a discarded receiver, so only real filesystem observation can pass.
+        let (_tx, rx) = mpsc::channel();
+        let mut watcher = ConfigWatcher::with_receiver(&path, Duration::ZERO, rx);
+        assert!(!watcher.poll());
+        std::thread::sleep(Duration::from_millis(2));
+        fs::write(&path, "generation = 1\n")?;
+        fs::File::open(&path)?.set_modified(original_modified)?;
+        assert!(
+            watcher.poll(),
+            "ctime must detect a same-size, restored-mtime edit"
+        );
+        assert!(!watcher.poll());
+
+        let replacement = work.join("replacement.toml");
+        fs::write(&replacement, "generation = 2\n")?;
+        fs::File::open(&replacement)?.set_modified(original_modified)?;
+        fs::rename(&replacement, &path)?;
+        assert!(
+            watcher.poll(),
+            "replacement inode must trigger reload without an event"
+        );
+        assert!(!watcher.poll());
+
+        fs::rename(&path, work.join("retained-generation.toml"))?;
+        assert!(watcher.poll(), "a missing config must be observed once");
+        assert!(!watcher.poll());
+        fs::write(&path, "generation = 3\n")?;
+        assert!(
+            watcher.poll(),
+            "a repaired config must not wait for DNS refresh"
+        );
+        assert_eq!(fs::read_to_string(&path)?, "generation = 3\n");
+        assert!(
+            !watcher.poll(),
+            "reading config must not create a reload loop"
+        );
+        fs::write(work.join("state.json"), "unrelated = true\n")?;
+        assert!(
+            !watcher.poll(),
+            "sibling metadata must not count as a config change"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn backend_error_requests_rescan_and_restores_native_delivery() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let path = work.join("config.toml");
+        fs::write(&path, "generation = 0\n")?;
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = ConfigWatcher::with_receiver(&path, Duration::ZERO, rx);
+        tx.send(Err(notify::Error::generic("controlled backend failure")))?;
+        assert!(
+            watcher.poll(),
+            "backend failure must invalidate the cached view"
+        );
+        assert!(!watcher.rearm_required);
+        assert!(!watcher.poll(), "a recovered backend must settle");
+
+        fs::write(&path, "generation = 1\n")?;
+        let event = native_change(&watcher, "an edit after backend reconstruction");
+        watcher.tx.try_send(Ok(event))?;
+        assert!(watcher.poll());
+        Ok(())
+    }
+
+    #[test]
+    fn backend_rearm_retries_after_missing_parent_without_reload_storm() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let directory = work.join("watched");
+        fs::create_dir(&directory)?;
+        let path = directory.join("config.toml");
+        fs::write(&path, "generation = 0\n")?;
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = ConfigWatcher::with_receiver(&path, Duration::ZERO, rx);
+        fs::rename(&directory, work.join("retired"))?;
+        tx.send(Err(notify::Error::generic("controlled backend failure")))?;
+        assert!(watcher.poll());
+        assert!(watcher.rearm_required, "failed rearm must remain pending");
+        assert!(watcher.last_watch_error.is_some());
+        assert!(
+            !watcher.poll(),
+            "unchanged missing parent must not trigger repeated reloads"
+        );
+
+        fs::create_dir(&directory)?;
+        fs::write(&path, "generation = 1\n")?;
+        assert!(
+            watcher.poll(),
+            "recovery must notice a new directory without its event"
+        );
+        assert!(!watcher.rearm_required);
+        assert!(watcher.last_watch_error.is_none());
+        assert!(!watcher.poll());
+        fs::write(&path, "generation = 2\n")?;
+        let event = native_change(&watcher, "an edit after parent recovery");
+        watcher.tx.try_send(Ok(event))?;
+        assert!(watcher.poll());
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_event_backlog_cannot_starve_missed_config_edit() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let path = work.join("config.toml");
+        fs::write(&path, "generation = 0\n")?;
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = ConfigWatcher::with_receiver(&path, Duration::ZERO, rx);
+        for _ in 0..MAX_PENDING_EVENTS + 1 {
+            tx.send(modify_event(&work.join("unrelated.log")))?;
+        }
+        fs::write(&path, "generation = 10\n")?;
+        assert!(
+            watcher.poll(),
+            "metadata fallback must run before the queue is empty"
+        );
+        assert!(
+            watcher.rx.try_recv().is_ok(),
+            "poll must leave excess queued work for later"
+        );
+        assert!(!watcher.poll());
+        Ok(())
     }
 
     #[test]
