@@ -65,6 +65,8 @@ pub enum MockBehavior {
     /// Establish the tunnel (200) and then echo every tunneled byte back to
     /// the client, so a caller can prove end-to-end byte-exact relay.
     TunnelEcho,
+    /// Delay successful CONNECT responses before echoing the tunneled bytes.
+    DelayedTunnelEcho { latency_ms: u64 },
     /// Only establish/echo when the received Basic token matches the fixture.
     /// Stored request logs redact this header so failures cannot print credentials.
     AuthenticatedTunnelEcho { token: String },
@@ -250,7 +252,9 @@ impl MockProxy {
             && is_connect
             && matches!(
                 &behavior,
-                MockBehavior::TunnelEcho | MockBehavior::AuthenticatedTunnelEcho { .. }
+                MockBehavior::TunnelEcho
+                    | MockBehavior::DelayedTunnelEcho { .. }
+                    | MockBehavior::AuthenticatedTunnelEcho { .. }
             );
         let response = if authorized {
             Self::determine_response(&behavior, &success_count)
@@ -316,7 +320,8 @@ impl MockProxy {
     /// Determine response based on configured behavior
     fn determine_response(behavior: &MockBehavior, success_count: &AtomicU32) -> MockResponse {
         match behavior {
-            MockBehavior::Healthy { latency_ms } => MockResponse::Success {
+            MockBehavior::Healthy { latency_ms }
+            | MockBehavior::DelayedTunnelEcho { latency_ms } => MockResponse::Success {
                 latency_ms: *latency_ms,
             },
             MockBehavior::Failing { error } => MockResponse::Error(error.clone()),

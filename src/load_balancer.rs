@@ -10,7 +10,7 @@
 //!
 //! - **Single**: Use highest-priority healthy proxy (traditional failover model)
 //! - **RoundRobin**: Cycle through healthy proxies sequentially
-//! - **LeastLatency**: Prefer proxy with lowest average latency
+//! - **LeastLatency**: Prefer proxy with lowest recent latency estimate
 //! - **Weighted**: Distribute based on configured proxy weights
 
 use crate::config::{LoadBalanceStrategy, ProxyConfig};
@@ -239,6 +239,7 @@ impl LoadBalancer {
 
     /// Select proxy with lowest latency (LeastLatency strategy).
     ///
+    /// Compare recent live estimates rather than cumulative reporting averages.
     /// Prefer finite nonnegative samples; ties follow configuration order.
     /// Before samples exist, use the first eligible proxy in that same order.
     async fn select_least_latency(
@@ -796,6 +797,77 @@ mod tests {
                 .await
                 .as_deref(),
             Some("b")
+        );
+    }
+
+    #[tokio::test]
+    async fn least_latency_tracks_slowdown_and_recovery_after_long_fast_history() {
+        let balancer = LoadBalancer::new();
+        let proxies = [
+            make_proxy("latency-changing", None, 100),
+            make_proxy("latency-steady", None, 100),
+        ];
+        let state = StateStore::new_for_testing();
+        for _ in 0..1000 {
+            state.record_ping("latency-changing", 10.0).await;
+        }
+        state
+            .record_health_check("latency-steady", true, Some(100.0), None, 1)
+            .await;
+        let admitted = state.routing_snapshot().await;
+        assert_eq!(
+            balancer
+                .select_proxy(LoadBalanceStrategy::LeastLatency, &proxies, &state, None)
+                .await
+                .as_deref(),
+            Some("latency-changing")
+        );
+
+        for _ in 0..8 {
+            state
+                .record_health_check("latency-changing", true, Some(1000.0), None, 1)
+                .await;
+        }
+        let history = state.get_all_stats().await;
+        assert!(history["latency-changing"].ping_avg_ms < history["latency-steady"].ping_avg_ms);
+        assert_eq!(
+            balancer
+                .select_proxy(LoadBalanceStrategy::LeastLatency, &proxies, &state, None)
+                .await
+                .as_deref(),
+            Some("latency-steady"),
+            "old fast samples must not keep new connections on a now-slow proxy"
+        );
+        assert_eq!(
+            balancer
+                .select_proxy(LoadBalanceStrategy::LeastLatency, &proxies, &admitted, None)
+                .await
+                .as_deref(),
+            Some("latency-changing"),
+            "an admitted connection retains its observation generation"
+        );
+
+        for _ in 0..8 {
+            state.record_ping("latency-changing", 10.0).await;
+        }
+        assert_eq!(
+            balancer
+                .select_fallback_proxy(LoadBalanceStrategy::LeastLatency, &proxies, &state)
+                .await
+                .as_deref(),
+            Some("latency-changing"),
+            "recovery updates fallback selection as well as primary selection"
+        );
+        state
+            .invalidate_observations(&["latency-changing".into()])
+            .await;
+        assert_eq!(
+            balancer
+                .select_proxy(LoadBalanceStrategy::LeastLatency, &proxies, &state, None)
+                .await
+                .as_deref(),
+            Some("latency-steady"),
+            "a replacement endpoint cannot inherit its predecessor's latency"
         );
     }
 

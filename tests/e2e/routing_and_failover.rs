@@ -2026,6 +2026,91 @@ async fn daemon_load_balancing_routes_without_samples_and_with_boundary_weights(
     Ok(())
 }
 
+/// Recent health measurements must steer actual tunnels after an upstream
+/// slows down, even while its cumulative latency average remains the lowest.
+#[tokio::test]
+async fn least_latency_routing_adapts_to_slowdown_and_recovery() -> Result<()> {
+    require_non_root();
+    let alpha = MockProxy::new(0, MockBehavior::DelayedTunnelEcho { latency_ms: 10 }).await?;
+    let beta = MockProxy::new(0, MockBehavior::DelayedTunnelEcho { latency_ms: 120 }).await?;
+    let port = free_listen_port();
+    let home = activation_config("alpha", alpha.port, beta.port, port)?;
+    let path = runtime_config_path(&home);
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
+    let settings = config["settings"]
+        .as_table_mut()
+        .context("settings table")?;
+    settings.insert("load_balance_strategy".into(), "least_latency".into());
+    settings.insert("health_check_enabled".into(), true.into());
+    settings.insert("health_check_interval_secs".into(), 1.into());
+    settings.insert("health_check_timeout_ms".into(), 2000.into());
+    settings.insert(
+        "health_check_target".into(),
+        format!("CONNECT {PROBE_TARGET}").into(),
+    );
+    settings.insert("auto_failover".into(), false.into());
+    settings.insert("auto_failback".into(), false.into());
+    settings.insert("connect_max_retries".into(), 0.into());
+    std::fs::write(path, toml::to_string(&config)?)?;
+    let mut daemon = spawn_runtime_daemon(&home)?;
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+
+    // Warm a real history through successful CONNECT health probes. Native
+    // TCP ping is disabled by the seam, so all samples describe usable tunnels.
+    let warm = wait_runtime(&home, &mut daemon, |status| {
+        ["alpha", "beta"].iter().all(|id| {
+            let stats = &status["daemon"]["snapshot"]["proxy_health"][id];
+            stats["ping_samples"]
+                .as_u64()
+                .is_some_and(|count| count >= 8)
+                && stats["health_status"] == "healthy"
+        })
+    })
+    .await?;
+    let warm_samples = warm["daemon"]["snapshot"]["proxy_health"]["alpha"]["ping_samples"]
+        .as_u64()
+        .context("warm alpha samples")?;
+    assert_runtime_tunnels(address, &alpha, &beta).await?;
+
+    alpha.set_behavior(MockBehavior::DelayedTunnelEcho { latency_ms: 250 });
+    let slowed = wait_runtime(&home, &mut daemon, |status| {
+        status["daemon"]["snapshot"]["proxy_health"]["alpha"]["ping_samples"]
+            .as_u64()
+            .is_some_and(|count| count >= warm_samples + 4)
+    })
+    .await?;
+    let health = &slowed["daemon"]["snapshot"]["proxy_health"];
+    let alpha_average = health["alpha"]["ping_avg_ms"]
+        .as_f64()
+        .context("alpha average")?;
+    let beta_average = health["beta"]["ping_avg_ms"]
+        .as_f64()
+        .context("beta average")?;
+    assert!(
+        alpha_average < beta_average,
+        "control requires the old cumulative selector to still prefer alpha: {health}"
+    );
+    assert_eq!(health["alpha"]["health_status"], "healthy");
+    assert_eq!(health["beta"]["health_status"], "healthy");
+    // Neither exclusion nor failover can explain this change: both endpoints
+    // remain healthy, and their real request logs identify the relay recipient.
+    assert_runtime_tunnels(address, &beta, &alpha).await?;
+
+    let slow_samples = health["alpha"]["ping_samples"]
+        .as_u64()
+        .context("slow alpha samples")?;
+    alpha.set_behavior(MockBehavior::DelayedTunnelEcho { latency_ms: 10 });
+    wait_runtime(&home, &mut daemon, |status| {
+        status["daemon"]["snapshot"]["proxy_health"]["alpha"]["ping_samples"]
+            .as_u64()
+            .is_some_and(|count| count >= slow_samples + 6)
+    })
+    .await?;
+    assert_runtime_tunnels(address, &alpha, &beta).await?;
+    assert!(graceful_shutdown(&mut daemon.0)?.success());
+    Ok(())
+}
+
 /// T2: the activated primary fails CONNECTs (and therefore health probes)
 /// from startup. Within the bounded window the daemon must:
 ///   1. still route some client attempts to the primary BEFORE exclusion

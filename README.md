@@ -674,6 +674,14 @@ If all eligible weights are zero, the first eligible proxy remains the fallback.
 Unhealthy proxies are excluded from normal selection; `least_latency` uses the
 first eligible proxy until usable latency samples exist.
 
+Least-latency routing compares recent measurements using an exponentially
+weighted average: each successful ping or health measurement contributes 25%
+of the next estimate. This lets routing respond to slowdown and recovery
+without old samples dominating after a long uptime. The cumulative ping average
+and sample count shown in statistics remain historical totals. Recent estimates
+belong to the current daemon and endpoint configuration; restarting or replacing
+an endpoint clears them. Invalid latency measurements are ignored.
+
 ### Connection recovery
 
 With `settings.auto_failover = true`, a selected upstream that fails before

@@ -668,7 +668,10 @@ fn process_owns_listener(pid: u32, port: u16) -> Result<bool> {
         }))
 }
 
-fn add_ping_sample(stats: &mut ProxyStats, ms: f64, at: DateTime<Utc>) {
+fn add_ping_sample(stats: &mut ProxyStats, ms: f64, at: DateTime<Utc>) -> bool {
+    if !ms.is_finite() || ms < 0.0 {
+        return false;
+    }
     let count = stats.ping_samples.saturating_add(1);
     stats.ping_avg_ms = Some(
         stats
@@ -677,6 +680,30 @@ fn add_ping_sample(stats: &mut ProxyStats, ms: f64, at: DateTime<Utc>) {
     );
     stats.ping_samples = count;
     stats.last_ping_at = Some(at);
+    true
+}
+
+/// Historical averages remain useful for reporting, but must not make routing
+/// unresponsive after a long uptime. Keep the recent estimator in the same
+/// immutable observation generation as endpoint health, never in disk state.
+#[derive(Clone, Default)]
+struct LiveProxyStats {
+    stats: ProxyStats,
+    latency_ewma_ms: Option<f64>,
+}
+
+impl LiveProxyStats {
+    fn record_ping(&mut self, ms: f64, at: DateTime<Utc>) {
+        if add_ping_sample(&mut self.stats, ms, at) {
+            // Each valid observation contributes one quarter of the estimate.
+            // Eight new samples therefore account for about 90% of its value,
+            // irrespective of how many measurements preceded them.
+            self.latency_ewma_ms = Some(
+                self.latency_ewma_ms
+                    .map_or(ms, |recent| recent + (ms - recent) * 0.25),
+            );
+        }
+    }
 }
 
 #[derive(Default)]
@@ -712,7 +739,7 @@ pub struct StateStore {
     traffic: Arc<parking_lot::Mutex<HashMap<String, TrafficRecorder>>>,
     // Routing observations belong to this daemon/configuration, rather than
     // to persisted historical counters that a flush can merge back in.
-    live: Arc<RwLock<Arc<HashMap<String, ProxyStats>>>>,
+    live: Arc<RwLock<Arc<HashMap<String, LiveProxyStats>>>>,
     persisted: Arc<tokio::sync::Mutex<State>>,
     flush_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<Result<()>>>>>,
     path: PathBuf,
@@ -788,13 +815,10 @@ impl StateStore {
     pub async fn record_ping(&self, proxy_id: &str, ms: f64) {
         let now = Utc::now();
         let mut live = self.live.write().await;
-        add_ping_sample(
-            Arc::make_mut(&mut live)
-                .entry(proxy_id.to_string())
-                .or_default(),
-            ms,
-            now,
-        );
+        Arc::make_mut(&mut live)
+            .entry(proxy_id.to_string())
+            .or_default()
+            .record_ping(ms, now);
         let mut state = self.inner.write().await;
         let stats = state.proxies.entry(proxy_id.to_string()).or_default();
         add_ping_sample(stats, ms, now);
@@ -812,9 +836,10 @@ impl StateStore {
     ) {
         let now = Utc::now();
         let mut live = self.live.write().await;
-        let stats = Arc::make_mut(&mut live)
+        let observation = Arc::make_mut(&mut live)
             .entry(proxy_id.to_string())
             .or_default();
+        let stats = &mut observation.stats;
 
         stats.last_health_check = Some(now);
 
@@ -823,11 +848,6 @@ impl StateStore {
             stats.last_healthy = Some(now);
             stats.last_failure_reason = None;
             stats.health_status = HealthStatus::Healthy;
-
-            // Also record ping if latency was measured
-            if let Some(ms) = latency_ms {
-                add_ping_sample(stats, ms, now);
-            }
         } else {
             stats.consecutive_failures = stats.consecutive_failures.saturating_add(1);
             stats.last_failure_reason = failure_reason;
@@ -836,6 +856,14 @@ impl StateStore {
                 stats.health_status = HealthStatus::Unhealthy;
             }
         }
+        // Both health checks and ordinary pings contribute current latency;
+        // failed checks still publish health without inventing a measurement.
+        if success {
+            if let Some(ms) = latency_ms {
+                observation.record_ping(ms, now);
+            }
+        }
+        let stats = &observation.stats;
         let mut state = self.inner.write().await;
         let history = state.proxies.entry(proxy_id.to_string()).or_default();
         history.last_health_check = stats.last_health_check;
@@ -858,7 +886,7 @@ impl StateStore {
         let state = self.live.read().await;
         state
             .get(proxy_id)
-            .map(|s| s.health_status)
+            .map(|s| s.stats.health_status)
             .unwrap_or(HealthStatus::Unknown)
     }
 
@@ -867,8 +895,9 @@ impl StateStore {
     /// active proxy, but that tolerance must not qualify it for failback.
     pub async fn latest_health_check_succeeded(&self, proxy_id: &str) -> bool {
         let state = self.live.read().await;
-        state.get(proxy_id).is_some_and(|stats| {
-            stats.health_status == HealthStatus::Healthy && stats.consecutive_failures == 0
+        state.get(proxy_id).is_some_and(|observation| {
+            observation.stats.health_status == HealthStatus::Healthy
+                && observation.stats.consecutive_failures == 0
         })
     }
 
@@ -878,7 +907,7 @@ impl StateStore {
         let state = self.live.read().await;
         state
             .iter()
-            .filter(|(_, stats)| stats.health_status == HealthStatus::Healthy)
+            .filter(|(_, stats)| stats.stats.health_status == HealthStatus::Healthy)
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -891,11 +920,12 @@ impl StateStore {
         state.proxies.clone()
     }
 
-    /// Get the average latency for a proxy (used by LeastLatency load balancing)
+    /// Get the recent latency estimate used by LeastLatency load balancing.
+    /// Historical ping averages remain available through get_all_stats().
     #[allow(dead_code)]
     pub async fn get_latency(&self, proxy_id: &str) -> Option<f64> {
         let state = self.live.read().await;
-        state.get(proxy_id).and_then(|s| s.ping_avg_ms)
+        state.get(proxy_id).and_then(|s| s.latency_ewma_ms)
     }
 
     /// Get the proxy ID that was most recently healthy (used by UseLast degradation policy)
@@ -903,7 +933,7 @@ impl StateStore {
         let state = self.live.read().await;
         state
             .iter()
-            .filter_map(|(id, stats)| stats.last_healthy.map(|ts| (id.clone(), ts)))
+            .filter_map(|(id, stats)| stats.stats.last_healthy.map(|ts| (id.clone(), ts)))
             .max_by_key(|(_, ts)| *ts)
             .map(|(id, _)| id)
     }
@@ -1154,7 +1184,7 @@ impl RuntimeState {
             .proxies
             .iter()
             .filter_map(|proxy| {
-                let stats = observations.get(&proxy.id)?;
+                let stats = &observations.get(&proxy.id)?.stats;
                 Some((
                     proxy.id.clone(),
                     ProxyStats {
@@ -2096,6 +2126,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recent_latency_adapts_without_replacing_historical_ping_statistics() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let path = work.join("state.json");
+        let store = store_at(path.clone())?;
+        for _ in 0..1000 {
+            store.record_ping("changing", 10.0).await;
+        }
+        let admitted = store.routing_snapshot().await;
+
+        for _ in 0..8 {
+            store
+                .record_health_check("changing", true, Some(1000.0), None, 1)
+                .await;
+        }
+        assert!(store.get_latency("changing").await.unwrap() > 900.0);
+        assert_eq!(admitted.get_latency("changing").await, Some(10.0));
+        let history = &store.get_all_stats().await["changing"];
+        assert_eq!(history.ping_samples, 1008);
+        assert!((history.ping_avg_ms.unwrap() - 18_000.0 / 1008.0).abs() < 1e-9);
+
+        for _ in 0..8 {
+            store.record_ping("changing", 10.0).await;
+        }
+        assert!(store.get_latency("changing").await.unwrap() < 100.0);
+        store.flush().await?;
+        let reopened = store_at(path)?;
+        assert_eq!(reopened.get_latency("changing").await, None);
+        let persisted = &reopened.get_all_stats().await["changing"];
+        assert_eq!(persisted.ping_samples, 1016);
+        assert!((persisted.ping_avg_ms.unwrap() - 18_080.0 / 1016.0).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_latency_samples_do_not_poison_routing_or_historical_averages() {
+        let store = StateStore::new_for_testing();
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            store.record_ping("invalid", invalid).await;
+            store
+                .record_health_check("invalid", true, Some(invalid), None, 1)
+                .await;
+        }
+        assert_eq!(store.get_latency("invalid").await, None);
+        let history = &store.get_all_stats().await["invalid"];
+        assert_eq!(history.ping_samples, 0);
+        assert_eq!(history.ping_avg_ms, None);
+        assert_eq!(history.last_ping_at, None);
+
+        store.record_ping("invalid", 20.0).await;
+        let last_ping = store.get_all_stats().await["invalid"].last_ping_at;
+        store.record_ping("invalid", f64::NAN).await;
+        store
+            .record_health_check("invalid", true, Some(-5.0), None, 1)
+            .await;
+        assert_eq!(store.get_latency("invalid").await, Some(20.0));
+        let history = &store.get_all_stats().await["invalid"];
+        assert_eq!(history.ping_avg_ms, Some(20.0));
+        assert_eq!(history.ping_samples, 1);
+        assert_eq!(history.last_ping_at, last_ping);
+        assert_eq!(history.health_status, HealthStatus::Healthy);
+
+        store.record_ping("bounds", f64::MAX).await;
+        store.record_ping("bounds", 0.0).await;
+        let estimate = store.get_latency("bounds").await.unwrap();
+        assert!(estimate.is_finite() && estimate > 0.0 && estimate < f64::MAX);
+        store.record_ping("zero", 0.0).await;
+        assert_eq!(store.get_latency("zero").await, Some(0.0));
+    }
+
+    #[tokio::test]
     async fn invalidated_observations_stay_invalid_after_flush_and_old_snapshot_is_frozen(
     ) -> Result<()> {
         let work = tempfile::tempdir()?.keep();
@@ -2107,7 +2207,7 @@ mod tests {
             .await;
         store.record_ping("endpoint", 200.0).await;
         let snapshot = store.routing_snapshot().await;
-        assert_eq!(store.get_latency("endpoint").await, Some(150.0));
+        assert_eq!(store.get_latency("endpoint").await, Some(125.0));
         store.invalidate_observations(&["endpoint".into()]).await;
         store.flush().await?;
         assert_eq!(
@@ -2120,7 +2220,7 @@ mod tests {
             snapshot.get_health_status("endpoint").await,
             HealthStatus::Healthy
         );
-        assert_eq!(snapshot.get_latency("endpoint").await, Some(150.0));
+        assert_eq!(snapshot.get_latency("endpoint").await, Some(125.0));
         let history = store.get_all_stats().await;
         assert_eq!(
             (
@@ -2131,6 +2231,7 @@ mod tests {
         );
         assert!(history["endpoint"].activated_at.is_some());
         assert_eq!(history["endpoint"].ping_samples, 2);
+        assert_eq!(history["endpoint"].ping_avg_ms, Some(150.0));
         store.record_ping("endpoint", 5.0).await;
         assert_eq!(store.get_latency("endpoint").await, Some(5.0));
         store
