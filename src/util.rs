@@ -324,8 +324,9 @@ pub fn install_completions(
 
     // Publish the entire script atomically so another shell cannot source a
     // partially written file. Retain existing permissions and managed symlinks.
-    let _mutation = PersistenceLock::acquire(&path)?;
-    atomic_write(&path, script.as_bytes())
+    let mutation = PersistenceLock::acquire(&path)?;
+    mutation
+        .write(script.as_bytes())
         .with_context(|| format!("Failed to write completions to {}", path.display()))?;
 
     Ok(InstallResult {
@@ -718,6 +719,7 @@ impl From<bool> for DryRun {
 /// Config and state mutations sharing a directory serialize together.
 pub struct PersistenceLock {
     _directory: std::fs::File,
+    path: PathBuf,
 }
 
 impl PersistenceLock {
@@ -727,10 +729,31 @@ impl PersistenceLock {
         std::fs::create_dir_all(parent).with_context(|| {
             format!("Failed creating persistence directory {}", parent.display())
         })?;
-        Self::acquire_directory(parent)
+        // Capture both final-file and directory aliases before taking the lock.
+        // Every read and publication in this transaction must use this target;
+        // re-resolving the requested alias could write under a different lock.
+        let parent =
+            std::fs::canonicalize(parent).context("Failed resolving persistence directory")?;
+        let filename = path
+            .file_name()
+            .context("Persistence path must name a file")?;
+        let path = parent.join(filename);
+        let directory = Self::acquire_directory(&parent)?;
+        Ok(Self {
+            _directory: directory,
+            path,
+        })
     }
 
-    fn acquire_directory(parent: &Path) -> Result<Self> {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn write(&self, content: &[u8]) -> Result<()> {
+        atomic_write_resolved(&self.path, content)
+    }
+
+    fn acquire_directory(parent: &Path) -> Result<std::fs::File> {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
         let directory = std::fs::OpenOptions::new()
@@ -745,9 +768,7 @@ impl PersistenceLock {
             // SAFETY: the descriptor belongs to a live directory File. flock
             // borrows no memory; close releases the lock, including after SIGKILL.
             if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(Self {
-                    _directory: directory,
-                });
+                return Ok(directory);
             }
             let error = std::io::Error::last_os_error();
             if error.kind() != std::io::ErrorKind::WouldBlock {
@@ -787,23 +808,28 @@ pub(crate) fn unique_sibling(path: &Path, kind: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Caller holds PersistenceLock through the latest read, mutation and publish.
-/// Rename is the commit point; an error before it leaves the old file intact.
+/// Publish a file protected by a separate process-lifetime ownership lock.
+/// Persistence transactions use PersistenceLock::write to retain their target.
 pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
+    atomic_write_resolved(&publication_path(path)?, content)
+}
+
+/// Rename is the commit point; an error before it leaves the old file intact.
+/// The caller has already resolved and locked the publication target.
+pub(crate) fn atomic_write_resolved(path: &Path, content: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let path = publication_path(path)?;
-    let parent = nonempty_parent(&path);
+    let parent = nonempty_parent(path);
     std::fs::create_dir_all(parent)?;
-    let previous = match std::fs::metadata(&path) {
+    let previous = match std::fs::metadata(path) {
         Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).context("Failed inspecting previous persisted file"),
     };
     let mut staging = None;
     for _ in 0..128 {
-        let temp = unique_sibling(&path, "tmp");
+        let temp = unique_sibling(path, "tmp");
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -852,7 +878,7 @@ pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
     }
     file.sync_all()
         .context("Failed syncing staged persistence data")?;
-    std::fs::rename(&temp, &path).context("Failed committing persistence publication")?;
+    std::fs::rename(&temp, path).context("Failed committing persistence publication")?;
     // Returning an error after the rename would make a delta writer apply its
     // already committed counters twice on retry. Report durability separately.
     if let Err(error) = std::fs::File::open(parent).and_then(|directory| directory.sync_all()) {
@@ -1480,8 +1506,8 @@ mod tests {
         symlink(&path, &alias)?;
         let before = path.metadata()?;
 
-        let _transaction = PersistenceLock::acquire(&alias)?;
-        atomic_write(&alias, b"complete replacement configuration")?;
+        let transaction = PersistenceLock::acquire(&alias)?;
+        transaction.write(b"complete replacement configuration")?;
 
         let after = path.metadata()?;
         assert_eq!(std::fs::read(&path)?, b"complete replacement configuration");
@@ -1503,8 +1529,8 @@ mod tests {
 
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("state.json");
-        let _transaction = PersistenceLock::acquire(&path)?;
-        atomic_write(&path, b"private persisted state")?;
+        let transaction = PersistenceLock::acquire(&path)?;
+        transaction.write(b"private persisted state")?;
 
         let metadata = path.metadata()?;
         assert_eq!(metadata.permissions().mode() & 0o7777, 0o600);

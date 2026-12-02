@@ -1246,8 +1246,11 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn load() -> Result<Self> {
-        let path = config_path()?;
-        let content = match read_config_text(&path) {
+        Self::load_from(&config_path()?)
+    }
+
+    pub fn load_from(path: &std::path::Path) -> Result<Self> {
+        let content = match read_config_text(path) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default())
@@ -1257,15 +1260,15 @@ impl AppConfig {
                     .with_context(|| format!("Failed reading config {}", path.display()))
             }
         };
-        let config = parse_config_text(&content, &path)?;
+        let config = parse_config_text(&content, path)?;
         Ok(config)
     }
 
-    pub fn save(&self) -> Result<()> {
-        let path = config_path()?;
+    pub fn save(&self, transaction: &crate::util::PersistenceLock) -> Result<()> {
         let content = toml::to_string_pretty(self)?;
-        crate::util::atomic_write(&path, content.as_bytes())
-            .with_context(|| format!("Failed writing config {}", path.display()))?;
+        transaction
+            .write(content.as_bytes())
+            .with_context(|| format!("Failed writing config {}", transaction.path().display()))?;
         Ok(())
     }
 }
@@ -1287,10 +1290,11 @@ pub fn default_config_template() -> Result<String> {
     Ok(insert_metrics_comments(&base))
 }
 
-pub fn write_config_template(path: &std::path::Path) -> Result<()> {
+pub fn write_config_template(transaction: &crate::util::PersistenceLock) -> Result<()> {
     let content = default_config_template()?;
-    crate::util::atomic_write(path, content.as_bytes())
-        .with_context(|| format!("Failed writing config {}", path.display()))?;
+    transaction
+        .write(content.as_bytes())
+        .with_context(|| format!("Failed writing config {}", transaction.path().display()))?;
     Ok(())
 }
 
@@ -2042,6 +2046,74 @@ fn diff_settings(old: &Settings, new: &Settings, diff: &mut ConfigDiff) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn config_transaction_keeps_original_target_when_symlink_is_retargeted() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        for directory_alias in [false, true] {
+            let work = tempfile::tempdir()?.keep();
+            let first_dir = work.join("first");
+            let second_dir = work.join("second");
+            fs::create_dir_all(&first_dir)?;
+            fs::create_dir_all(&second_dir)?;
+            let first_path = first_dir.join("config.toml");
+            let second_path = second_dir.join("config.toml");
+            let first = AppConfig {
+                targets: vec![TargetSpec::Simple("first.invalid".into())],
+                ..AppConfig::default()
+            };
+            let second = AppConfig {
+                targets: vec![TargetSpec::Simple("second.invalid".into())],
+                ..AppConfig::default()
+            };
+            fs::write(&first_path, toml::to_string(&first)?)?;
+            fs::write(&second_path, toml::to_string(&second)?)?;
+            let alias = work.join("current");
+            let next = work.join("next");
+            let (first_target, second_target) = if directory_alias {
+                (&first_dir, &second_dir)
+            } else {
+                (&first_path, &second_path)
+            };
+            symlink(first_target, &alias)?;
+            let requested = if directory_alias {
+                alias.join("config.toml")
+            } else {
+                alias.clone()
+            };
+
+            let transaction = crate::util::PersistenceLock::acquire(&requested)?;
+            let mut captured = AppConfig::load_from(transaction.path())?;
+            // A deployment retargets the alias while the old transaction is
+            // still live. An independent writer then commits to the new file.
+            symlink(second_target, &next)?;
+            fs::rename(&next, &alias)?;
+            let second_transaction = crate::util::PersistenceLock::acquire(&requested)?;
+            let mut latest = AppConfig::load_from(second_transaction.path())?;
+            latest.settings.routing_enabled = false;
+            latest.save(&second_transaction)?;
+            drop(second_transaction);
+
+            captured
+                .targets
+                .push(TargetSpec::Simple("captured.invalid".into()));
+            captured.save(&transaction)?;
+            drop(transaction);
+
+            let first = AppConfig::load_from(&first_path)?;
+            let second = AppConfig::load_from(&second_path)?;
+            assert_eq!(first.targets.len(), 2);
+            assert_eq!(first.targets[0].domain(), "first.invalid");
+            assert_eq!(first.targets[1].domain(), "captured.invalid");
+            assert_eq!(second.targets.len(), 1);
+            assert_eq!(second.targets[0].domain(), "second.invalid");
+            assert!(!second.settings.routing_enabled);
+            assert!(!AppConfig::load_from(&requested)?.settings.routing_enabled);
+            assert!(fs::symlink_metadata(&alias)?.file_type().is_symlink());
+        }
+        Ok(())
+    }
 
     #[test]
     fn config_reader_follows_regular_symlinks_and_atomic_replacements() -> Result<()> {

@@ -579,11 +579,11 @@ async fn async_main() -> Result<()> {
 
 fn init_config(force: bool, output: &OutputDispatcher) -> Result<()> {
     let config_path = config::config_path()?;
-    let _mutation = util::PersistenceLock::acquire(&config_path)?;
+    let mutation = util::PersistenceLock::acquire(&config_path)?;
     let state_path = state::state_path()?;
 
-    // Check if config already exists
-    let already_exists = config_path.exists() && !force;
+    // Check the same captured target that the transaction will publish.
+    let already_exists = mutation.path().exists() && !force;
 
     if already_exists {
         // Config exists and --force not used
@@ -615,7 +615,7 @@ fn init_config(force: bool, output: &OutputDispatcher) -> Result<()> {
     }
 
     // Create the config
-    config::write_config_template(&config_path)?;
+    config::write_config_template(&mutation)?;
 
     if output.mode().is_json() {
         output.print_json(&serde_json::json!({
@@ -649,12 +649,14 @@ fn init_config(force: bool, output: &OutputDispatcher) -> Result<()> {
 }
 
 fn proxy_cmd(cmd: ProxyCmd, output: &OutputDispatcher) -> Result<()> {
-    let _mutation = if matches!(&cmd, ProxyCmd::List(_)) {
+    let path = config::config_path()?;
+    let mutation = if matches!(&cmd, ProxyCmd::List(_)) {
         None
     } else {
-        Some(util::PersistenceLock::acquire(&config::config_path()?)?)
+        Some(util::PersistenceLock::acquire(&path)?)
     };
-    let mut config = AppConfig::load()?;
+    let read_path = mutation.as_ref().map_or(path.as_path(), |lock| lock.path());
+    let mut config = AppConfig::load_from(read_path)?;
     match cmd {
         ProxyCmd::Add {
             id,
@@ -684,7 +686,11 @@ fn proxy_cmd(cmd: ProxyCmd, output: &OutputDispatcher) -> Result<()> {
                 health_check_url: None,
                 weight: 100,
             });
-            config.save()?;
+            config.save(
+                mutation
+                    .as_ref()
+                    .context("Missing configuration transaction")?,
+            )?;
             if output.mode().is_json() {
                 output.print_json(&serde_json::json!({"ok": true, "added": true, "id": id}));
             } else {
@@ -711,7 +717,11 @@ fn proxy_cmd(cmd: ProxyCmd, output: &OutputDispatcher) -> Result<()> {
             if disable_routing {
                 config.settings.routing_enabled = false;
             }
-            config.save()?;
+            config.save(
+                mutation
+                    .as_ref()
+                    .context("Missing configuration transaction")?,
+            )?;
             if output.mode().is_json() {
                 output.print_json(&serde_json::json!({
                     "ok": true,
@@ -770,12 +780,14 @@ fn targets_cmd(cmd: TargetCmd, output: &OutputDispatcher) -> Result<()> {
         }
         _ => true,
     };
-    let _mutation = if mutates {
-        Some(util::PersistenceLock::acquire(&config::config_path()?)?)
+    let path = config::config_path()?;
+    let mutation = if mutates {
+        Some(util::PersistenceLock::acquire(&path)?)
     } else {
         None
     };
-    let mut config = AppConfig::load()?;
+    let read_path = mutation.as_ref().map_or(path.as_path(), |lock| lock.path());
+    let mut config = AppConfig::load_from(read_path)?;
     match cmd {
         TargetCmd::Add { domain, provider } => {
             let domain = config::canonical_target_domain(&domain)?;
@@ -795,7 +807,11 @@ fn targets_cmd(cmd: TargetCmd, output: &OutputDispatcher) -> Result<()> {
                 None => TargetSpec::Simple(domain.clone()),
             };
             config.targets.push(target);
-            config.save()?;
+            config.save(
+                mutation
+                    .as_ref()
+                    .context("Missing configuration transaction")?,
+            )?;
             if output.mode().is_json() {
                 output.print_json(&serde_json::json!({"added": true, "domain": domain, "provider": provider.map(|p| p.as_str())}));
             } else {
@@ -811,7 +827,11 @@ fn targets_cmd(cmd: TargetCmd, output: &OutputDispatcher) -> Result<()> {
             if config.targets.len() == before {
                 bail!("Target not found: {}", domain);
             }
-            config.save()?;
+            config.save(
+                mutation
+                    .as_ref()
+                    .context("Missing configuration transaction")?,
+            )?;
             if output.mode().is_json() {
                 output.print_json(&serde_json::json!({"removed": true, "domain": domain}));
             } else {
@@ -834,7 +854,11 @@ fn targets_cmd(cmd: TargetCmd, output: &OutputDispatcher) -> Result<()> {
                 provider.set_enabled(&mut config.settings, false);
             }
             if changed {
-                config.save()?;
+                config.save(
+                    mutation
+                        .as_ref()
+                        .context("Missing configuration transaction")?,
+                )?;
             }
             let enabled: Vec<_> = RangeProviderArg::ALL
                 .into_iter()
@@ -1403,14 +1427,14 @@ async fn activate_cmd(
     // Selection can wait for a person. Re-read under the mutation lock only
     // after it completes, so another CLI operation is never overwritten.
     let mutation = util::PersistenceLock::acquire(&config::config_path()?)?;
-    let mut config = AppConfig::load()?;
+    let mut config = AppConfig::load_from(mutation.path())?;
     if !config.proxies.iter().any(|p| p.id == target_id) {
         bail!("Proxy not found: {}", target_id);
     }
 
     config.active_proxy = Some(target_id.clone());
     config.settings.routing_enabled = true;
-    config.save()?;
+    config.save(&mutation)?;
     drop(mutation); // Config/state may share a directory; never nest its flock.
 
     let state_path = state::state_path()?;
@@ -1453,14 +1477,19 @@ fn deactivate_cmd(keep_rules: bool, dry_run: bool, output: &OutputDispatcher) ->
         return Ok(());
     }
 
-    let _mutation = util::PersistenceLock::acquire(&config_path)?;
-    let mut config = AppConfig::load()?;
-    let (action, chain_name, ipset_name) =
-        deactivate_config_routing(&mut config, &config_path, receipt_path, keep_rules, is_root)?;
+    let mutation = util::PersistenceLock::acquire(&config_path)?;
+    let mut config = AppConfig::load_from(mutation.path())?;
+    let (action, chain_name, ipset_name) = deactivate_config_routing(
+        &mut config,
+        mutation.path(),
+        receipt_path,
+        keep_rules,
+        is_root,
+    )?;
 
     match action {
         DeactivateAction::ProceedClear => {
-            config.save()?;
+            config.save(&mutation)?;
             println!("Proxy routing deactivated.");
         }
         DeactivateAction::WarnRemains => {
@@ -1477,7 +1506,7 @@ fn deactivate_cmd(keep_rules: bool, dry_run: bool, output: &OutputDispatcher) ->
             std::process::exit(1);
         }
         DeactivateAction::NoteKept => {
-            config.save()?;
+            config.save(&mutation)?;
             println!("Proxy routing deactivated (rules intentionally kept).");
         }
     }
@@ -4723,7 +4752,7 @@ async fn routing_owner_loop(
                 continue;
             }
         };
-        let latest = prepare_config_reload(&old, &path);
+        let latest = prepare_config_reload(&old, mutation.path());
         if latest
             .as_ref()
             .is_some_and(|(latest, _)| !latest.settings.routing_enabled)
@@ -4977,7 +5006,7 @@ fn startup_publication_lock(
     config_path: &std::path::Path,
 ) -> Result<Option<util::PersistenceLock>> {
     let mutation = util::PersistenceLock::acquire(config_path)?;
-    let latest = load_config_for_reload(config_path)?;
+    let latest = load_config_for_reload(mutation.path())?;
     if !latest.settings.routing_enabled {
         return Ok(None);
     }
@@ -8359,7 +8388,7 @@ mod tests {
                 ),
                 _ => toml::to_string(&latest)?,
             };
-            util::atomic_write(&path, contents.as_bytes())?;
+            mutation.write(contents.as_bytes())?;
             drop(mutation);
             let result = startup
                 .join()
@@ -8402,14 +8431,14 @@ mod tests {
         let (finished_tx, finished_rx) = std::sync::mpsc::channel();
         let writer = std::thread::spawn(move || -> Result<()> {
             started_tx.send(())?;
-            let _mutation = util::PersistenceLock::acquire(&writer_path)?;
+            let mutation = util::PersistenceLock::acquire(&writer_path)?;
             anyhow::ensure!(
                 state::read_pidfile(&writer_pid_path) == Some(std::process::id()),
                 "writer was admitted before startup publication finished"
             );
-            let mut latest = load_config_for_reload(&writer_path)?;
+            let mut latest = load_config_for_reload(mutation.path())?;
             latest.settings.routing_enabled = false;
-            util::atomic_write(&writer_path, toml::to_string(&latest)?.as_bytes())?;
+            mutation.write(toml::to_string(&latest)?.as_bytes())?;
             finished_tx.send(())?;
             Ok(())
         });

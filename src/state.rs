@@ -81,14 +81,14 @@ impl State {
         }
         // A good publication may have replaced what this reader saw. Re-read
         // under the writer lock before quarantining any canonical file.
-        let _lock = crate::util::PersistenceLock::acquire(path)?;
-        Self::load_locked(path)
+        let transaction = crate::util::PersistenceLock::acquire(path)?;
+        Self::load_locked(&transaction)
     }
 
-    fn load_locked(path: &Path) -> Result<Self> {
+    fn load_locked(transaction: &crate::util::PersistenceLock) -> Result<Self> {
         use std::os::unix::ffi::OsStrExt;
-        let path = crate::util::publication_path(path)?;
-        let bytes = match fs::read(&path) {
+        let path = transaction.path();
+        let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default())
@@ -100,7 +100,7 @@ impl State {
             Err(error) => {
                 let from = std::ffi::CString::new(path.as_os_str().as_bytes())?;
                 for _ in 0..128 {
-                    let sidecar = crate::util::unique_sibling(&path, "corrupt");
+                    let sidecar = crate::util::unique_sibling(path, "corrupt");
                     let to = std::ffi::CString::new(sidecar.as_os_str().as_bytes())?;
                     // SAFETY: both live CStrings are NUL-terminated paths; Linux
                     // RENAME_NOREPLACE prevents overwriting any earlier evidence.
@@ -130,19 +130,19 @@ impl State {
 
     #[cfg(test)]
     fn save(&self, path: &Path) -> Result<()> {
-        let _lock = crate::util::PersistenceLock::acquire(path)?;
-        self.save_locked(path)
+        let transaction = crate::util::PersistenceLock::acquire(path)?;
+        self.save_locked(&transaction)
     }
 
-    fn save_locked(&self, path: &Path) -> Result<()> {
-        crate::util::atomic_write(path, serde_json::to_string_pretty(self)?.as_bytes())
+    fn save_locked(&self, transaction: &crate::util::PersistenceLock) -> Result<()> {
+        transaction.write(serde_json::to_string_pretty(self)?.as_bytes())
     }
 
     pub fn update(path: &Path, mutate: impl FnOnce(&mut Self)) -> Result<Self> {
-        let _lock = crate::util::PersistenceLock::acquire(path)?;
-        let mut latest = Self::load_locked(path)?;
+        let transaction = crate::util::PersistenceLock::acquire(path)?;
+        let mut latest = Self::load_locked(&transaction)?;
         mutate(&mut latest);
-        latest.save_locked(path)?;
+        latest.save_locked(&transaction)?;
         Ok(latest)
     }
 }
@@ -367,7 +367,8 @@ fn routing_inventory_path(runtime_path: &Path) -> PathBuf {
 }
 
 pub fn publish_runtime_snapshot(path: &Path, snapshot: &LiveRuntimeSnapshot) -> Result<()> {
-    let _lock = crate::util::PersistenceLock::acquire(path)?;
+    let transaction = crate::util::PersistenceLock::acquire(path)?;
+    let path = transaction.path();
     let previous = fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<LiveRuntimeSnapshot>(&bytes).ok());
@@ -408,17 +409,24 @@ pub fn publish_runtime_snapshot(path: &Path, snapshot: &LiveRuntimeSnapshot) -> 
             };
             // Publish the inventory before the small heartbeat under the same
             // directory lock. A racing reader refuses mismatched generations.
-            crate::util::atomic_write(
-                &routes_path,
+            let routes_target = crate::util::publication_path(&routes_path)?;
+            anyhow::ensure!(
+                routes_target.parent() == path.parent() && routes_target != path,
+                "Routing inventory must target a separate file in the same persistence directory"
+            );
+            crate::util::atomic_write_resolved(
+                &routes_target,
                 serde_json::to_string_pretty(&publication)?.as_bytes(),
             )?;
         }
     }
-    crate::util::atomic_write(path, serde_json::to_string_pretty(snapshot)?.as_bytes())
+    transaction.write(serde_json::to_string_pretty(snapshot)?.as_bytes())
 }
 
 pub fn observe_routing_inventory(runtime: &RuntimeObservation) -> RoutingInventoryObservation {
-    match runtime_snapshot_path() {
+    // The sidecar belongs beside the runtime publication's captured target,
+    // including when runtime.json itself is a managed symlink.
+    match runtime_snapshot_path().and_then(|path| crate::util::publication_path(&path)) {
         Ok(path) => observe_routing_inventory_at(runtime, &routing_inventory_path(&path)),
         Err(_) => RoutingInventoryObservation {
             status: "unavailable".into(),
@@ -1791,6 +1799,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn state_transaction_keeps_original_target_when_symlink_is_retargeted() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        for directory_alias in [false, true] {
+            let work = tempfile::tempdir()?.keep();
+            let first_dir = work.join("first");
+            let second_dir = work.join("second");
+            fs::create_dir_all(&first_dir)?;
+            fs::create_dir_all(&second_dir)?;
+            let first_path = first_dir.join("state.json");
+            let second_path = second_dir.join("state.json");
+            State::update(&first_path, |state| {
+                state.proxies.entry("first".into()).or_default().bytes_sent = 11;
+            })?;
+            State::update(&second_path, |state| {
+                state.proxies.entry("second".into()).or_default().bytes_sent = 77;
+            })?;
+            let alias = work.join("current");
+            let next = work.join("next");
+            let (first_target, second_target) = if directory_alias {
+                (&first_dir, &second_dir)
+            } else {
+                (&first_path, &second_path)
+            };
+            symlink(first_target, &alias)?;
+            let requested = if directory_alias {
+                alias.join("state.json")
+            } else {
+                alias.clone()
+            };
+
+            let mut independent = Ok(());
+            let captured = State::update(&requested, |state| {
+                independent = (|| -> Result<()> {
+                    symlink(second_target, &next)?;
+                    fs::rename(&next, &alias)?;
+                    // This update owns the new directory lock and commits
+                    // before the old transaction finishes its publication.
+                    State::update(&requested, |latest| {
+                        latest
+                            .proxies
+                            .entry("second".into())
+                            .or_default()
+                            .bytes_sent += 5;
+                    })?;
+                    Ok(())
+                })();
+                state.proxies.entry("first".into()).or_default().bytes_sent += 3;
+            })?;
+            independent?;
+
+            assert_eq!(captured.proxies["first"].bytes_sent, 14);
+            let first = State::load(&first_path)?;
+            let second = State::load(&second_path)?;
+            assert_eq!(first.proxies.len(), 1);
+            assert_eq!(first.proxies["first"].bytes_sent, 14);
+            assert_eq!(second.proxies.len(), 1);
+            assert_eq!(second.proxies["second"].bytes_sent, 82);
+            assert_eq!(State::load(&requested)?.proxies["second"].bytes_sent, 82);
+            assert!(fs::symlink_metadata(&alias)?.file_type().is_symlink());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn pidfd_signaling_rechecks_birth_and_boot_before_delivery() -> Result<()> {
         let identity = ProcessIdentity::current()?;
         // Signal zero exercises the actual pidfd syscall without installing
@@ -2667,7 +2740,7 @@ mod tests {
             },
         );
         // The controller already holds the real transaction lock.
-        good.save_locked(&path)?;
+        good.save_locked(&gate)?;
         drop(gate);
         let loaded = reader
             .join()
@@ -3280,6 +3353,91 @@ mod tests {
         snapshot.routing_inventory = Some(Arc::new(inventory));
         snapshot.test_mode = false;
         snapshot
+    }
+
+    #[tokio::test]
+    async fn runtime_symlink_keeps_inventory_beside_its_locked_publication() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let actual_dir = work.join("actual");
+        fs::create_dir_all(&actual_dir)?;
+        let actual = actual_dir.join("runtime.json");
+        let alias = work.join("runtime.json");
+        let config = work.join("config.toml");
+        fs::write(&actual, b"{}")?;
+        std::os::unix::fs::symlink(&actual, &alias)?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let snapshot = snapshot_with_inventory(
+            live_fixture(&config, listener.local_addr()?.port()).await?,
+            &["192.0.2.7"],
+        );
+
+        publish_runtime_snapshot(&alias, &snapshot)?;
+        assert!(!work.join("routing.json").exists());
+        assert!(actual_dir.join("routing.json").is_file());
+        assert!(fs::symlink_metadata(&alias)?.file_type().is_symlink());
+        let observed = observe_runtime_at(&config, &alias);
+        assert!(observed.ready());
+        let resolved = crate::util::publication_path(&alias)?;
+        let inventory = observe_routing_inventory_at(&observed, &routing_inventory_path(&resolved));
+        assert_eq!(inventory.status, "available");
+        assert_eq!(
+            inventory
+                .snapshot
+                .context("missing inventory")?
+                .routes
+                .sources[0]
+                .entries,
+            vec!["192.0.2.7"]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn routing_inventory_preserves_compatible_aliases_and_rejects_unlocked_targets(
+    ) -> Result<()> {
+        for target_kind in ["same_directory", "other_directory", "heartbeat"] {
+            let work = tempfile::tempdir()?.keep();
+            let other = work.join("other");
+            fs::create_dir_all(&other)?;
+            let runtime_path = work.join("runtime.json");
+            let routes_path = work.join("routing.json");
+            let target = match target_kind {
+                "same_directory" => work.join("inventory.json"),
+                "other_directory" => other.join("inventory.json"),
+                _ => runtime_path.clone(),
+            };
+            fs::write(&target, b"previous inventory")?;
+            fs::write(&runtime_path, b"previous runtime")?;
+            let before_target = fs::read(&target)?;
+            std::os::unix::fs::symlink(&target, &routes_path)?;
+            let config = work.join("config.toml");
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let snapshot = snapshot_with_inventory(
+                live_fixture(&config, listener.local_addr()?.port()).await?,
+                &["192.0.2.7"],
+            );
+
+            let result = publish_runtime_snapshot(&runtime_path, &snapshot);
+            if target_kind == "same_directory" {
+                result?;
+                let inventory: PublishedRoutingInventory =
+                    serde_json::from_slice(&fs::read(&target)?)?;
+                assert_eq!(inventory.routes.sources[0].entries, vec!["192.0.2.7"]);
+                let published: LiveRuntimeSnapshot =
+                    serde_json::from_slice(&fs::read(&runtime_path)?)?;
+                assert_eq!(published.sequence, snapshot.sequence);
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("same persistence directory"));
+                assert_eq!(fs::read(&target)?, before_target);
+                assert_eq!(fs::read(&runtime_path)?, b"previous runtime");
+            }
+            assert!(fs::symlink_metadata(&routes_path)?.file_type().is_symlink());
+            assert_eq!(fs::read_link(&routes_path)?, target);
+        }
+        Ok(())
     }
 
     #[tokio::test]
