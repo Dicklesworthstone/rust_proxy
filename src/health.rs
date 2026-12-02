@@ -1,7 +1,8 @@
 use crate::config::{AppConfig, HealthCheckTarget, ProxyConfig};
 use crate::metrics;
 use crate::proxy::{
-    read_response_head_with_headers, try_proxy_probe_connect, ResponseHead, UpstreamProxy,
+    connect_proxy_on_socket, probe_upstream_addresses, read_response_head_with_headers,
+    ProxyAuthenticationRejected, ResponseHead, UpstreamProxy,
 };
 use crate::state::{HealthStatus, RuntimeState, StateStore};
 use anyhow::{Context, Result};
@@ -82,6 +83,7 @@ pub async fn check_proxy_health(
     // Health may request a shorter deadline, never a larger transport budget.
     let timeout_dur = Duration::from_millis(timeout_ms.min(10_000));
     let start = Instant::now();
+    let deadline = start + timeout_dur;
 
     let upstream = match UpstreamProxy::from_config(proxy) {
         Ok(upstream) => upstream,
@@ -106,7 +108,11 @@ pub async fn check_proxy_health(
             }
         }
     };
-    let result = timeout(timeout_dur, check_proxy_with_target(&upstream, &target)).await;
+    let result = tokio::time::timeout_at(
+        deadline,
+        check_proxy_with_target(&upstream, &target, deadline),
+    )
+    .await;
     let latency_ms = start.elapsed().as_millis() as f64;
 
     match result {
@@ -120,7 +126,11 @@ pub async fn check_proxy_health(
             success: false,
             deferred: e.is::<crate::dns::ProbeDnsCapacityUnavailable>(),
             latency_ms,
-            failure_reason: Some(format!("{e:#}")),
+            failure_reason: Some(if e.is::<tokio::time::error::Elapsed>() {
+                "Connection timeout".to_owned()
+            } else {
+                format!("{e:#}")
+            }),
         },
         Err(_) => HealthCheckResult {
             success: false,
@@ -215,37 +225,53 @@ fn probe_endpoint_for_url(url: &str) -> Result<(String, u16)> {
 async fn check_proxy_with_target(
     upstream: &UpstreamProxy,
     target: &HealthCheckTarget,
+    deadline: Instant,
 ) -> Result<()> {
     match target {
         HealthCheckTarget::Connect { host, port } => {
-            // Same credential header, parser and finite establishment budget as forwarding.
-            try_proxy_probe_connect(upstream, host, *port).await?;
-            Ok(())
+            // Same credential header and parser as forwarding, with the
+            // probe's actual deadline shared by all resolved addresses.
+            probe_upstream_addresses(upstream, deadline, |stream| async move {
+                connect_proxy_on_socket(stream, upstream, host, *port).await?;
+                Ok(())
+            })
+            .await
         }
-        HealthCheckTarget::Get { url } => check_proxy_get(upstream, url).await,
+        HealthCheckTarget::Get { url } => check_proxy_get(upstream, url, deadline).await,
     }
 }
 
 /// Test that the proxy can perform an HTTP GET request to the specified URL
-async fn check_proxy_get(upstream: &UpstreamProxy, url: &str) -> Result<()> {
+async fn check_proxy_get(upstream: &UpstreamProxy, url: &str, deadline: Instant) -> Result<()> {
     let parsed_url = url::Url::parse(url).context("Invalid health GET URL")?;
-    let host = parsed_url
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("Missing host in URL"))?;
-    let port = parsed_url.port_or_known_default().unwrap_or(80);
-    if parsed_url.scheme() == "https" {
-        let (stream, early) = try_proxy_probe_connect(upstream, host, port).await?;
+    parsed_url.host_str().context("Missing health GET host")?;
+    // GET is an explicit, repeatable health operation. A TCP connection, a
+    // CONNECT response, or partial body cannot elect this address as healthy.
+    probe_upstream_addresses(upstream, deadline, |stream| {
+        check_proxy_get_on_socket(stream, upstream, &parsed_url, async {
+            HEALTH_TLS_CONFIG.clone().await.map_err(anyhow::Error::msg)
+        })
+    })
+    .await
+}
+
+async fn check_proxy_get_on_socket(
+    mut stream: TcpStream,
+    upstream: &UpstreamProxy,
+    url: &url::Url,
+    tls_config: impl std::future::Future<Output = Result<Arc<tokio_rustls::rustls::ClientConfig>>>
+        + Send,
+) -> Result<()> {
+    let host = url.host_str().context("Missing health GET host")?;
+    let port = url.port_or_known_default().unwrap_or(80);
+    if url.scheme() == "https" {
+        let (stream, early) = connect_proxy_on_socket(stream, upstream, host, port).await?;
         if !early.is_empty() {
             anyhow::bail!("Unexpected bytes before health-check TLS ClientHello");
         }
-        let tls_config = HEALTH_TLS_CONFIG
-            .clone()
-            .await
-            .map_err(anyhow::Error::msg)?;
-        return check_https_get(stream, &parsed_url, tls_config).await;
+        return check_https_get(stream, url, tls_config.await?).await;
     }
-    let mut stream = crate::proxy::connect_probe_tcp(&upstream.host, upstream.port).await?;
-    send_get(&mut stream, &parsed_url, true, &upstream.auth_header()).await
+    send_get(&mut stream, url, true, &upstream.auth_header()).await
 }
 
 async fn check_https_get(
@@ -283,6 +309,9 @@ async fn send_get<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         format!("GET {target} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {user_agent}\r\nConnection: close\r\n{auth}\r\n");
     stream.write_all(request.as_bytes()).await?;
     let response = read_response_head_with_headers(stream).await?;
+    if absolute && response.status == 407 {
+        return Err(ProxyAuthenticationRejected.into());
+    }
     if !(200..300).contains(&response.status) {
         anyhow::bail!("Health GET failed: HTTP status {}", response.status);
     }
@@ -3012,8 +3041,250 @@ mod tests {
         Ok(())
     }
 
+    async fn health_address_pool(
+        count: u8,
+    ) -> Result<(Vec<tokio::net::TcpListener>, Vec<std::net::SocketAddr>)> {
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = first.local_addr()?.port();
+        let mut listeners = vec![first];
+        for octet in 2..=count {
+            listeners.push(
+                tokio::net::TcpListener::bind((std::net::Ipv4Addr::new(127, 0, 0, octet), port))
+                    .await?,
+            );
+        }
+        let addresses = listeners
+            .iter()
+            .map(tokio::net::TcpListener::local_addr)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        Ok((listeners, addresses))
+    }
+
+    fn health_address_upstream(port: u16) -> UpstreamProxy {
+        UpstreamProxy {
+            id: "health-address-pool".into(),
+            host: "pool.invalid".into(),
+            port,
+            username: Some("user".into()),
+            password: Some("pass".into()),
+        }
+    }
+
+    async fn read_absolute_health_get(socket: &mut TcpStream) -> Result<()> {
+        let request = read_request(socket).await?;
+        assert!(request.starts_with("GET http://origin.invalid/health?pool=1 HTTP/1.1\r\n"));
+        assert!(request.contains("Host: origin.invalid\r\n"));
+        assert!(request.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+        Ok(())
+    }
+
+    async fn health_get_on_addresses(
+        addresses: Vec<std::net::SocketAddr>,
+        upstream: &UpstreamProxy,
+        url: &url::Url,
+        deadline: Instant,
+    ) -> Result<()> {
+        crate::proxy::probe_resolved_upstream_addresses(addresses, deadline, |stream| {
+            check_proxy_get_on_socket(stream, upstream, url, std::future::pending())
+        })
+        .await
+    }
+
     #[tokio::test]
-    async fn https_get_requires_validated_tls_and_origin_get_without_proxy_auth() -> Result<()> {
+    async fn http_get_retries_rejected_silent_and_truncated_first_addresses() -> Result<()> {
+        for mode in ["rejected", "silent", "truncated"] {
+            let (listeners, addresses) = health_address_pool(2).await?;
+            let upstream = health_address_upstream(addresses[0].port());
+            let url = url::Url::parse("http://origin.invalid/health?pool=1")?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            timeout(Duration::from_secs(3), async {
+                let probe = health_get_on_addresses(addresses, &upstream, &url, deadline);
+                let first = async {
+                    let (mut socket, _) = listeners[0].accept().await?;
+                    read_absolute_health_get(&mut socket).await?;
+                    match mode {
+                        "rejected" => {
+                            socket
+                                .write_all(b"HTTP/1.1 502 Unavailable\r\nContent-Length: 0\r\n\r\n")
+                                .await?;
+                        }
+                        "truncated" => {
+                            socket
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi")
+                                .await?;
+                            socket.shutdown().await?;
+                        }
+                        "silent" => {}
+                        _ => unreachable!(),
+                    }
+                    let mut extra = Vec::new();
+                    socket.read_to_end(&mut extra).await?;
+                    assert!(
+                        extra.is_empty(),
+                        "health attempt sent unexpected extra bytes"
+                    );
+                    Ok::<_, anyhow::Error>(())
+                };
+                let usable = async {
+                    let (mut socket, _) = listeners[1].accept().await?;
+                    read_absolute_health_get(&mut socket).await?;
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready")
+                        .await?;
+                    let mut extra = Vec::new();
+                    // The complete fixed-length body elects this address;
+                    // keeping TCP open must not delay the health result.
+                    socket.read_to_end(&mut extra).await?;
+                    assert!(extra.is_empty());
+                    Ok::<_, anyhow::Error>(())
+                };
+                tokio::try_join!(probe, first, usable)?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_get_proxy_auth_rejection_is_terminal_and_redacted() -> Result<()> {
+        let (listeners, addresses) = health_address_pool(2).await?;
+        let upstream = health_address_upstream(addresses[0].port());
+        let url = url::Url::parse("http://origin.invalid/health?pool=1")?;
+        timeout(Duration::from_secs(2), async {
+            let probe = async {
+                let error = health_get_on_addresses(
+                    addresses,
+                    &upstream,
+                    &url,
+                    Instant::now() + Duration::from_secs(1),
+                )
+                .await
+                .expect_err("407 must reject this configured proxy");
+                assert!(error.is::<ProxyAuthenticationRejected>());
+                assert!(!format!("{error:#}").contains("reflected-secret"));
+                Ok::<_, anyhow::Error>(())
+            };
+            let server = async {
+                let (mut socket, _) = listeners[0].accept().await?;
+                read_absolute_health_get(&mut socket).await?;
+                socket
+                    .write_all(
+                        b"HTTP/1.1 407 reflected-secret\r\nProxy-Authenticate: Negotiate\r\n\r\n",
+                    )
+                    .await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(probe, server)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert!(timeout(Duration::from_millis(50), listeners[1].accept())
+            .await
+            .is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_get_deadline_and_cancellation_close_all_incomplete_bodies() -> Result<()> {
+        for cancel in [false, true] {
+            let (listeners, addresses) = health_address_pool(3).await?;
+            let upstream = health_address_upstream(addresses[0].port());
+            let url = url::Url::parse("http://origin.invalid/health?pool=1")?;
+            let (started, mut observed) = tokio::sync::mpsc::unbounded_channel();
+            let mut servers = tokio::task::JoinSet::new();
+            for listener in listeners {
+                let started = started.clone();
+                servers.spawn(async move {
+                    let (mut socket, _) = listener.accept().await?;
+                    read_absolute_health_get(&mut socket).await?;
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi")
+                        .await?;
+                    started.send(())?;
+                    let mut extra = Vec::new();
+                    socket.read_to_end(&mut extra).await?;
+                    assert!(extra.is_empty());
+                    Ok::<_, anyhow::Error>(())
+                });
+            }
+            drop(started);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut task = tokio::spawn(async move {
+                health_get_on_addresses(addresses, &upstream, &url, deadline).await
+            });
+            for _ in 0..3 {
+                assert!(timeout(Duration::from_secs(1), observed.recv())
+                    .await?
+                    .is_some());
+            }
+            if cancel {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                let error = timeout(Duration::from_secs(3), &mut task)
+                    .await??
+                    .expect_err("partial response bodies must not pass a health probe");
+                assert!(error.is::<tokio::time::error::Elapsed>());
+            }
+            timeout(Duration::from_secs(1), async {
+                while let Some(result) = servers.join_next().await {
+                    result??;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_get_incomplete_body_cohort_cannot_hide_a_usable_fifth_address() -> Result<()> {
+        let (listeners, addresses) = health_address_pool(5).await?;
+        let upstream = health_address_upstream(addresses[0].port());
+        let url = url::Url::parse("http://origin.invalid/health?pool=1")?;
+        let mut servers = tokio::task::JoinSet::new();
+        for (index, listener) in listeners.into_iter().enumerate() {
+            servers.spawn(async move {
+                let (mut socket, _) = listener.accept().await?;
+                read_absolute_health_get(&mut socket).await?;
+                if index == 4 {
+                    socket.write_all(b"HTTP/1.1 204 Healthy\r\n\r\n").await?;
+                } else {
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi")
+                        .await?;
+                }
+                let mut extra = Vec::new();
+                socket.read_to_end(&mut extra).await?;
+                assert!(extra.is_empty());
+                Ok::<_, anyhow::Error>(())
+            });
+        }
+        timeout(
+            Duration::from_secs(3),
+            health_get_on_addresses(
+                addresses,
+                &upstream,
+                &url,
+                Instant::now() + Duration::from_secs(2),
+            ),
+        )
+        .await??;
+        timeout(Duration::from_secs(1), async {
+            while let Some(result) = servers.join_next().await {
+                result??;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    fn tls_health_fixture() -> Result<(
+        Arc<tokio_rustls::rustls::ServerConfig>,
+        tokio_rustls::rustls::RootCertStore,
+    )> {
         use tokio_rustls::rustls::{
             pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
             RootCertStore, ServerConfig,
@@ -3032,6 +3303,175 @@ mod tests {
         );
         let mut roots = RootCertStore::empty();
         roots.add(cert)?;
+        Ok((config, roots))
+    }
+
+    async fn prepare_tls_health_socket(socket: &mut TcpStream) -> Result<()> {
+        let request = read_request(socket).await?;
+        assert!(request.starts_with("CONNECT localhost:443 HTTP/1.1\r\n"));
+        assert!(request.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+        socket
+            .write_all(b"HTTP/1.1 200 Established\r\n\r\n")
+            .await?;
+        Ok(())
+    }
+
+    async fn read_origin_health_get<S: AsyncRead + Unpin>(stream: &mut S) -> Result<()> {
+        let request = read_request(stream).await?;
+        assert!(request.starts_with("GET /health?pool=1 HTTP/1.1\r\n"));
+        assert!(request.contains("Host: localhost\r\n"));
+        assert!(
+            !request.contains("Proxy-Authorization"),
+            "proxy credentials reached the TLS origin"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn https_get_selects_only_after_tls_and_complete_origin_response() -> Result<()> {
+        let (server_config, roots) = tls_health_fixture()?;
+        let client_config = Arc::new(
+            tokio_rustls::rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        for mode in [
+            "tls_closed",
+            "tls_silent",
+            "get_rejected",
+            "truncated",
+            "origin_407",
+        ] {
+            let (listeners, addresses) = health_address_pool(2).await?;
+            let upstream = health_address_upstream(addresses[0].port());
+            let url = url::Url::parse("https://localhost/health?pool=1")?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            timeout(Duration::from_secs(3), async {
+                let probe = crate::proxy::probe_resolved_upstream_addresses(
+                    addresses,
+                    deadline,
+                    |stream| {
+                        check_proxy_get_on_socket(
+                            stream,
+                            &upstream,
+                            &url,
+                            std::future::ready(Ok(client_config.clone())),
+                        )
+                    },
+                );
+                let first = async {
+                    let (mut socket, _) = listeners[0].accept().await?;
+                    prepare_tls_health_socket(&mut socket).await?;
+                    if matches!(mode, "tls_closed" | "tls_silent") {
+                        if mode == "tls_closed" {
+                            socket.shutdown().await?;
+                        }
+                        let mut handshake = Vec::new();
+                        // A successful CONNECT cannot commit this address.
+                        // Once another address completes TLS and GET, its
+                        // losing TLS handshake must be canceled and closed.
+                        socket.read_to_end(&mut handshake).await?;
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    let mut tls = tokio_rustls::TlsAcceptor::from(server_config.clone())
+                        .accept(socket)
+                        .await?;
+                    read_origin_health_get(&mut tls).await?;
+                    let response = match mode {
+                        "get_rejected" => {
+                            b"HTTP/1.1 502 Unavailable\r\nContent-Length: 0\r\n\r\n".as_slice()
+                        }
+                        "truncated" => b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi",
+                        "origin_407" => b"HTTP/1.1 407 Origin Failure\r\nContent-Length: 0\r\n\r\n",
+                        _ => unreachable!(),
+                    };
+                    tls.write_all(response).await?;
+                    tls.flush().await?;
+                    if mode == "truncated" {
+                        tls.shutdown().await?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                };
+                let usable = async {
+                    let (mut socket, _) = listeners[1].accept().await?;
+                    prepare_tls_health_socket(&mut socket).await?;
+                    let mut tls = tokio_rustls::TlsAcceptor::from(server_config.clone())
+                        .accept(socket)
+                        .await?;
+                    read_origin_health_get(&mut tls).await?;
+                    tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready")
+                        .await?;
+                    tls.flush().await?;
+                    Ok::<_, anyhow::Error>(())
+                };
+                tokio::try_join!(probe, first, usable)?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn https_get_cancellation_closes_every_pending_tls_socket() -> Result<()> {
+        let (_, roots) = tls_health_fixture()?;
+        let client_config = Arc::new(
+            tokio_rustls::rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let (listeners, addresses) = health_address_pool(2).await?;
+        let upstream = health_address_upstream(addresses[0].port());
+        let url = url::Url::parse("https://localhost/health?pool=1")?;
+        let (started, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let mut servers = tokio::task::JoinSet::new();
+        for listener in listeners {
+            let started = started.clone();
+            servers.spawn(async move {
+                let (mut socket, _) = listener.accept().await?;
+                prepare_tls_health_socket(&mut socket).await?;
+                assert_eq!(socket.read_u8().await?, 0x16, "TLS ClientHello missing");
+                started.send(())?;
+                let mut handshake = Vec::new();
+                socket.read_to_end(&mut handshake).await?;
+                Ok::<_, anyhow::Error>(())
+            });
+        }
+        drop(started);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let task = tokio::spawn(async move {
+            crate::proxy::probe_resolved_upstream_addresses(addresses, deadline, |stream| {
+                check_proxy_get_on_socket(
+                    stream,
+                    &upstream,
+                    &url,
+                    std::future::ready(Ok(client_config.clone())),
+                )
+            })
+            .await
+        });
+        for _ in 0..2 {
+            assert!(timeout(Duration::from_secs(1), observed.recv())
+                .await?
+                .is_some());
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        timeout(Duration::from_secs(1), async {
+            while let Some(result) = servers.join_next().await {
+                result??;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn https_get_requires_validated_tls_and_origin_get_without_proxy_auth() -> Result<()> {
+        use tokio_rustls::rustls::RootCertStore;
+
+        let (config, roots) = tls_health_fixture()?;
         for (host, trust, response, expected, get_observed) in [
             (
                 "localhost",
@@ -3117,7 +3557,8 @@ mod tests {
                 weight: 100,
             };
             let upstream = UpstreamProxy::from_config(&proxy)?;
-            let (stream, early) = try_proxy_probe_connect(&upstream, host, 443).await?;
+            let (stream, early) =
+                crate::proxy::try_proxy_probe_connect(&upstream, host, 443).await?;
             assert!(early.is_empty());
             let url = url::Url::parse(&format!("https://{host}/health?tls=1"))?;
             let result = timeout(

@@ -1,6 +1,6 @@
-use anyhow::{Context, Result, anyhow};
-use base64::Engine as _;
+use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD as Base64;
+use base64::Engine as _;
 use futures::future::select_all;
 use std::collections::{HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -149,6 +149,63 @@ async fn connect_daemon_upstream(
 ) -> Result<ConnectedUpstream> {
     let (addresses, policy) = resolve_daemon_endpoint(host, port, purpose).await?;
     connect_approved_upstream(addresses, &policy).await
+}
+
+/// A health probe succeeds only when its complete operation succeeds. Keep
+/// DNS admission, TCP and every address attempt within the caller's deadline.
+/// The operation owns its socket, so losing or canceled probes close at once.
+pub(crate) async fn probe_upstream_addresses<T, F, Fut>(
+    upstream: &UpstreamProxy,
+    deadline: tokio::time::Instant,
+    probe: F,
+) -> Result<T>
+where
+    T: Send,
+    F: Fn(TcpStream) -> Fut + Clone + Send,
+    Fut: std::future::Future<Output = Result<T>> + Send,
+{
+    tokio::time::timeout_at(deadline, async {
+        let connected =
+            connect_daemon_upstream(&upstream.host, upstream.port, ConnectionPurpose::Probe)
+                .await?;
+        run_upstream_attempts(
+            connected,
+            deadline,
+            "Upstream address health probe timed out",
+            probe,
+        )
+        .await
+    })
+    .await
+    .context("Proxy health probe timed out")?
+}
+
+/// Supply a deterministic resolver result while exercising the production
+/// socket inventory, address race and complete health operation over real TCP.
+#[cfg(test)]
+pub(crate) async fn probe_resolved_upstream_addresses<T, F, Fut>(
+    addresses: Vec<SocketAddr>,
+    deadline: tokio::time::Instant,
+    probe: F,
+) -> Result<T>
+where
+    T: Send,
+    F: Fn(TcpStream) -> Fut + Clone + Send,
+    Fut: std::future::Future<Output = Result<T>> + Send,
+{
+    tokio::time::timeout_at(deadline, async {
+        let connected =
+            connect_approved_upstream(addresses, &DaemonSocketPolicy::default()).await?;
+        run_upstream_attempts(
+            connected,
+            deadline,
+            "Upstream address health probe timed out",
+            probe,
+        )
+        .await
+    })
+    .await
+    .context("Proxy health probe timed out")?
 }
 
 async fn connect_approved_upstream(
@@ -1346,6 +1403,7 @@ pub(crate) async fn try_proxy_connect(
 
 /// Probe the same authenticated CONNECT contract without consuming native
 /// DNS capacity reserved for user traffic. Health probes do not retry TCP.
+#[cfg(test)]
 pub(crate) async fn try_proxy_probe_connect(
     upstream: &UpstreamProxy,
     target_host: &str,
@@ -1408,7 +1466,19 @@ async fn finish_upstream_tunnel(
     target_port: u16,
     deadline: tokio::time::Instant,
 ) -> Result<(TcpStream, Vec<u8>)> {
-    // Build auth header
+    let request = connect_request(upstream, target_host, target_port);
+    // Forwarding commits after CONNECT, before any application bytes. Only
+    // explicit health operations may include a GET in an address attempt.
+    run_upstream_attempts(
+        connected,
+        deadline,
+        "Upstream address CONNECT establishment timed out",
+        |socket| finish_connect_handshake(socket, request.as_bytes()),
+    )
+    .await
+}
+
+fn connect_request(upstream: &UpstreamProxy, target_host: &str, target_port: u16) -> String {
     let auth_header = upstream.auth_header();
 
     // CONNECT needs an authority even when a health target supplies bare IPv6.
@@ -1418,14 +1488,34 @@ async fn finish_upstream_tunnel(
     } else {
         format!("{target_host}:{target_port}")
     };
-    let connect_req =
-        format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{auth_header}\r\n");
+    format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{auth_header}\r\n")
+}
 
-    connect_resolved_tunnel(connected, connect_req.as_bytes(), deadline).await
+/// Perform only this socket's authenticated CONNECT handshake. Health may
+/// validate TLS and GET on it before choosing the successful address.
+pub(crate) async fn connect_proxy_on_socket(
+    socket: TcpStream,
+    upstream: &UpstreamProxy,
+    target_host: &str,
+    target_port: u16,
+) -> Result<(TcpStream, Vec<u8>)> {
+    let request = connect_request(upstream, target_host, target_port);
+    finish_connect_handshake(socket, request.as_bytes()).await
 }
 
 /// A rejected credential is permanent for this configured proxy. Preserve its
 /// status without reflecting an upstream reason phrase or header into logs.
+#[derive(Debug)]
+pub(crate) struct ProxyAuthenticationRejected;
+
+impl std::fmt::Display for ProxyAuthenticationRejected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Proxy authentication failed: HTTP status 407")
+    }
+}
+
+impl std::error::Error for ProxyAuthenticationRejected {}
+
 #[derive(Debug)]
 struct ConnectResponseRejected(u16);
 
@@ -1444,36 +1534,50 @@ async fn finish_connect_handshake(
     socket.write_all(request).await?;
     socket.flush().await?;
     let (status, trailer) = read_response_head(&mut socket).await?;
+    if status == 407 {
+        return Err(ProxyAuthenticationRejected.into());
+    }
     if !(200..300).contains(&status) {
         return Err(ConnectResponseRejected(status).into());
     }
     Ok((socket, trailer))
 }
 
-fn pending_connect_tunnel<'a>(
+fn pending_upstream_attempt<'a, T, F, Fut>(
     socket: impl std::future::Future<Output = Result<TcpStream>> + Send + 'a,
-    request: &'a [u8],
+    attempt: F,
     deadline: tokio::time::Instant,
-) -> futures::future::BoxFuture<'a, Result<(TcpStream, Vec<u8>)>> {
+    timeout_context: &'static str,
+) -> futures::future::BoxFuture<'a, Result<T>>
+where
+    T: Send + 'a,
+    F: FnOnce(TcpStream) -> Fut + Send + 'a,
+    Fut: std::future::Future<Output = Result<T>> + Send + 'a,
+{
     Box::pin(async move {
         tokio::time::timeout_at(deadline, async {
             let socket = socket.await?;
-            finish_connect_handshake(socket, request).await
+            attempt(socket).await
         })
         .await
-        .context("Upstream address CONNECT establishment timed out")?
+        .context(timeout_context)?
     })
 }
 
-/// First usable CONNECT wins, rather than the first TCP listener. All sockets
-/// remain owned by these futures until one tunnel commits or the caller stops.
-/// Nothing here reads client payload, so losing address attempts cannot replay
-/// application bytes. A single-address proxy keeps its existing fast path.
-async fn connect_resolved_tunnel(
+/// First complete operation wins, rather than the first TCP listener. Every
+/// pending future owns its socket until it succeeds or the caller stops. The
+/// forwarding operation contains only CONNECT; health may validate a full GET.
+async fn run_upstream_attempts<T, F, Fut>(
     connected: ConnectedUpstream,
-    request: &[u8],
     deadline: tokio::time::Instant,
-) -> Result<(TcpStream, Vec<u8>)> {
+    timeout_context: &'static str,
+    attempt: F,
+) -> Result<T>
+where
+    T: Send,
+    F: Fn(TcpStream) -> Fut + Clone + Send,
+    Fut: std::future::Future<Output = Result<T>> + Send,
+{
     const ADDRESS_DELAY: Duration = Duration::from_millis(250);
     const MAX_PARALLEL_TUNNELS: usize = 4;
     const FALLBACK_ADDRESS_BUDGET: Duration = Duration::from_secs(1);
@@ -1483,18 +1587,19 @@ async fn connect_resolved_tunnel(
         mark,
     } = connected;
     if alternatives.is_empty() {
-        return tokio::time::timeout_at(deadline, finish_connect_handshake(socket, request))
+        return tokio::time::timeout_at(deadline, attempt(socket))
             .await
-            .context("Upstream address CONNECT establishment timed out")?;
+            .context(timeout_context)?;
     }
 
     // The selected socket keeps the whole original deadline. Adding DNS
     // answers must not shorten the window of an otherwise usable primary.
     let mut pending = VecDeque::with_capacity(MAX_PARALLEL_TUNNELS);
-    pending.push_back(pending_connect_tunnel(
+    pending.push_back(pending_upstream_attempt(
         std::future::ready(Ok(socket)),
-        request,
+        attempt.clone(),
         deadline,
+        timeout_context,
     ));
     let mut next_launch = tokio::time::Instant::now() + ADDRESS_DELAY;
     let mut last_error = None;
@@ -1507,12 +1612,9 @@ async fn connect_resolved_tunnel(
             }, if !pending.is_empty() => {
                 pending.remove(index);
                 match result {
-                    Ok(tunnel) => return Ok(tunnel),
+                    Ok(result) => return Ok(result),
                     Err(error) => {
-                        if error
-                            .downcast_ref::<ConnectResponseRejected>()
-                            .is_some_and(|rejected| rejected.0 == 407)
-                        {
+                        if error.is::<ProxyAuthenticationRejected>() {
                             return Err(error);
                         }
                         last_error = Some(error);
@@ -1525,7 +1627,7 @@ async fn connect_resolved_tunnel(
             {
                 if let Some(address) = alternatives.pop_front() {
                     // Reserve time for unstarted addresses if a full cohort
-                    // accepts TCP and then stays silent during CONNECT.
+                    // accepts TCP and then stays silent during the operation.
                     // A health or configured-proxy caller can have a tighter
                     // outer deadline, so do not let these slots wait for half
                     // of the full ten-second transport budget.
@@ -1542,10 +1644,11 @@ async fn connect_resolved_tunnel(
                             .await
                             .context("Upstream address TCP connect timed out")?
                     };
-                    pending.push_back(pending_connect_tunnel(
+                    pending.push_back(pending_upstream_attempt(
                         connect,
-                        request,
+                        attempt.clone(),
                         attempt_deadline,
+                        timeout_context,
                     ));
                     next_launch = tokio::time::Instant::now() + ADDRESS_DELAY;
                 }
@@ -2377,12 +2480,10 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(
-            !balancer
-                .get_stats()
-                .selections
-                .contains_key("excluded-zero-fallback")
-        );
+        assert!(!balancer
+            .get_stats()
+            .selections
+            .contains_key("excluded-zero-fallback"));
     }
 
     struct DegradationTestProxy {
@@ -2963,12 +3064,7 @@ mod tests {
                 )
                 .await
                 .expect_err("407 must reject this configured proxy");
-                assert_eq!(
-                    error
-                        .downcast_ref::<ConnectResponseRejected>()
-                        .map(|rejected| rejected.0),
-                    Some(407)
-                );
+                assert!(error.is::<ProxyAuthenticationRejected>());
                 assert!(!format!("{error:#}").contains("reflected-secret"));
                 Ok::<_, anyhow::Error>(())
             };
@@ -3989,12 +4085,10 @@ mod tests {
             handle_degradation(&config, &state, &runtime, "example.com", 443, &retry_config).await;
 
         assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("allow_direct_fallback")
-        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("allow_direct_fallback"));
     }
 
     #[tokio::test]
@@ -4466,7 +4560,7 @@ mod tests {
         assert!(status.is_some());
         let status = status.unwrap();
         assert!(!status.active); // Not yet active (delay not elapsed)
-        // unhealthy_since is a DateTime, not Option - if we have DegradationStatus, tracking has started
+                                 // unhealthy_since is a DateTime, not Option - if we have DegradationStatus, tracking has started
         let _ = status.unhealthy_since; // Verify it's accessible (tracking started)
     }
 

@@ -993,6 +993,16 @@ Each proxy's optional `health_check_url` overrides the global target with a GET.
 Health deadlines are the configured timeout capped at ten seconds, covering the
 entire probe; established forwarding tunnels do not have this idle timeout.
 
+For an upstream hostname with several usable addresses, a health check can try
+another address when a backend rejects, stalls, or truncates the transaction.
+An HTTP GET succeeds only after its complete response; an HTTPS GET also requires
+successful CONNECT and verified TLS on that address. Attempts share one probe
+deadline, with at most four sockets active and losing sockets closed on success
+or cancellation. A proxy's 407 response ends the probe for that configured
+credential set. A 407 from the HTTPS origin is an origin failure and can still
+allow another upstream address to succeed. Repeating a configured health GET
+does not replay application traffic in established forwarding tunnels.
+
 Health checks run continuously with at most 32 probes open and no overlapping
 probes for the same proxy. Each proxy's next check becomes due one configured
 interval after its previous result. The scheduler reserves capacity for the
