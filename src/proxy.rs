@@ -1,9 +1,10 @@
-use anyhow::{anyhow, Context, Result};
-use base64::engine::general_purpose::STANDARD as Base64;
+use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as Base64;
 use futures::future::select_all;
 use std::collections::{HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+#[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
@@ -14,6 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
 use crate::config::{AppConfig, DegradationPolicy, ProxyConfig};
+#[cfg(any(target_os = "linux", test))]
 use crate::iptables::DIRECT_BYPASS_MARK;
 use crate::load_balancer::LoadBalancer;
 use crate::metrics;
@@ -452,7 +454,6 @@ fn is_transient_accept_error(e: &std::io::Error) -> bool {
                 | libc::EPROTO
                 | libc::ENOPROTOOPT
                 | libc::EHOSTDOWN
-                | libc::ENONET
                 | libc::EHOSTUNREACH
                 | libc::EOPNOTSUPP
                 | libc::ENETUNREACH
@@ -462,7 +463,20 @@ fn is_transient_accept_error(e: &std::io::Error) -> bool {
                 | libc::ENOBUFS
                 | libc::ENOMEM
         )
-    )
+    ) || is_enonet(e)
+}
+
+/// Linux accept(2) reports ENONET for a vanished network. Darwin has no such errno.
+fn is_enonet(error: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        error.raw_os_error() == Some(libc::ENONET)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = error;
+        false
+    }
 }
 
 /// Manages exponential backoff for accept loop errors
@@ -514,6 +528,7 @@ impl Default for RetryConfig {
     }
 }
 
+#[cfg(target_os = "linux")]
 const SO_ORIGINAL_DST: libc::c_int = 80;
 
 #[derive(Clone)]
@@ -1263,29 +1278,46 @@ async fn direct_connect(
 /// sk_buff at SYN time, which is exactly what keeps this flow out of the
 /// redirect that would otherwise loop it back into our listener.
 async fn connect_with_mark(addr: SocketAddr, mark: u32) -> Result<TcpStream> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))
-        .context("Failed creating marked daemon socket")?;
-    sock.set_mark(mark)
-        .context("Failed setting SO_MARK on daemon socket")?;
-    sock.set_nonblocking(true)
-        .context("Failed setting non-blocking mode on daemon socket")?;
-    // A cancellable async connect releases the socket on timeout. A blocking
-    // pool connect would survive cancellation and could stall runtime shutdown.
-    tokio::net::TcpSocket::from_std_stream(std::net::TcpStream::from(sock))
-        .connect(addr)
-        .await
-        .context("Marked daemon connect failed")
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (addr, mark);
+        anyhow::bail!(
+            "SO_MARK self-exemption is Linux-only; transparent redirect is not available on this OS"
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))
+            .context("Failed creating marked daemon socket")?;
+        sock.set_mark(mark)
+            .context("Failed setting SO_MARK on daemon socket")?;
+        sock.set_nonblocking(true)
+            .context("Failed setting non-blocking mode on daemon socket")?;
+        // A cancellable async connect releases the socket on timeout. A blocking
+        // pool connect would survive cancellation and could stall runtime shutdown.
+        tokio::net::TcpSocket::from_std_stream(std::net::TcpStream::from(sock))
+            .connect(addr)
+            .await
+            .context("Marked daemon connect failed")
+    }
 }
 
 /// Probe whether this process may set SO_MARK (requires CAP_NET_ADMIN).
 /// Called once at daemon startup to choose the self-exemption mechanism
 /// before any firewall rules are built.
 pub fn can_set_so_mark() -> bool {
-    use socket2::{Domain, Protocol, Socket, Type};
-    match Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)) {
-        Ok(sock) => sock.set_mark(DIRECT_BYPASS_MARK).is_ok(),
-        Err(_) => false,
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use socket2::{Domain, Protocol, Socket, Type};
+        match Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)) {
+            Ok(sock) => sock.set_mark(DIRECT_BYPASS_MARK).is_ok(),
+            Err(_) => false,
+        }
     }
 }
 
@@ -1809,37 +1841,47 @@ fn get_original_dst(stream: &TcpStream) -> Result<SocketAddr> {
         return Ok(addr);
     }
 
-    let fd = stream.as_raw_fd();
-    unsafe {
-        let mut addr = libc::sockaddr_in {
-            sin_family: libc::AF_INET as libc::sa_family_t,
-            sin_port: 0,
-            sin_addr: libc::in_addr { s_addr: 0 },
-            sin_zero: [0; 8],
-        };
-        let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-        if libc::getsockopt(
-            fd,
-            libc::SOL_IP,
-            SO_ORIGINAL_DST,
-            &mut addr as *mut _ as *mut libc::c_void,
-            &mut len,
-        ) != 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
-
-        let ip = std::net::Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
-        let port = u16::from_be(addr.sin_port);
-        let original = SocketAddr::V4(SocketAddrV4::new(ip, port));
-        // Linux can return the listener itself for a local, unredirected
-        // connection. Forwarding that destination in direct mode would open
-        // another connection to this listener for every accepted connection.
-        anyhow::ensure!(
-            original != stream.local_addr()?,
-            "Socket was connected directly to the transparent proxy listener"
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = stream;
+        anyhow::bail!(
+            "SO_ORIGINAL_DST is Linux-only; this connection was not redirected by iptables"
         );
-        Ok(original)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let fd = stream.as_raw_fd();
+        unsafe {
+            let mut addr = libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: 0,
+                sin_addr: libc::in_addr { s_addr: 0 },
+                sin_zero: [0; 8],
+            };
+            let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            if libc::getsockopt(
+                fd,
+                libc::SOL_IP,
+                SO_ORIGINAL_DST,
+                &mut addr as *mut _ as *mut libc::c_void,
+                &mut len,
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+
+            let ip = std::net::Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
+            let port = u16::from_be(addr.sin_port);
+            let original = SocketAddr::V4(SocketAddrV4::new(ip, port));
+            // Linux can return the listener itself for a local, unredirected
+            // connection. Forwarding that destination in direct mode would open
+            // another connection to this listener for every accepted connection.
+            anyhow::ensure!(
+                original != stream.local_addr()?,
+                "Socket was connected directly to the transparent proxy listener"
+            );
+            Ok(original)
+        }
     }
 }
 
@@ -2335,10 +2377,12 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(!balancer
-            .get_stats()
-            .selections
-            .contains_key("excluded-zero-fallback"));
+        assert!(
+            !balancer
+                .get_stats()
+                .selections
+                .contains_key("excluded-zero-fallback")
+        );
     }
 
     struct DegradationTestProxy {
@@ -3383,9 +3427,11 @@ mod tests {
             connect_direct_tcp("invalid\0hostname", 443).await,
         ] {
             let error = result.expect_err("invalid hostname must not produce a socket");
-            assert!(error.chain().any(|cause| cause
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::InvalidInput)));
+            assert!(error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::InvalidInput)
+            }));
         }
         Ok(())
     }
@@ -3719,7 +3765,6 @@ mod tests {
             libc::EPROTO,
             libc::ENOPROTOOPT,
             libc::EHOSTDOWN,
-            libc::ENONET,
             libc::EHOSTUNREACH,
             libc::EOPNOTSUPP,
             libc::ENETUNREACH,
@@ -3944,10 +3989,12 @@ mod tests {
             handle_degradation(&config, &state, &runtime, "example.com", 443, &retry_config).await;
 
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("allow_direct_fallback"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("allow_direct_fallback")
+        );
     }
 
     #[tokio::test]
@@ -4419,7 +4466,7 @@ mod tests {
         assert!(status.is_some());
         let status = status.unwrap();
         assert!(!status.active); // Not yet active (delay not elapsed)
-                                 // unhealthy_since is a DateTime, not Option - if we have DegradationStatus, tracking has started
+        // unhealthy_since is a DateTime, not Option - if we have DegradationStatus, tracking has started
         let _ = status.unhealthy_since; // Verify it's accessible (tracking started)
     }
 

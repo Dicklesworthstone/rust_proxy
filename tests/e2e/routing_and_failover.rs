@@ -277,8 +277,12 @@ fn runtime_boot_nanos() -> Result<u64> {
     };
     // SAFETY: clock is writable; CLOCK_BOOTTIME is read without changing
     // process or system clocks. Only negative-fixture age is refreshed here.
+    #[cfg(target_os = "linux")]
+    let clock_id = libc::CLOCK_BOOTTIME;
+    #[cfg(not(target_os = "linux"))]
+    let clock_id = libc::CLOCK_MONOTONIC;
     anyhow::ensure!(
-        unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut clock) } == 0,
+        unsafe { libc::clock_gettime(clock_id, &mut clock) } == 0,
         "read boot clock: {}",
         std::io::Error::last_os_error()
     );
@@ -1016,9 +1020,11 @@ async fn runtime_observation_reloads_keep_applied_truth_and_machine_secrets_out(
     .await?;
     assert_eq!(rejected["daemon_running"], true);
     assert!(rejected["configured_proxy"].is_null());
-    assert!(rejected["configured_config_error"]
-        .as_str()
-        .is_some_and(|error| error.contains("Failed parsing config")));
+    assert!(
+        rejected["configured_config_error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Failed parsing config"))
+    );
     assert_eq!(rejected["applied_proxy"], "beta");
     assert_eq!(rejected["effective_proxy"], "beta");
     assert_eq!(
@@ -1114,9 +1120,11 @@ async fn runtime_observation_reloads_keep_applied_truth_and_machine_secrets_out(
     assert_eq!(pending.len(), 7);
     let requested: toml::Value = toml::from_str(&std::fs::read_to_string(&config_path)?)?;
     for (field, value) in &restart_fields {
-        assert!(pending
-            .iter()
-            .any(|pending| pending.as_str() == Some(*field)));
+        assert!(
+            pending
+                .iter()
+                .any(|pending| pending.as_str() == Some(*field))
+        );
         assert_eq!(
             reloaded_applied["config"]["settings"][*field],
             applied["config"]["settings"][*field]

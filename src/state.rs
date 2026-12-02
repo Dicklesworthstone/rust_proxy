@@ -72,7 +72,7 @@ impl State {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default())
+                return Ok(Self::default());
             }
             Err(error) => return Err(error).context("Failed reading persisted state"),
         };
@@ -91,7 +91,7 @@ impl State {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default())
+                return Ok(Self::default());
             }
             Err(error) => return Err(error).context("Failed reading persisted state"),
         };
@@ -104,14 +104,23 @@ impl State {
                     let to = std::ffi::CString::new(sidecar.as_os_str().as_bytes())?;
                     // SAFETY: both live CStrings are NUL-terminated paths; Linux
                     // RENAME_NOREPLACE prevents overwriting any earlier evidence.
+                    // Linux RENAME_NOREPLACE and Darwin renamex_np(RENAME_EXCL)
+                    // both refuse to overwrite an existing quarantine file.
                     if unsafe {
-                        libc::renameat2(
-                            libc::AT_FDCWD,
-                            from.as_ptr(),
-                            libc::AT_FDCWD,
-                            to.as_ptr(),
-                            libc::RENAME_NOREPLACE,
-                        )
+                        #[cfg(target_os = "linux")]
+                        {
+                            libc::renameat2(
+                                libc::AT_FDCWD,
+                                from.as_ptr(),
+                                libc::AT_FDCWD,
+                                to.as_ptr(),
+                                libc::RENAME_NOREPLACE,
+                            )
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL)
+                        }
                     } == 0
                     {
                         tracing::warn!(path = %path.display(), %error, "Corrupt state quarantined; using default state");
@@ -297,9 +306,14 @@ pub fn boot_time_nanos() -> Result<u64> {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    // SAFETY: time is a valid writable timespec; CLOCK_BOOTTIME is monotonic
-    // across these processes and includes suspend, unlike wall-clock time.
-    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) } != 0 {
+    // Linux CLOCK_BOOTTIME includes suspend and ignores NTP steps.
+    // Darwin has no CLOCK_BOOTTIME; CLOCK_MONOTONIC is the non-wall clock.
+    #[cfg(target_os = "linux")]
+    let clock_id = libc::CLOCK_BOOTTIME;
+    #[cfg(not(target_os = "linux"))]
+    let clock_id = libc::CLOCK_MONOTONIC;
+    // SAFETY: time is a valid writable timespec for this scalar clock ID.
+    if unsafe { libc::clock_gettime(clock_id, &mut time) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     u64::try_from(time.tv_sec)?
@@ -467,7 +481,7 @@ fn observe_routing_inventory_at(
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return unavailable("missing")
+            return unavailable("missing");
         }
         Err(_) => return unavailable("unavailable"),
     };
@@ -548,44 +562,52 @@ pub fn request_runtime_reload(config_path: &Path) -> Result<u32> {
 }
 
 fn signal_identified_process(identity: &ProcessIdentity, signal: libc::c_int) -> Result<()> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (identity, signal);
+        anyhow::bail!("safe reload requires Linux pidfd support");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-    let pid = libc::pid_t::try_from(identity.pid).context("Invalid daemon process ID")?;
-    anyhow::ensure!(pid > 0, "Invalid daemon process ID");
-    // SAFETY: pid and flags are scalar syscall arguments. On success the
-    // returned descriptor is owned here and is closed by OwnedFd.
-    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
-    if raw < 0 {
-        return Err(std::io::Error::last_os_error()).context(
+        let pid = libc::pid_t::try_from(identity.pid).context("Invalid daemon process ID")?;
+        anyhow::ensure!(pid > 0, "Invalid daemon process ID");
+        // SAFETY: pid and flags are scalar syscall arguments. On success the
+        // returned descriptor is owned here and is closed by OwnedFd.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error()).context(
             "Cannot acquire stable daemon process handle; safe reload requires Linux pidfd support",
         );
+        }
+        // SAFETY: pidfd_open returned a new, valid descriptor, transferred once.
+        let process = unsafe { OwnedFd::from_raw_fd(raw as libc::c_int) };
+        // Recheck after opening the handle: the numeric PID may have been reused
+        // between observing the runtime snapshot and pidfd_open. Once verified,
+        // the handle cannot be retargeted if the daemon exits before signaling.
+        anyhow::ensure!(
+            identity.matches_live_process()?,
+            "Daemon process identity changed; refusing to signal PID {}",
+            identity.pid
+        );
+        // SAFETY: process is a live owned pidfd; null siginfo requests ordinary
+        // signal semantics, and zero flags select exactly that process.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                process.as_raw_fd(),
+                signal,
+                std::ptr::null::<libc::siginfo_t>(),
+                0_u32,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("Failed signaling identified daemon process");
+        }
+        Ok(())
     }
-    // SAFETY: pidfd_open returned a new, valid descriptor, transferred once.
-    let process = unsafe { OwnedFd::from_raw_fd(raw as libc::c_int) };
-    // Recheck after opening the handle: the numeric PID may have been reused
-    // between observing the runtime snapshot and pidfd_open. Once verified,
-    // the handle cannot be retargeted if the daemon exits before signaling.
-    anyhow::ensure!(
-        identity.matches_live_process()?,
-        "Daemon process identity changed; refusing to signal PID {}",
-        identity.pid
-    );
-    // SAFETY: process is a live owned pidfd; null siginfo requests ordinary
-    // signal semantics, and zero flags select exactly that process.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            process.as_raw_fd(),
-            signal,
-            std::ptr::null::<libc::siginfo_t>(),
-            0_u32,
-        )
-    };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("Failed signaling identified daemon process");
-    }
-    Ok(())
 }
 
 fn observe_runtime_at(config_path: &Path, runtime_path: &Path) -> RuntimeObservation {
@@ -1798,6 +1820,24 @@ pub fn process_alive(pid: u32) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn reload_signal_refuses_without_pidfd() {
+        let identity = ProcessIdentity {
+            pid: std::process::id(),
+            start_ticks: 1,
+            boot_id: "darwin-test".into(),
+        };
+        let error = signal_identified_process(&identity, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("safe reload requires Linux pidfd support"),
+            "{error}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn state_transaction_keeps_original_target_when_symlink_is_retargeted() -> Result<()> {
         use std::os::unix::fs::symlink;
@@ -2692,45 +2732,68 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    struct OpenWatch {
+        observer: fs::File,
+    }
+
+    /// inotify IN_OPEN is the Linux signal that the reader has seen the corrupt
+    /// bytes. The descriptor stays owned until the event is consumed.
+    #[cfg(target_os = "linux")]
+    impl OpenWatch {
+        fn arm(path: &Path) -> Result<Self> {
+            use std::os::fd::FromRawFd;
+            use std::os::unix::ffi::OsStrExt;
+            // SAFETY: initializes an owned inotify descriptor with close-on-exec.
+            let descriptor = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+            anyhow::ensure!(
+                descriptor >= 0,
+                "cannot observe corrupt reader's actual file open"
+            );
+            // SAFETY: descriptor ownership is transferred exactly once to this File.
+            let observer = unsafe { fs::File::from_raw_fd(descriptor) };
+            let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+            // SAFETY: live descriptor and NUL-terminated pathname, valid event mask.
+            anyhow::ensure!(
+                unsafe { libc::inotify_add_watch(descriptor, name.as_ptr(), libc::IN_OPEN) } >= 0,
+                "cannot watch state file"
+            );
+            Ok(Self { observer })
+        }
+
+        fn wait_until_opened(&mut self) -> Result<()> {
+            use std::io::Read;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            let mut event = [0; 64];
+            loop {
+                match self.observer.read(&mut event) {
+                    Ok(n) if n >= 16 => return Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    outcome => anyhow::bail!("unexpected state-open observation: {outcome:?}"),
+                }
+                anyhow::ensure!(
+                    std::time::Instant::now() < deadline,
+                    "reader did not open old corrupt bytes"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    }
+
+    // Darwin's kqueue vnode filter has no open event (sys/event.h stops at
+    // NOTE_LEASE_RELEASE). This race is observed with inotify IN_OPEN, so it
+    // stays Linux-only instead of sleeping and hoping.
+    #[cfg(target_os = "linux")]
     #[test]
     fn corrupt_reader_rechecks_after_a_complete_concurrent_publication() -> Result<()> {
-        use std::io::Read;
-        use std::os::fd::FromRawFd;
-        use std::os::unix::ffi::OsStrExt;
         let work = tempfile::tempdir()?;
         let path = work.path().join("state.json");
         fs::write(&path, b"corrupt-before-writer")?;
         let gate = crate::util::PersistenceLock::acquire(&path)?;
-        // SAFETY: initializes an owned inotify descriptor with close-on-exec.
-        let descriptor = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
-        anyhow::ensure!(
-            descriptor >= 0,
-            "cannot observe corrupt reader's actual file open"
-        );
-        // SAFETY: descriptor ownership is transferred exactly once to this File.
-        let mut observer = unsafe { fs::File::from_raw_fd(descriptor) };
-        let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-        // SAFETY: live descriptor and NUL-terminated pathname, valid event mask.
-        anyhow::ensure!(
-            unsafe { libc::inotify_add_watch(descriptor, name.as_ptr(), libc::IN_OPEN) } >= 0,
-            "cannot watch state file"
-        );
+        let mut watch = OpenWatch::arm(&path)?;
         let reader_path = path.clone();
         let reader = std::thread::spawn(move || State::load(&reader_path));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        let mut event = [0; 64];
-        loop {
-            match observer.read(&mut event) {
-                Ok(n) if n >= 16 => break,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                outcome => anyhow::bail!("unexpected state-open observation: {outcome:?}"),
-            }
-            anyhow::ensure!(
-                std::time::Instant::now() < deadline,
-                "reader did not open old corrupt bytes"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
+        watch.wait_until_opened()?;
         let mut good = State::default();
         good.proxies.insert(
             "published".into(),
