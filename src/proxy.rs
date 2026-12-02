@@ -93,6 +93,9 @@ enum ConnectionPurpose {
 /// Exempt daemon upstream traffic before SYN, including DNS changes and
 /// connections accepted under a configuration whose exclusions were removed.
 /// A required mark failure never falls back to an unmarked connection.
+/// Transport-only forwarding is retained for resolver tests; production
+/// forwarding keeps the address inventory through CONNECT establishment.
+#[cfg(test)]
 pub async fn connect_daemon_tcp(host: &str, port: u16) -> Result<TcpStream> {
     connect_daemon_tcp_for(host, port, ConnectionPurpose::Forwarding).await
 }
@@ -103,11 +106,11 @@ pub(crate) async fn connect_probe_tcp(host: &str, port: u16) -> Result<TcpStream
     connect_daemon_tcp_for(host, port, ConnectionPurpose::Probe).await
 }
 
-async fn connect_daemon_tcp_for(
+async fn resolve_daemon_endpoint(
     host: &str,
     port: u16,
     purpose: ConnectionPurpose,
-) -> Result<TcpStream> {
+) -> Result<(Vec<SocketAddr>, Arc<DaemonSocketPolicy>)> {
     let policy = DAEMON_SOCKET_POLICY
         .read()
         .map_err(|_| anyhow!("Daemon socket policy is unavailable"))?
@@ -116,7 +119,59 @@ async fn connect_daemon_tcp_for(
         ConnectionPurpose::Forwarding => crate::dns::lookup_socket_addrs(host, port).await?,
         ConnectionPurpose::Probe => crate::dns::lookup_probe_socket_addrs(host, port).await?,
     };
+    Ok((addresses, policy))
+}
+
+async fn connect_daemon_tcp_for(
+    host: &str,
+    port: u16,
+    purpose: ConnectionPurpose,
+) -> Result<TcpStream> {
+    let (addresses, policy) = resolve_daemon_endpoint(host, port, purpose).await?;
     connect_approved_addresses(addresses.into_iter(), &policy).await
+}
+
+/// Preserve the same DNS and firewall generation after the first TCP success.
+/// A TCP listener alone does not establish usable HTTP CONNECT service.
+#[derive(Debug)]
+struct ConnectedUpstream {
+    socket: TcpStream,
+    alternatives: VecDeque<SocketAddr>,
+    mark: u32,
+}
+
+async fn connect_daemon_upstream(
+    host: &str,
+    port: u16,
+    purpose: ConnectionPurpose,
+) -> Result<ConnectedUpstream> {
+    let (addresses, policy) = resolve_daemon_endpoint(host, port, purpose).await?;
+    connect_approved_upstream(addresses, &policy).await
+}
+
+async fn connect_approved_upstream(
+    addresses: Vec<SocketAddr>,
+    policy: &DaemonSocketPolicy,
+) -> Result<ConnectedUpstream> {
+    let socket = connect_approved_addresses(addresses.iter().copied(), policy).await?;
+    let canonical = |address: SocketAddr| match address {
+        SocketAddr::V6(ipv6) => ipv6
+            .ip()
+            .to_ipv4_mapped()
+            .map_or(address, |ipv4| SocketAddr::from((ipv4, ipv6.port()))),
+        _ => address,
+    };
+    let selected = canonical(socket.peer_addr()?);
+    let mut seen = HashSet::from([selected]);
+    let alternatives = addresses
+        .into_iter()
+        .filter(|address| policy.permits(*address) && seen.insert(canonical(*address)))
+        .collect();
+    Ok(ConnectedUpstream {
+        socket,
+        alternatives,
+        mark: policy.mark,
+    })
 }
 
 /// Supplemental CLI probes intentionally use ordinary direct sockets, while
@@ -1284,9 +1339,18 @@ async fn try_proxy_connect_for(
     retry_config: &RetryConfig,
     purpose: ConnectionPurpose,
 ) -> Result<(TcpStream, Vec<u8>)> {
-    tokio::time::timeout(
-        Duration::from_secs(TRY_ALL_TIMEOUT_PER_PROXY_SECS),
-        connect_tunnel_once(upstream, target_host, target_port, retry_config, purpose),
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs(TRY_ALL_TIMEOUT_PER_PROXY_SECS);
+    tokio::time::timeout_at(
+        deadline,
+        connect_tunnel_once(
+            upstream,
+            target_host,
+            target_port,
+            retry_config,
+            purpose,
+            deadline,
+        ),
     )
     .await
     .context("Proxy CONNECT establishment timed out (ten-second total budget)")?
@@ -1298,10 +1362,20 @@ async fn connect_tunnel_once(
     target_port: u16,
     retry_config: &RetryConfig,
     purpose: ConnectionPurpose,
+    deadline: tokio::time::Instant,
 ) -> Result<(TcpStream, Vec<u8>)> {
-    // Connect to upstream proxy
-    let mut upstream_socket = connect_with_retry(upstream, retry_config, purpose).await?;
+    // TCP retries retain the endpoint's approved alternatives for CONNECT.
+    let connected = connect_with_retry(upstream, retry_config, purpose).await?;
+    finish_upstream_tunnel(connected, upstream, target_host, target_port, deadline).await
+}
 
+async fn finish_upstream_tunnel(
+    connected: ConnectedUpstream,
+    upstream: &UpstreamProxy,
+    target_host: &str,
+    target_port: u16,
+    deadline: tokio::time::Instant,
+) -> Result<(TcpStream, Vec<u8>)> {
     // Build auth header
     let auth_header = upstream.auth_header();
 
@@ -1315,14 +1389,140 @@ async fn connect_tunnel_once(
     let connect_req =
         format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{auth_header}\r\n");
 
-    upstream_socket.write_all(connect_req.as_bytes()).await?;
-    upstream_socket.flush().await?;
+    connect_resolved_tunnel(connected, connect_req.as_bytes(), deadline).await
+}
 
-    let (status, trailer) = read_response_head(&mut upstream_socket).await?;
-    if !(200..300).contains(&status) {
-        return Err(anyhow!("Proxy CONNECT failed: HTTP status {status}"));
+/// A rejected credential is permanent for this configured proxy. Preserve its
+/// status without reflecting an upstream reason phrase or header into logs.
+#[derive(Debug)]
+struct ConnectResponseRejected(u16);
+
+impl std::fmt::Display for ConnectResponseRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Proxy CONNECT failed: HTTP status {}", self.0)
     }
-    Ok((upstream_socket, trailer))
+}
+
+impl std::error::Error for ConnectResponseRejected {}
+
+async fn finish_connect_handshake(
+    mut socket: TcpStream,
+    request: &[u8],
+) -> Result<(TcpStream, Vec<u8>)> {
+    socket.write_all(request).await?;
+    socket.flush().await?;
+    let (status, trailer) = read_response_head(&mut socket).await?;
+    if !(200..300).contains(&status) {
+        return Err(ConnectResponseRejected(status).into());
+    }
+    Ok((socket, trailer))
+}
+
+fn pending_connect_tunnel<'a>(
+    socket: impl std::future::Future<Output = Result<TcpStream>> + Send + 'a,
+    request: &'a [u8],
+    deadline: tokio::time::Instant,
+) -> futures::future::BoxFuture<'a, Result<(TcpStream, Vec<u8>)>> {
+    Box::pin(async move {
+        tokio::time::timeout_at(deadline, async {
+            let socket = socket.await?;
+            finish_connect_handshake(socket, request).await
+        })
+        .await
+        .context("Upstream address CONNECT establishment timed out")?
+    })
+}
+
+/// First usable CONNECT wins, rather than the first TCP listener. All sockets
+/// remain owned by these futures until one tunnel commits or the caller stops.
+/// Nothing here reads client payload, so losing address attempts cannot replay
+/// application bytes. A single-address proxy keeps its existing fast path.
+async fn connect_resolved_tunnel(
+    connected: ConnectedUpstream,
+    request: &[u8],
+    deadline: tokio::time::Instant,
+) -> Result<(TcpStream, Vec<u8>)> {
+    const ADDRESS_DELAY: Duration = Duration::from_millis(250);
+    const MAX_PARALLEL_TUNNELS: usize = 4;
+    const FALLBACK_ADDRESS_BUDGET: Duration = Duration::from_secs(1);
+    let ConnectedUpstream {
+        socket,
+        mut alternatives,
+        mark,
+    } = connected;
+    if alternatives.is_empty() {
+        return tokio::time::timeout_at(deadline, finish_connect_handshake(socket, request))
+            .await
+            .context("Upstream address CONNECT establishment timed out")?;
+    }
+
+    // The selected socket keeps the whole original deadline. Adding DNS
+    // answers must not shorten the window of an otherwise usable primary.
+    let mut pending = VecDeque::with_capacity(MAX_PARALLEL_TUNNELS);
+    pending.push_back(pending_connect_tunnel(
+        std::future::ready(Ok(socket)),
+        request,
+        deadline,
+    ));
+    let mut next_launch = tokio::time::Instant::now() + ADDRESS_DELAY;
+    let mut last_error = None;
+    loop {
+        tokio::select! {
+            biased;
+            (index, result) = async {
+                let (result, index, _) = select_all(&mut pending).await;
+                (index, result)
+            }, if !pending.is_empty() => {
+                pending.remove(index);
+                match result {
+                    Ok(tunnel) => return Ok(tunnel),
+                    Err(error) => {
+                        if error
+                            .downcast_ref::<ConnectResponseRejected>()
+                            .is_some_and(|rejected| rejected.0 == 407)
+                        {
+                            return Err(error);
+                        }
+                        last_error = Some(error);
+                        next_launch = tokio::time::Instant::now();
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(next_launch),
+                if !alternatives.is_empty() && pending.len() < MAX_PARALLEL_TUNNELS =>
+            {
+                if let Some(address) = alternatives.pop_front() {
+                    // Reserve time for unstarted addresses if a full cohort
+                    // accepts TCP and then stays silent during CONNECT.
+                    // A health or configured-proxy caller can have a tighter
+                    // outer deadline, so do not let these slots wait for half
+                    // of the full ten-second transport budget.
+                    let has_alternatives = !alternatives.is_empty();
+                    let attempt_budget = candidate_attempt_budget(deadline, has_alternatives);
+                    let attempt_budget = if has_alternatives {
+                        attempt_budget.min(FALLBACK_ADDRESS_BUDGET)
+                    } else {
+                        attempt_budget
+                    };
+                    let attempt_deadline = tokio::time::Instant::now() + attempt_budget;
+                    let connect = async move {
+                        tokio::time::timeout(Duration::from_secs(5), dial_address(address, mark))
+                            .await
+                            .context("Upstream address TCP connect timed out")?
+                    };
+                    pending.push_back(pending_connect_tunnel(
+                        connect,
+                        request,
+                        attempt_deadline,
+                    ));
+                    next_launch = tokio::time::Instant::now() + ADDRESS_DELAY;
+                }
+            }
+            else => {
+                return Err(last_error.unwrap_or_else(|| anyhow!("No usable upstream address")));
+            }
+        }
+    }
 }
 
 /// Read through informational responses to the final HTTP/1.x head. Limit
@@ -1494,23 +1694,20 @@ async fn connect_with_retry(
     upstream: &UpstreamProxy,
     config: &RetryConfig,
     purpose: ConnectionPurpose,
-) -> Result<TcpStream> {
+) -> Result<ConnectedUpstream> {
     let host = upstream.host.as_str();
     let port = upstream.port;
     let mut last_error = None;
     let mut backoff_ms = config.initial_backoff_ms;
 
     for attempt in 0..=config.max_retries {
-        let connect = async {
-            match purpose {
-                ConnectionPurpose::Forwarding => connect_daemon_tcp(host, port).await,
-                ConnectionPurpose::Probe => connect_probe_tcp(host, port).await,
-            }
-        };
-        let connected = tokio::time::timeout(Duration::from_secs(5), connect)
-            .await
-            .context("Upstream TCP connect timed out")
-            .and_then(|result| result);
+        let connected = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_daemon_upstream(host, port, purpose),
+        )
+        .await
+        .context("Upstream TCP connect timed out")
+        .and_then(|result| result);
         match connected {
             Ok(stream) => {
                 if attempt > 0 {
@@ -2564,6 +2761,300 @@ mod tests {
                 "successful CONNECT commits before client delivery can fail"
             );
         }
+    }
+
+    async fn address_pool(count: u8) -> Result<(Vec<TcpListener>, Vec<SocketAddr>)> {
+        let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = first.local_addr()?.port();
+        let mut listeners = vec![first];
+        for octet in 2..=count {
+            listeners.push(TcpListener::bind((Ipv4Addr::new(127, 0, 0, octet), port)).await?);
+        }
+        let addresses = listeners
+            .iter()
+            .map(TcpListener::local_addr)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        Ok((listeners, addresses))
+    }
+
+    fn address_pool_upstream(port: u16) -> UpstreamProxy {
+        UpstreamProxy {
+            id: "address-pool".into(),
+            host: "pool.invalid".into(),
+            port,
+            username: Some("user".into()),
+            password: Some("pass".into()),
+        }
+    }
+
+    async fn read_address_connect(socket: &mut TcpStream) -> Result<()> {
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            anyhow::ensure!(request.len() < 4096, "address fixture request is too large");
+            request.push(socket.read_u8().await?);
+        }
+        let request = String::from_utf8(request)?;
+        assert!(request.starts_with("CONNECT target.invalid:443 HTTP/1.1\r\n"));
+        assert!(request.contains("Host: target.invalid:443\r\n"));
+        assert!(request.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn connect_address_inventory_excludes_duplicates_and_unapproved_routes() -> Result<()> {
+        let (listeners, addresses) = address_pool(3).await?;
+        let mapped = |address: SocketAddr| match address {
+            SocketAddr::V4(ipv4) => SocketAddr::from((ipv4.ip().to_ipv6_mapped(), ipv4.port())),
+            _ => unreachable!(),
+        };
+        let policy = DaemonSocketPolicy::for_firewall(
+            None,
+            &HashSet::from([addresses[0].ip().to_string(), addresses[1].ip().to_string()]),
+        )?;
+        let connected = connect_approved_upstream(
+            vec![
+                addresses[0],
+                mapped(addresses[0]),
+                addresses[1],
+                addresses[1],
+                mapped(addresses[1]),
+                addresses[2],
+            ],
+            &policy,
+        )
+        .await?;
+        assert_eq!(connected.socket.peer_addr()?, addresses[0]);
+        assert_eq!(connected.alternatives, VecDeque::from([addresses[1]]));
+        assert_eq!(connected.mark, 0);
+        drop(connected);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listeners[2].accept())
+                .await
+                .is_err(),
+            "unapproved address must not receive a TCP connection"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn connect_address_fallback_handles_rejected_and_silent_tcp_winners() -> Result<()> {
+        for silent in [false, true] {
+            let (listeners, addresses) = address_pool(2).await?;
+            let upstream = address_pool_upstream(addresses[0].port());
+            let connected =
+                connect_approved_upstream(addresses.clone(), &DaemonSocketPolicy::default())
+                    .await?;
+            assert_eq!(connected.socket.peer_addr()?, addresses[0]);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let forward = async {
+                    let (mut socket, mut received) = finish_upstream_tunnel(
+                        connected,
+                        &upstream,
+                        "target.invalid",
+                        443,
+                        deadline,
+                    )
+                    .await?;
+                    assert_eq!(socket.peer_addr()?, addresses[1]);
+                    socket.write_all(b"payload").await?;
+                    socket.shutdown().await?;
+                    socket.read_to_end(&mut received).await?;
+                    assert_eq!(received, b"\0EARLY\xffpayload");
+                    Ok::<_, anyhow::Error>(())
+                };
+                let failed = async {
+                    let (mut socket, _) = listeners[0].accept().await?;
+                    read_address_connect(&mut socket).await?;
+                    if !silent {
+                        socket
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                            .await?;
+                    }
+                    let mut extra = Vec::new();
+                    socket.read_to_end(&mut extra).await?;
+                    assert!(
+                        extra.is_empty(),
+                        "losing address received application bytes"
+                    );
+                    Ok::<_, anyhow::Error>(())
+                };
+                let usable = async {
+                    let (mut socket, _) = listeners[1].accept().await?;
+                    read_address_connect(&mut socket).await?;
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n\0EARLY\xff",
+                        )
+                        .await?;
+                    let mut payload = Vec::new();
+                    socket.read_to_end(&mut payload).await?;
+                    assert_eq!(payload, b"payload");
+                    socket.write_all(&payload).await?;
+                    socket.shutdown().await?;
+                    Ok::<_, anyhow::Error>(())
+                };
+                tokio::try_join!(forward, failed, usable)?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn proxy_authentication_rejection_does_not_retry_another_dns_address() -> Result<()> {
+        let (listeners, addresses) = address_pool(2).await?;
+        let upstream = address_pool_upstream(addresses[0].port());
+        let connected =
+            connect_approved_upstream(addresses, &DaemonSocketPolicy::default()).await?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let rejected = async {
+                let error = finish_upstream_tunnel(
+                    connected,
+                    &upstream,
+                    "target.invalid",
+                    443,
+                    tokio::time::Instant::now() + Duration::from_secs(1),
+                )
+                .await
+                .expect_err("407 must reject this configured proxy");
+                assert_eq!(
+                    error
+                        .downcast_ref::<ConnectResponseRejected>()
+                        .map(|rejected| rejected.0),
+                    Some(407)
+                );
+                assert!(!format!("{error:#}").contains("reflected-secret"));
+                Ok::<_, anyhow::Error>(())
+            };
+            let server = async {
+                let (mut socket, _) = listeners[0].accept().await?;
+                read_address_connect(&mut socket).await?;
+                socket
+                    .write_all(
+                        b"HTTP/1.1 407 reflected-secret\r\nProxy-Authenticate: Negotiate\r\n\r\n",
+                    )
+                    .await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(rejected, server)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listeners[1].accept())
+                .await
+                .is_err(),
+            "credential rejection must not be retried against a different address"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn connect_address_deadline_and_cancellation_close_every_pending_socket() -> Result<()> {
+        for cancel in [false, true] {
+            let (listeners, addresses) = address_pool(3).await?;
+            let upstream = address_pool_upstream(addresses[0].port());
+            let connected =
+                connect_approved_upstream(addresses, &DaemonSocketPolicy::default()).await?;
+            let (started, mut observed) = tokio::sync::mpsc::unbounded_channel();
+            let mut peers = JoinSet::new();
+            for listener in listeners {
+                let started = started.clone();
+                peers.spawn(async move {
+                    let (mut socket, _) = listener.accept().await?;
+                    read_address_connect(&mut socket).await?;
+                    started.send(())?;
+                    let mut extra = Vec::new();
+                    socket.read_to_end(&mut extra).await?;
+                    assert!(extra.is_empty(), "unestablished address received payload");
+                    Ok::<_, anyhow::Error>(())
+                });
+            }
+            drop(started);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let mut task = tokio::spawn(async move {
+                finish_upstream_tunnel(connected, &upstream, "target.invalid", 443, deadline).await
+            });
+            for _ in 0..3 {
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(1), observed.recv())
+                        .await?
+                        .is_some(),
+                    "later CONNECT candidate was starved by a silent TCP winner"
+                );
+            }
+            if cancel {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                let result = tokio::time::timeout(Duration::from_secs(3), &mut task).await??;
+                assert!(is_timeout(&result.unwrap_err()));
+            }
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while let Some(result) = peers.join_next().await {
+                    result??;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn silent_connect_address_cohort_cannot_hide_a_later_usable_backend() -> Result<()> {
+        let (listeners, addresses) = address_pool(5).await?;
+        let expected = addresses[4];
+        let upstream = address_pool_upstream(addresses[0].port());
+        let connected =
+            connect_approved_upstream(addresses, &DaemonSocketPolicy::default()).await?;
+        let (started, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let mut peers = JoinSet::new();
+        for (index, listener) in listeners.into_iter().enumerate() {
+            let started = started.clone();
+            peers.spawn(async move {
+                let (mut socket, _) = listener.accept().await?;
+                read_address_connect(&mut socket).await?;
+                started.send(index)?;
+                if index == 4 {
+                    socket
+                        .write_all(b"HTTP/1.1 200 Established\r\n\r\n")
+                        .await?;
+                }
+                let mut extra = Vec::new();
+                socket.read_to_end(&mut extra).await?;
+                assert!(extra.is_empty());
+                Ok::<_, anyhow::Error>(())
+            });
+        }
+        drop(started);
+        // Production health and configured-proxy failover can wrap the
+        // transport's ten-second deadline with a much smaller caller budget.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let (socket, trailer) = tokio::time::timeout(
+            Duration::from_secs(2),
+            finish_upstream_tunnel(connected, &upstream, "target.invalid", 443, deadline),
+        )
+        .await??;
+        assert_eq!(socket.peer_addr()?, expected);
+        assert!(trailer.is_empty());
+        drop(socket);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(result) = peers.join_next().await {
+                result??;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        let mut indices = Vec::new();
+        while let Some(index) = observed.recv().await {
+            indices.push(index);
+        }
+        indices.sort_unstable();
+        assert_eq!(indices, [0, 1, 2, 3, 4]);
+        Ok(())
     }
 
     #[tokio::test]
