@@ -1482,7 +1482,7 @@ impl ConfigHolder {
     }
 
     /// Load config from a specific path (internal helper).
-    fn load_config_from_path(path: &PathBuf) -> Result<AppConfig> {
+    fn load_config_from_path(path: &std::path::Path) -> Result<AppConfig> {
         let content = match read_config_text(path) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
