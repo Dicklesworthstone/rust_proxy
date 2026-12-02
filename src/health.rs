@@ -17,6 +17,10 @@ use tokio::time::{timeout, Instant};
 /// Bound simultaneous sockets without letting a silent proxy delay its peers.
 pub(crate) const MAX_CONCURRENT_HEALTH_CHECKS: usize = 32;
 
+// Local DNS contention must not spin the scheduler or wait a full health
+// interval before trying an endpoint that never received a resolver worker.
+const DEFERRED_HEALTH_RETRY: Duration = Duration::from_secs(1);
+
 // Health endpoints should be small. Bound bytes drained, including chunk
 // framing, without buffering a whole response or extending the probe deadline.
 const MAX_HEALTH_BODY_BYTES: u64 = 1024 * 1024;
@@ -61,6 +65,9 @@ static HEALTH_TLS_CONFIG: LazyLock<HealthTlsConfig> = LazyLock::new(|| {
 /// Result of a health check
 pub struct HealthCheckResult {
     pub success: bool,
+    /// Local resource contention prevented an endpoint observation.
+    /// A deferred check is neither a success nor a remote health failure.
+    pub deferred: bool,
     pub latency_ms: f64,
     pub failure_reason: Option<String>,
 }
@@ -81,6 +88,7 @@ pub async fn check_proxy_health(
         Err(e) => {
             return HealthCheckResult {
                 success: false,
+                deferred: false,
                 latency_ms: start.elapsed().as_millis() as f64,
                 failure_reason: Some(e.to_string()),
             };
@@ -92,6 +100,7 @@ pub async fn check_proxy_health(
         Err(e) => {
             return HealthCheckResult {
                 success: false,
+                deferred: false,
                 latency_ms: start.elapsed().as_millis() as f64,
                 failure_reason: Some(e.to_string()),
             }
@@ -103,16 +112,19 @@ pub async fn check_proxy_health(
     match result {
         Ok(Ok(())) => HealthCheckResult {
             success: true,
+            deferred: false,
             latency_ms,
             failure_reason: None,
         },
         Ok(Err(e)) => HealthCheckResult {
             success: false,
+            deferred: e.is::<crate::dns::ProbeDnsCapacityUnavailable>(),
             latency_ms,
-            failure_reason: Some(e.to_string()),
+            failure_reason: Some(format!("{e:#}")),
         },
         Err(_) => HealthCheckResult {
             success: false,
+            deferred: false,
             latency_ms,
             failure_reason: Some("Connection timeout".to_string()),
         },
@@ -143,6 +155,7 @@ pub async fn check_target_reachable(
             Err(e) => {
                 return HealthCheckResult {
                     success: false,
+                    deferred: false,
                     latency_ms: start.elapsed().as_millis() as f64,
                     failure_reason: Some(e.to_string()),
                 };
@@ -169,16 +182,19 @@ pub async fn check_target_reachable(
     match result {
         Ok(Ok(_)) => HealthCheckResult {
             success: true,
+            deferred: false,
             latency_ms,
             failure_reason: None,
         },
         Ok(Err(e)) => HealthCheckResult {
             success: false,
+            deferred: e.is::<crate::dns::ProbeDnsCapacityUnavailable>(),
             latency_ms,
-            failure_reason: Some(format!("Direct connect to {addr}: {e}")),
+            failure_reason: Some(format!("Direct connect to {addr}: {e:#}")),
         },
         Err(_) => HealthCheckResult {
             success: false,
+            deferred: false,
             latency_ms,
             failure_reason: Some(format!("Direct connect to {addr} timed out")),
         },
@@ -793,6 +809,7 @@ struct ProbeSchedule {
     next_due: Option<Instant>,
     in_flight: bool,
     latest: Option<bool>,
+    deferred: bool,
 }
 
 impl ProbeSchedule {
@@ -801,6 +818,13 @@ impl ProbeSchedule {
     }
 
     fn observation(&self, now: Instant) -> Option<bool> {
+        if self.deferred {
+            // Local admission did not observe this endpoint. Exclude it from
+            // candidate selection, including during a retry, so it cannot
+            // indefinitely hold up a freshly healthy lower-priority peer.
+            // This selection-only value never becomes endpoint health data.
+            return Some(false);
+        }
         match self.latest {
             // A failed endpoint does not become a pending preferred candidate
             // merely because its retry started. Only success restores it.
@@ -846,6 +870,7 @@ impl<'a> HealthScheduler<'a> {
                     next_due: Some(now),
                     in_flight: false,
                     latest: None,
+                    deferred: false,
                 })
                 .collect(),
             checks: stream::FuturesUnordered::new(),
@@ -1049,6 +1074,32 @@ impl<'a> HealthScheduler<'a> {
         let runtime = self.runtime;
         let proxy = &config.proxies[index];
         let now = Instant::now();
+        if result.deferred {
+            self.schedules[index] = ProbeSchedule {
+                next_due: now.checked_add(DEFERRED_HEALTH_RETRY),
+                in_flight: false,
+                latest: self.schedules[index].latest,
+                deferred: true,
+            };
+            if self.original_index == Some(index) {
+                runtime.clear_recovery_detected().await;
+            }
+            metrics::record_health_check_deferred(&proxy.id);
+            tracing::debug!(
+                proxy_id = %proxy.id,
+                reason = ?result.failure_reason,
+                "Health check deferred because local DNS capacity is occupied"
+            );
+            // Preserve endpoint health, failure/latency history and
+            // availability. A newly excluded pending candidate may have been
+            // blocking failover to an already observed healthy alternative.
+            let observations = self.observations(Instant::now());
+            let original_checked = self
+                .original_index
+                .is_some_and(|i| observations[i] == Some(true));
+            reconcile_health_routing(config, state, runtime, &observations, original_checked).await;
+            return true;
+        }
         self.schedules[index] = ProbeSchedule {
             // An unrepresentably large interval means no timed repeat, not
             // an Instant overflow panic. Reload/shutdown still interrupt it.
@@ -1057,6 +1108,7 @@ impl<'a> HealthScheduler<'a> {
             )),
             in_flight: false,
             latest: Some(result.success),
+            deferred: false,
         };
 
         tracing::debug!(
@@ -1149,6 +1201,226 @@ mod tests {
             checked[index] = true;
         }
         true
+    }
+
+    #[tokio::test]
+    async fn deferred_probe_preserves_health_and_paces_retry_without_certifying_recovery(
+    ) -> Result<()> {
+        for previous_success in [true, false] {
+            let mut config = concurrent_probe_config("http://127.0.0.1:9", 2);
+            let id = format!("deferred-health-{previous_success}");
+            config.proxies[0].id = id.clone();
+            config.active_proxy = Some(id.clone());
+            let backup = config.proxies[1].id.clone();
+            let config = Arc::new(config);
+            let (_config_tx, config_rx) = watch::channel(config.clone());
+            let state = StateStore::new_for_testing();
+            state
+                .record_health_check(&id, previous_success, Some(7.0), None, 1)
+                .await;
+            let prior_stats = state.get_all_stats().await;
+            let prior_status = state.get_health_status(&id).await;
+            let prior_latency = state.get_latency(&id).await;
+            let runtime = RuntimeState::new(Some(id.clone()));
+            runtime.failover_to(&backup).await;
+            runtime.record_recovery_detected().await;
+            assert!(runtime.failback_delay_passed(0).await);
+
+            metrics::record_health_check(&id, previous_success, 0.007);
+            let healthy = metrics::HEALTH_CHECKS.with_label_values(&[&id, "healthy"]);
+            let unhealthy = metrics::HEALTH_CHECKS.with_label_values(&[&id, "unhealthy"]);
+            let deferred = metrics::HEALTH_CHECKS.with_label_values(&[&id, "deferred"]);
+            let latency = metrics::HEALTH_CHECK_LATENCY.with_label_values(&[&id]);
+            let gauge = metrics::PROXY_HEALTH.with_label_values(&[&id]);
+            let prior_healthy = healthy.get();
+            let prior_unhealthy = unhealthy.get();
+            let prior_deferred = deferred.get();
+            let prior_samples = latency.get_sample_count();
+            let prior_gauge = gauge.get();
+
+            let mut scheduler = HealthScheduler::new(&config, &config_rx, &state, &runtime).await;
+            scheduler.schedules[0].latest = Some(previous_success);
+            scheduler.schedules[0].in_flight = true;
+            scheduler.schedules[1].next_due = Instant::now().checked_add(Duration::from_secs(60));
+            let before = Instant::now();
+            assert!(
+                scheduler
+                    .publish(
+                        0,
+                        HealthCheckResult {
+                            success: false,
+                            deferred: true,
+                            latency_ms: 0.0,
+                            failure_reason: Some("Local DNS capacity is occupied".into()),
+                        },
+                    )
+                    .await
+            );
+            let after = Instant::now();
+            assert_eq!(state.get_all_stats().await, prior_stats);
+            assert_eq!(state.get_health_status(&id).await, prior_status);
+            assert_eq!(state.get_latency(&id).await, prior_latency);
+            assert_eq!(healthy.get(), prior_healthy);
+            assert_eq!(unhealthy.get(), prior_unhealthy);
+            assert_eq!(deferred.get(), prior_deferred + 1.0);
+            assert_eq!(latency.get_sample_count(), prior_samples);
+            assert_eq!(gauge.get(), prior_gauge);
+            assert_eq!(runtime.get_effective_proxy().await.as_ref(), Some(&backup));
+            assert!(!runtime.is_degraded().await);
+            assert!(!runtime.failback_delay_passed(0).await);
+            assert_eq!(
+                scheduler.observations(after)[0],
+                Some(false),
+                "a deferred probe must stay excluded from candidate selection"
+            );
+            assert_eq!(scheduler.schedules[0].latest, Some(previous_success));
+            assert!(scheduler.schedules[0].deferred);
+            let retry = scheduler.schedules[0]
+                .next_due
+                .context("deferred probe lost its retry")?;
+            assert!(retry >= before + DEFERRED_HEALTH_RETRY);
+            assert!(retry <= after + DEFERRED_HEALTH_RETRY);
+            assert!(!scheduler.schedules[0].in_flight);
+            assert!(
+                timeout(Duration::from_millis(30), scheduler.step())
+                    .await
+                    .is_err(),
+                "local saturation immediately retried instead of waiting"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deferred_preferred_proxy_cannot_block_a_fresh_numeric_backup() -> Result<()> {
+        for (deferred_first, previously_observed) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let (failed, failed_server) =
+                response_server(b"HTTP/1.1 502 Bad Gateway\r\n\r\n".to_vec()).await?;
+            let failed_result =
+                check_proxy_health(&failed, 2000, &HealthCheckTarget::default()).await;
+            timeout(Duration::from_secs(2), failed_server).await???;
+            assert!(!failed_result.success && !failed_result.deferred);
+            let (backup, backup_server) =
+                response_server(b"HTTP/1.1 200 Established\r\n\r\n".to_vec()).await?;
+            let backup_result =
+                check_proxy_health(&backup, 2000, &HealthCheckTarget::default()).await;
+            timeout(Duration::from_secs(2), backup_server).await???;
+            assert!(backup_result.success && !backup_result.deferred);
+            let (preferred, preferred_server) =
+                response_server(b"HTTP/1.1 200 Established\r\n\r\n".to_vec()).await?;
+
+            let mut config = concurrent_probe_config("", 3);
+            for (index, proxy) in config.proxies.iter_mut().enumerate() {
+                proxy.id =
+                    format!("deferred-routing-{deferred_first}-{previously_observed}-{index}");
+                proxy.priority = Some(index as u32);
+            }
+            config.proxies[0].url = failed.url;
+            config.proxies[1].url = preferred.url.replace("127.0.0.1", "localhost");
+            config.proxies[2].url = backup.url;
+            let active_id = config.proxies[0].id.clone();
+            let preferred_id = config.proxies[1].id.clone();
+            let backup_id = config.proxies[2].id.clone();
+            config.active_proxy = Some(preferred_id.clone());
+            config.settings.failback_delay_secs = 0;
+            let config = Arc::new(config);
+            let (_config_tx, config_rx) = watch::channel(config.clone());
+            let state = StateStore::new_for_testing();
+            if previously_observed {
+                state
+                    .record_health_check(&preferred_id, true, Some(5.0), None, 1)
+                    .await;
+            }
+            let preferred_stats = state.get_all_stats().await.get(&preferred_id).cloned();
+            let preferred_status = state.get_health_status(&preferred_id).await;
+            let runtime = RuntimeState::new(Some(preferred_id.clone()));
+            runtime.failover_to(&active_id).await;
+            runtime.record_recovery_detected().await;
+            let mut scheduler = HealthScheduler::new(&config, &config_rx, &state, &runtime).await;
+            for schedule in &mut scheduler.schedules {
+                schedule.in_flight = true;
+            }
+            scheduler.schedules[1].latest = previously_observed.then_some(true);
+            let deferred = || HealthCheckResult {
+                success: false,
+                deferred: true,
+                latency_ms: 0.0,
+                failure_reason: Some("Local DNS capacity is occupied".into()),
+            };
+            if deferred_first {
+                assert!(scheduler.publish(1, deferred()).await);
+            }
+            assert!(scheduler.publish(0, failed_result).await);
+            assert!(scheduler.publish(2, backup_result).await);
+            if !deferred_first {
+                // An ordinary pending preferred check still retains priority.
+                // Once it is locally deferred, an already healthy lower-priority
+                // candidate must become usable without waiting another interval.
+                assert_eq!(
+                    runtime.get_effective_proxy().await.as_ref(),
+                    Some(&active_id)
+                );
+                assert!(scheduler.publish(1, deferred()).await);
+            }
+            assert_eq!(
+                runtime.get_effective_proxy().await.as_ref(),
+                Some(&backup_id)
+            );
+            assert_eq!(
+                state.get_health_status(&active_id).await,
+                HealthStatus::Unhealthy
+            );
+            assert_eq!(
+                state.get_health_status(&backup_id).await,
+                HealthStatus::Healthy
+            );
+            assert_eq!(
+                state.get_health_status(&preferred_id).await,
+                preferred_status
+            );
+            assert_eq!(
+                state.get_all_stats().await.get(&preferred_id).cloned(),
+                preferred_stats,
+                "local deferral fabricated a preferred endpoint health observation"
+            );
+            assert!(!runtime.failback_delay_passed(0).await);
+
+            // Starting a retry cannot restore the preferred candidate's old
+            // success or block the working backup while admission is unresolved.
+            scheduler.start(1);
+            let observations = scheduler.observations(Instant::now());
+            assert_eq!(observations[1], Some(false));
+            reconcile_health_routing(
+                &config,
+                &state,
+                &runtime,
+                &observations,
+                observations[1] == Some(true),
+            )
+            .await;
+            assert_eq!(
+                runtime.get_effective_proxy().await.as_ref(),
+                Some(&backup_id)
+            );
+            scheduler.checks.clear();
+
+            // A real successful hostname probe clears the local exclusion and
+            // can satisfy failback. Merely retrying the prior observation cannot.
+            let recovered =
+                check_proxy_health(&config.proxies[1], 2000, &HealthCheckTarget::default()).await;
+            assert!(recovered.success && !recovered.deferred);
+            timeout(Duration::from_secs(2), preferred_server).await???;
+            assert!(scheduler.publish(1, recovered).await);
+            assert!(!scheduler.schedules[1].deferred);
+            assert_eq!(scheduler.schedules[1].latest, Some(true));
+            assert_eq!(
+                runtime.get_effective_proxy().await.as_ref(),
+                Some(&preferred_id)
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -2461,6 +2733,7 @@ mod tests {
             let (proxy, task) = response_server(response).await?;
             let result = check_proxy_health(&proxy, 2000, &HealthCheckTarget::default()).await;
             assert_eq!(result.success, expected, "exact status/header decision");
+            assert!(!result.deferred, "admitted CONNECT result was deferred");
             assert!(
                 !result
                     .failure_reason
@@ -2682,6 +2955,10 @@ mod tests {
             let start = Instant::now();
             let result = check_proxy_health(&proxy, 200, &HealthCheckTarget::default()).await;
             assert!(!result.success, "headers alone passed a stalled GET");
+            assert!(
+                !result.deferred,
+                "remote I/O deadline was treated as local contention"
+            );
             assert_eq!(result.failure_reason.as_deref(), Some("Connection timeout"));
             assert!(start.elapsed() < Duration::from_secs(2));
             timeout(Duration::from_secs(1), server).await???;

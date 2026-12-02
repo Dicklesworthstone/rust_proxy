@@ -140,17 +140,55 @@ pub(crate) async fn lookup_socket_addrs(host: &str, port: u16) -> Result<Vec<Soc
     lookup_socket_addrs_with_slots(host, port, &SYSTEM_LOOKUP_SLOTS).await
 }
 
+/// A local admission failure provides no evidence about the remote endpoint.
+/// Keep it typed through transport contexts so health can defer the observation.
+#[derive(Debug)]
+pub(crate) struct ProbeDnsCapacityUnavailable;
+
+impl std::fmt::Display for ProbeDnsCapacityUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Local DNS capacity is occupied; probe deferred before resolution")
+    }
+}
+
+impl std::error::Error for ProbeDnsCapacityUnavailable {}
+
 /// Health, ping and diagnostic lookups cannot consume the capacity reserved
 /// for live tunnels, even when a native resolver outlives its probe deadline.
+/// Reject local saturation before waiting so an endpoint's transport deadline
+/// cannot turn a worker admission delay into a false health failure.
 pub(crate) async fn lookup_probe_socket_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
-    lookup_socket_addrs_with_quotas(
-        host,
-        port,
+    if let Ok(address) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(address, port)]);
+    }
+    let host = host.to_owned();
+    bounded_probe_system_lookup(
         &SYSTEM_LOOKUP_SLOTS,
-        Some(&NON_FORWARDING_LOOKUP_SLOTS),
-        None,
+        &NON_FORWARDING_LOOKUP_SLOTS,
+        move || Ok((host.as_str(), port).to_socket_addrs()?.collect()),
     )
     .await
+}
+
+async fn bounded_probe_system_lookup(
+    slots: &'static Semaphore,
+    non_forwarding_slots: &'static Semaphore,
+    lookup: impl FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+) -> Result<Vec<SocketAddr>> {
+    let non_forwarding_slot = non_forwarding_slots
+        .try_acquire()
+        .map_err(|_| ProbeDnsCapacityUnavailable)?;
+    let slot = slots
+        .try_acquire()
+        .map_err(|_| ProbeDnsCapacityUnavailable)?;
+    // Both permits belong to the native worker, including after the probe's
+    // caller times out. A failed admission spawns no work and releases any
+    // quota already acquired.
+    Ok(tokio::task::spawn_blocking(move || {
+        let _slots = (slot, non_forwarding_slot);
+        lookup()
+    })
+    .await??)
 }
 
 /// Routing batches and provider feeds share a smaller quota before entering
@@ -359,6 +397,56 @@ pub async fn resolve_ipv4(domains: &[String]) -> Result<HashSet<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn probe_admission_rejects_local_contention_without_spawning_work() -> Result<()> {
+        static GLOBAL: Semaphore = Semaphore::const_new(1);
+        static NON_FORWARDING: Semaphore = Semaphore::const_new(1);
+        for occupy_global in [false, true] {
+            let occupied = if occupy_global {
+                GLOBAL.acquire().await?
+            } else {
+                NON_FORWARDING.acquire().await?
+            };
+            let (entered, mut observed) = tokio::sync::oneshot::channel();
+            let error = tokio::time::timeout(
+                Duration::from_millis(100),
+                bounded_probe_system_lookup(&GLOBAL, &NON_FORWARDING, move || {
+                    let _ = entered.send(());
+                    Ok(Vec::new())
+                }),
+            )
+            .await?
+            .expect_err("saturated local DNS admitted a probe");
+            assert!(error.is::<ProbeDnsCapacityUnavailable>());
+            assert_eq!(
+                observed.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed),
+                "a rejected probe submitted native resolver work"
+            );
+            assert_eq!(GLOBAL.available_permits(), usize::from(!occupy_global));
+            assert_eq!(
+                NON_FORWARDING.available_permits(),
+                usize::from(occupy_global)
+            );
+            drop(occupied);
+            assert_eq!(GLOBAL.available_permits(), 1);
+            assert_eq!(NON_FORWARDING.available_permits(), 1);
+        }
+
+        // Once admitted, a real native resolver error remains an endpoint
+        // failure, with its I/O cause intact through the worker join.
+        let error = bounded_probe_system_lookup(&GLOBAL, &NON_FORWARDING, || {
+            Err(std::io::Error::other("native resolver failure"))
+        })
+        .await
+        .expect_err("resolver failure was lost");
+        assert!(!error.is::<ProbeDnsCapacityUnavailable>());
+        assert!(error.is::<std::io::Error>());
+        assert_eq!(GLOBAL.available_permits(), 1);
+        assert_eq!(NON_FORWARDING.available_permits(), 1);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn cancelled_background_resolver_preserves_foreground_capacity() {
@@ -677,10 +765,15 @@ mod tests {
                 connect(direct, "localhost", port),
             )
             .await;
-            anyhow::ensure!(
-                result.is_err(),
-                "connector bypassed the shared resolver budget (direct={direct}): {result:?}"
-            );
+            if direct {
+                let error = result?.expect_err("direct probe bypassed the shared resolver budget");
+                assert!(error.is::<ProbeDnsCapacityUnavailable>());
+            } else {
+                anyhow::ensure!(
+                    result.is_err(),
+                    "forwarding connector bypassed the shared resolver budget: {result:?}"
+                );
+            }
             assert!(
                 tokio::time::timeout(Duration::from_millis(30), listener.accept())
                     .await
@@ -701,10 +794,13 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_probe_dns_preserves_live_hostname_tunnels() -> Result<()> {
-        use crate::config::{HealthCheckTarget, ProxyAuth, ProxyConfig};
+        use crate::config::{AppConfig, HealthCheckTarget, ProxyAuth, ProxyConfig};
         use crate::proxy::{RetryConfig, UpstreamProxy};
+        use crate::state::{HealthStatus, RuntimeState, StateStore};
+        use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
+        use tokio::sync::watch;
 
         const CHILD_MARKER: &str = "RUST_PROXY_TEST_PROBE_DNS_BUDGET_CHILD";
         const TEST_NAME: &str = "dns::tests::stalled_probe_dns_preserves_live_hostname_tunnels";
@@ -736,18 +832,27 @@ mod tests {
         async fn stall_native_lookup(background: bool) -> Result<std::sync::mpsc::Sender<()>> {
             let (started, running) = tokio::sync::oneshot::channel();
             let (release, blocker) = std::sync::mpsc::channel();
-            let task = tokio::spawn(bounded_system_lookup_with_quotas(
-                &SYSTEM_LOOKUP_SLOTS,
-                Some(&NON_FORWARDING_LOOKUP_SLOTS),
-                background.then_some(&BACKGROUND_LOOKUP_SLOTS),
-                move || {
-                    let _ = started.send(());
-                    // Dropping the sender also releases this worker if an
-                    // assertion fails, so runtime shutdown cannot hang.
-                    let _ = blocker.recv();
-                    Ok(Vec::new())
-                },
-            ));
+            let lookup = move || {
+                let _ = started.send(());
+                // Dropping the sender also releases this worker if an
+                // assertion fails, so runtime shutdown cannot hang.
+                let _ = blocker.recv();
+                Ok(Vec::new())
+            };
+            let task = if background {
+                tokio::spawn(bounded_system_lookup_with_quotas(
+                    &SYSTEM_LOOKUP_SLOTS,
+                    Some(&NON_FORWARDING_LOOKUP_SLOTS),
+                    Some(&BACKGROUND_LOOKUP_SLOTS),
+                    lookup,
+                ))
+            } else {
+                tokio::spawn(bounded_probe_system_lookup(
+                    &SYSTEM_LOOKUP_SLOTS,
+                    &NON_FORWARDING_LOOKUP_SLOTS,
+                    lookup,
+                ))
+            };
             tokio::time::timeout(Duration::from_secs(2), running).await??;
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
@@ -789,6 +894,7 @@ mod tests {
                 );
                 server?;
                 assert!(health.success, "probe failed: {:?}", health.failure_reason);
+                assert!(!health.deferred);
                 Ok::<_, anyhow::Error>(())
             })
             .await?
@@ -829,9 +935,8 @@ mod tests {
             MAX_CONCURRENT_DNS - MAX_NON_FORWARDING_DNS,
         );
 
-        // Actual health consumers must queue behind the non-forwarding quota.
-        // Failure alone is not enough: a bypassed quota could open TCP and then
-        // time out awaiting a response, so also require no accepted connection.
+        // Local saturation must defer every real health path before its
+        // endpoint deadline, without opening a socket or recording a failure.
         for target in [
             connect_target.clone(),
             HealthCheckTarget::Get {
@@ -841,8 +946,13 @@ mod tests {
                 url: "https://target.invalid/health".into(),
             },
         ] {
-            let health = crate::health::check_proxy_health(&proxy, 100, &target).await;
+            let health = tokio::time::timeout(
+                Duration::from_millis(250),
+                crate::health::check_proxy_health(&proxy, 5000, &target),
+            )
+            .await?;
             assert!(!health.success);
+            assert!(health.deferred, "{:?}", health.failure_reason);
             assert!(
                 tokio::time::timeout(Duration::from_millis(30), listener.accept())
                     .await
@@ -853,17 +963,16 @@ mod tests {
             host: "localhost".into(),
             port,
         };
-        assert!(
-            !crate::health::check_target_reachable(100, &direct_target)
-                .await
-                .success
-        );
-        assert!(tokio::time::timeout(
+        let direct = crate::health::check_target_reachable(100, &direct_target).await;
+        assert!(!direct.success);
+        assert!(direct.deferred);
+        let probe_error = tokio::time::timeout(
             Duration::from_millis(100),
             crate::proxy::connect_probe_tcp("localhost", port),
         )
-        .await
-        .is_err());
+        .await?
+        .expect_err("probe bypassed its DNS quota");
+        assert!(probe_error.is::<ProbeDnsCapacityUnavailable>());
         assert!(
             tokio::time::timeout(Duration::from_millis(30), listener.accept())
                 .await
@@ -878,6 +987,58 @@ mod tests {
         numeric_peer.read_exact(&mut numeric_payload).await?;
         assert_eq!(&numeric_payload, b"numeric");
         drop((numeric, numeric_peer));
+        let mut numeric_proxy = proxy.clone();
+        numeric_proxy.url = format!("http://127.0.0.1:{port}");
+        assert_probe_works(&numeric_proxy, &connect_target, &listener).await?;
+
+        // Exercise the real scheduling/publication loop while every probe DNS
+        // worker is still blocked. A local deferral must preserve the last
+        // endpoint observation instead of driving failover or fail-closed.
+        let id = &proxy.id;
+        let state = Arc::new(StateStore::new_for_testing());
+        state
+            .record_health_check(id, true, Some(5.0), None, 1)
+            .await;
+        let prior_stats = state.get_all_stats().await;
+        let prior_latency = state.get_latency(id).await;
+        let runtime = RuntimeState::new(Some(id.clone()));
+        runtime
+            .update_degradation_state(std::slice::from_ref(id), 0)
+            .await;
+        crate::metrics::record_health_check(id, true, 0.005);
+        let healthy = crate::metrics::HEALTH_CHECKS.with_label_values(&[id, "healthy"]);
+        let unhealthy = crate::metrics::HEALTH_CHECKS.with_label_values(&[id, "unhealthy"]);
+        let deferred = crate::metrics::HEALTH_CHECKS.with_label_values(&[id, "deferred"]);
+        let latency = crate::metrics::HEALTH_CHECK_LATENCY.with_label_values(&[id]);
+        let gauge = crate::metrics::PROXY_HEALTH.with_label_values(&[id]);
+        let prior_healthy = healthy.get();
+        let prior_unhealthy = unhealthy.get();
+        let prior_deferred = deferred.get();
+        let prior_samples = latency.get_sample_count();
+        let mut config = AppConfig {
+            proxies: vec![proxy.clone()],
+            active_proxy: Some(id.clone()),
+            ..AppConfig::default()
+        };
+        config.settings.health_check_target = connect_target.clone();
+        config.settings.health_check_interval_secs = 60;
+        config.settings.health_check_timeout_ms = 1000;
+        config.settings.consecutive_failures_threshold = 1;
+        config.settings.degradation_delay_secs = 0;
+        let (_config_tx, config_rx) = watch::channel(Arc::new(config));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let health_task = tokio::spawn(crate::health::health_check_loop(
+            config_rx,
+            state.clone(),
+            runtime.clone(),
+            stop_rx,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while deferred.get() == prior_deferred {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
 
         // Live traffic uses a hostname, not the numeric fast path: it must
         // establish the authenticated tunnel and carry exact application bytes
@@ -911,6 +1072,25 @@ mod tests {
             MAX_CONCURRENT_DNS - MAX_NON_FORWARDING_DNS,
         );
 
+        // A second scheduled deferral proves retries progress independently
+        // of the ordinary sixty-second cadence. Neither one is health data.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while deferred.get() < prior_deferred + 2.0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert_eq!(state.get_all_stats().await, prior_stats);
+        assert_eq!(state.get_health_status(id).await, HealthStatus::Healthy);
+        assert_eq!(state.get_latency(id).await, prior_latency);
+        assert!(state.latest_health_check_succeeded(id).await);
+        assert_eq!(runtime.get_effective_proxy().await.as_ref(), Some(id));
+        assert!(!runtime.is_degraded().await);
+        assert_eq!(healthy.get(), prior_healthy);
+        assert_eq!(unhealthy.get(), prior_unhealthy);
+        assert_eq!(latency.get_sample_count(), prior_samples);
+        assert_eq!(gauge.get(), 1.0);
+
         for release in releases {
             release.send(())?;
         }
@@ -928,6 +1108,25 @@ mod tests {
             MAX_BACKGROUND_DNS
         );
         drop(recovered);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::try_join!(reply_to_connect(&listener, false), async {
+                while healthy.get() == prior_healthy
+                    || state.get_all_stats().await[id].last_health_check
+                        == prior_stats[id].last_health_check
+                {
+                    tokio::task::yield_now().await;
+                }
+                Ok::<_, anyhow::Error>(())
+            },)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert_eq!(unhealthy.get(), prior_unhealthy);
+        assert_eq!(healthy.get(), prior_healthy + 1.0);
+        assert_eq!(latency.get_sample_count(), prior_samples + 1);
+        assert_eq!(state.get_health_status(id).await, HealthStatus::Healthy);
+        stop_tx.send(true)?;
+        tokio::time::timeout(Duration::from_secs(2), health_task).await??;
         assert_probe_works(&proxy, &connect_target, &listener).await?;
         assert_eq!(SYSTEM_LOOKUP_SLOTS.available_permits(), MAX_CONCURRENT_DNS);
         Ok(())

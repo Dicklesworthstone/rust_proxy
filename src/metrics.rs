@@ -91,7 +91,7 @@ pub static BYTES_RECEIVED: LazyLock<CounterVec> = LazyLock::new(|| {
 ///
 /// Labels:
 /// - `proxy`: Proxy ID
-/// - `result`: Check result ("healthy", "unhealthy", "timeout")
+/// - `result`: Check result ("healthy", "unhealthy", "deferred")
 pub static HEALTH_CHECKS: LazyLock<CounterVec> = LazyLock::new(|| {
     CounterVec::new(
         Opts::new("rust_proxy_health_checks_total", "Health check results"),
@@ -431,6 +431,15 @@ pub fn record_bytes(proxy_id: &str, sent: u64, received: u64) {
     BYTES_RECEIVED
         .with_label_values(&[proxy_id])
         .inc_by(received as f64);
+}
+
+/// Record local admission contention without publishing endpoint health,
+/// failure counts or a latency observation.
+#[inline]
+pub fn record_health_check_deferred(proxy_id: &str) {
+    HEALTH_CHECKS
+        .with_label_values(&[proxy_id, "deferred"])
+        .inc();
 }
 
 /// Record a health check result.
