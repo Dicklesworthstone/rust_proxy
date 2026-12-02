@@ -561,6 +561,117 @@ async fn sigterm_bounds_final_flush_with_a_stalled_native_state_reader() -> Resu
 }
 
 #[tokio::test]
+async fn startup_persistence_waits_are_interruptible_and_bounded() -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+
+    require_non_root();
+    let mock = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    // Interrupt both native startup readers, and independently exercise the
+    // service publication deadline without sending a stop signal.
+    for (filename, signal) in [
+        ("state.json", Some("-TERM")),
+        ("runtime.json", Some("-INT")),
+        ("runtime.json", None),
+    ] {
+        let listen_port = free_listen_port();
+        let home = write_test_config(mock.port, listen_port)?;
+        let state_dir = home._temp.path().join(".state/rust_proxy");
+        std::fs::create_dir_all(&state_dir)?;
+        if filename != "state.json" {
+            std::fs::write(state_dir.join("state.json"), b"{\"proxies\":{}}\n")?;
+        }
+        let stalled_path = state_dir.join(filename);
+        let fifo_path = std::ffi::CString::new(stalled_path.as_os_str().as_bytes())?;
+        // SAFETY: this live NUL-terminated path names a new fixture FIFO.
+        anyhow::ensure!(
+            unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) } == 0,
+            "cannot create startup FIFO: {}",
+            std::io::Error::last_os_error()
+        );
+        let notify_path = home._temp.path().join("startup-notify");
+        let receiver = std::os::unix::net::UnixDatagram::bind(&notify_path)?;
+        receiver.set_nonblocking(true)?;
+        let stderr_path = home._temp.path().join("startup-persistence.stderr.log");
+        let mut child = daemon_command(&home, true, &stderr_path)?
+            .env("NOTIFY_SOCKET", &notify_path)
+            .spawn()?;
+        let result: Result<()> = async {
+            // A successful nonblocking writer open proves the actual daemon
+            // worker reached the FIFO. Retain it without supplying bytes or
+            // EOF until after the process exits; no mock timeout releases it.
+            let entered_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let _writer = loop {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&stalled_path)
+                {
+                    Ok(writer) => break writer,
+                    Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {}
+                    Err(error) => return Err(error).context("open startup FIFO writer"),
+                }
+                anyhow::ensure!(
+                    child.try_wait()?.is_none(),
+                    "daemon exited before entering {filename}"
+                );
+                anyhow::ensure!(
+                    tokio::time::Instant::now() < entered_deadline,
+                    "startup worker never entered {filename}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            };
+
+            if let Some(signal) = signal {
+                shutdown_with_signal(&mut child, signal)?;
+            } else {
+                let status = tokio::time::timeout(Duration::from_secs(15), async {
+                    loop {
+                        if let Some(status) = child.try_wait()? {
+                            break Ok::<_, anyhow::Error>(status);
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .context("initial readiness publication never reached its deadline")??;
+                anyhow::ensure!(
+                    status.code().is_some_and(|code| code != 0),
+                    "unpublished readiness must fail startup: {status}"
+                );
+                anyhow::ensure!(
+                    read_stderr(&stderr_path)
+                        .contains("Initial service status exceeded its ten-second startup budget"),
+                    "startup did not report its own publication deadline"
+                );
+            }
+
+            let mut message = [0; 128];
+            anyhow::ensure!(
+                receiver.recv(&mut message).unwrap_err().kind() == std::io::ErrorKind::WouldBlock,
+                "systemd received readiness before the required publication"
+            );
+            anyhow::ensure!(
+                TcpStream::connect(("127.0.0.1", listen_port)).await.is_err(),
+                "startup cancellation left the listener open"
+            );
+            anyhow::ensure!(
+                std::fs::symlink_metadata(&stalled_path)?.file_type().is_fifo(),
+                "startup replaced the stalled fixture instead of bounding its wait"
+            );
+            Ok(())
+        }
+        .await;
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result.with_context(|| format!("{filename}, {signal:?}: {}", read_stderr(&stderr_path)))?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn occupied_listener_and_invalid_config_fail_startup() -> Result<()> {
     require_non_root();
     let mock = MockProxy::new(0, MockBehavior::TunnelEcho).await?;

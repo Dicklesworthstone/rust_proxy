@@ -5145,7 +5145,17 @@ async fn run_daemon() -> Result<()> {
             "Refusing to start without known upstream routes. Fix name resolution, then retry",
         )?;
 
-    let state = Arc::new(StateStore::load().await?);
+    // A native state reader can outlive cancellation (for example on a
+    // stalled filesystem). Keep startup responsive before any listener or
+    // firewall resources exist, just as during network discovery.
+    let initial_state = tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(10), StateStore::load()) => {
+            result.context("Initial state load exceeded its ten-second startup budget")??
+        }
+        _ = sigint.recv() => return Ok(()),
+        _ = sigterm.recv() => return Ok(()),
+    };
+    let state = Arc::new(initial_state);
     if let Some(ref id) = active_id {
         state.record_activated(id, chrono::Utc::now()).await;
     }
@@ -5310,16 +5320,25 @@ async fn run_daemon() -> Result<()> {
         // The listener and optional metrics endpoint are bound, routing is
         // committed, and status must describe this PID when systemctl returns.
         // Keep failure before worker spawn so DaemonResources rolls back.
-        publish_live_runtime(
+        let publication = publish_live_runtime(
             &runtime_state,
             &state,
             &load_balancer,
             &identity,
             &watch_config_path,
             test_mode,
-        )
-        .await
-        .context("Could not publish initial service status")?;
+        );
+        // Never report READY while the required observation is unpublished,
+        // and never let its native writer postpone stop signals or rollback.
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(10), publication) => {
+                result
+                    .context("Initial service status exceeded its ten-second startup budget")?
+                    .context("Could not publish initial service status")?;
+            }
+            _ = sigint.recv() => return Ok(()),
+            _ = sigterm.recv() => return Ok(()),
+        }
         socket
             .send(b"READY=1")
             .context("Failed to notify systemd of daemon readiness")?;
