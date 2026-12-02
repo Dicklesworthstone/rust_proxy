@@ -365,6 +365,10 @@ retargeting the link updates the watches automatically. Valid changes apply
 without restarting the process or dropping
 existing tunnels. New tunnels use the applied configuration. Invalid files or
 failed routing updates produce a warning and preserve the last good state.
+Configuration inputs must be regular UTF-8 files of at most 32 MiB. Symlinks
+to regular files remain supported. FIFOs, devices, directories, and oversized
+inputs are rejected; a FIFO without a writer cannot block the reload owner
+or prevent normal shutdown.
 
 | Configuration fields | Reload policy |
 |---|---|

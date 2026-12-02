@@ -1976,3 +1976,83 @@ async fn invalid_config_edit_keeps_last_known_good() -> Result<()> {
 
     Ok(())
 }
+
+/// A config path can be replaced by an editor or symlink retarget. A FIFO
+/// without a writer must be rejected before opening it can pin the routing
+/// owner, which would otherwise keep SIGTERM waiting ahead of firewall cleanup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fifo_config_reload_keeps_forwarding_and_sigterm_remains_bounded() -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    require_non_root();
+    let proxy = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let listen_port = free_listen_port();
+    let home = write_test_config(proxy.port, listen_port, "fifo-control")?;
+    let stderr_path = home.temp.path().join("fifo-daemon.stderr.log");
+    let mut child = ChildGuard(spawn_daemon(&home, &stderr_path)?);
+    let address = ([127, 0, 0, 1], listen_port).into();
+    wait_for_listener(address, &home, &mut child).await?;
+    tunnel_attempt(address).await?;
+    let initial = reload_fields_status(&home)?;
+    let generation = reload_fields_generation(&initial)?;
+
+    let fifo_path = home.config_path.with_extension("fifo");
+    let fifo_name = std::ffi::CString::new(fifo_path.as_os_str().as_bytes())?;
+    // SAFETY: fifo_name is a live, terminated path inside this test's private
+    // directory. No process opens a writer, so a blocking read cannot finish.
+    if unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("create config FIFO");
+    }
+    std::fs::rename(&home.config_path, home.config_path.with_extension("saved"))?;
+    std::fs::rename(&fifo_path, &home.config_path)?;
+    // SAFETY: ChildGuard owns this unreaped child; the PID cannot be reused.
+    anyhow::ensure!(
+        unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGHUP) } == 0,
+        "could not request reload of the owned daemon"
+    );
+
+    // Read the daemon's independent observation file instead of asking a CLI
+    // process to read the replaced config too. Always exercise shutdown before
+    // asserting rejection, so the original regression fails on its actual hang.
+    let runtime_path = home.temp.path().join(".state/rust_proxy/runtime.json");
+    let rejected = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            assert_alive(&mut child.0, "FIFO reload");
+            let snapshot: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&runtime_path)?)?;
+            if snapshot["applied"]["last_reload_result"] == "rejected" {
+                return Ok::<_, anyhow::Error>(snapshot);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    let traffic = tunnel_attempt(address).await;
+    // SAFETY: the child is still owned and unreaped, as above.
+    anyhow::ensure!(
+        unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM) } == 0,
+        "could not stop the owned daemon"
+    );
+    let exited = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(status) = child.0.try_wait()? {
+                return Ok::<_, anyhow::Error>(status);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "FIFO config reload prevented SIGTERM shutdown\n{}",
+            read_stderr(&stderr_path)
+        )
+    })??;
+    anyhow::ensure!(exited.success(), "FIFO reload daemon exited with {exited}");
+    traffic.context("FIFO reload interrupted last-known-good forwarding")?;
+    let rejected = rejected.context("FIFO config was not rejected within three seconds")??;
+    assert_eq!(rejected["applied"]["config_generation"], generation);
+    assert!(read_stderr(&stderr_path).contains("keeping last-known-good"));
+    assert!(TcpStream::connect(address).await.is_err());
+    Ok(())
+}

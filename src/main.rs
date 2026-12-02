@@ -4494,7 +4494,7 @@ fn changed_restart_required_settings(old: &Settings, new: &Settings) -> Vec<&'st
 /// Load an existing config from an explicit path. Checking and reloads must
 /// report a missing file rather than silently validating a default config.
 fn load_config_for_reload(path: &std::path::Path) -> Result<AppConfig> {
-    let content = std::fs::read_to_string(path)
+    let content = config::read_config_text(path)
         .with_context(|| format!("Failed reading config {}", path.display()))?;
     config::parse_config_text(&content, path)
 }
@@ -4531,7 +4531,7 @@ fn prepare_config_reload(
         Ok(config) => config,
         Err(err) => {
             tracing::warn!(
-                error = %err,
+                error = %format_args!("{err:#}"),
                 path = %path.display(),
                 "Config reload could not read/parse file; keeping last-known-good configuration"
             );

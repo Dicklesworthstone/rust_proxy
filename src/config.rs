@@ -2,12 +2,49 @@ use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 const APP_QUALIFIER: &str = "dev";
 const APP_ORG: &str = "rustproxy";
 const APP_NAME: &str = "rust_proxy";
+// Leave room for even 65,536 maximum-length target names and their metadata.
+const MAX_CONFIG_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Inspect and read the same nonblocking-opened regular file. Symlinks and
+/// atomic editor replacements remain supported without a path/open race.
+pub(crate) fn read_config_text(path: &std::path::Path) -> std::io::Result<String> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Configuration must be a regular file",
+        ));
+    }
+    if metadata.len() > MAX_CONFIG_BYTES {
+        return Err(config_size_error());
+    }
+    // Bound actual bytes too: regular files can grow after metadata inspection.
+    let mut content = String::new();
+    file.take(MAX_CONFIG_BYTES + 1).read_to_string(&mut content)?;
+    if content.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(config_size_error());
+    }
+    Ok(content)
+}
+
+fn config_size_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "Configuration exceeds the 32 MiB input limit",
+    )
+}
 
 /// One immutable selection shared by every command, daemon task and service
 /// renderer. Explicit CLI paths never require mutating the process environment.
@@ -1209,7 +1246,7 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn load() -> Result<Self> {
         let path = config_path()?;
-        let content = match fs::read_to_string(&path) {
+        let content = match read_config_text(&path) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default())
@@ -1352,13 +1389,7 @@ impl ConfigHolder {
 
     /// Load config from a specific path and create a holder.
     pub fn load_from(path: PathBuf) -> Result<Self> {
-        let config = if path.exists() {
-            let content = fs::read_to_string(&path)
-                .with_context(|| format!("Failed reading config {}", path.display()))?;
-            parse_config_text(&content, &path)?
-        } else {
-            AppConfig::default()
-        };
+        let config = Self::load_config_from_path(&path)?;
         Ok(Self::new(config, path))
     }
 
@@ -1451,11 +1482,16 @@ impl ConfigHolder {
 
     /// Load config from a specific path (internal helper).
     fn load_config_from_path(path: &PathBuf) -> Result<AppConfig> {
-        if !path.exists() {
-            return Ok(AppConfig::default());
-        }
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("Failed reading config {}", path.display()))?;
+        let content = match read_config_text(path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(AppConfig::default());
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Failed reading config {}", path.display()));
+            }
+        };
         let config = parse_config_text(&content, path)?;
         Ok(config)
     }
@@ -2005,6 +2041,106 @@ fn diff_settings(old: &Settings, new: &Settings, diff: &mut ConfigDiff) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn config_reader_follows_regular_symlinks_and_atomic_replacements() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let path = work.join("config.toml");
+        let alias = work.join("alias.toml");
+        let first = "# first config\ntargets = []\n";
+        let second = "# replacement config\ntargets = [\"example.com\"]\n";
+        fs::write(&path, first)?;
+        std::os::unix::fs::symlink(&path, &alias)?;
+        assert_eq!(read_config_text(&path)?, first);
+        assert_eq!(read_config_text(&alias)?, first);
+        let replacement = work.join("next.toml");
+        fs::write(&replacement, second)?;
+        fs::rename(&path, work.join("previous.toml"))?;
+        fs::rename(&replacement, &path)?;
+        assert_eq!(read_config_text(&alias)?, second);
+        let loaded = ConfigHolder::load_config_from_path(&alias)?;
+        assert_eq!(loaded.targets[0].domain(), "example.com");
+        Ok(())
+    }
+
+    #[test]
+    fn config_reader_rejects_nonregular_and_invalid_utf8_inputs() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        for path in [work.as_path(), std::path::Path::new("/dev/null")] {
+            assert_eq!(
+                read_config_text(path).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+        let invalid = work.join("invalid.toml");
+        fs::write(&invalid, [0xff, 0xfe])?;
+        assert_eq!(
+            read_config_text(&invalid).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let missing = work.join("missing.toml");
+        assert_eq!(
+            read_config_text(&missing).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        // Keep the optional-load contract while distinguishing unusable files.
+        let defaults = ConfigHolder::load_config_from_path(&missing)?;
+        assert_eq!(
+            defaults.settings.listen_port,
+            AppConfig::default().settings.listen_port
+        );
+        assert!(ConfigHolder::load_config_from_path(&work).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn config_reader_rejects_fifo_without_waiting_for_a_writer() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let work = tempfile::tempdir()?.keep();
+        let fifo = work.join("config.fifo");
+        let alias = work.join("config.toml");
+        let path = std::ffi::CString::new(fifo.as_os_str().as_bytes())?;
+        // SAFETY: a live, terminated pathname inside the test's private directory.
+        if unsafe { libc::mkfifo(path.as_ptr(), 0o600) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("create config FIFO");
+        }
+        std::os::unix::fs::symlink(&fifo, &alias)?;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = read_config_text(&fifo);
+            let linked = read_config_text(&alias);
+            let _ = sender.send((result, linked));
+        });
+        // A future regression must fail this test, not hang the whole suite.
+        // Detached native threads cannot keep the test process alive on failure.
+        let (result, linked) = receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .context("config reader waited for a FIFO writer")?;
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("config reader test worker panicked"))?;
+        for result in [result, linked] {
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn config_reader_enforces_the_input_limit_at_the_boundary() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let path = work.join("large.toml");
+        let file = fs::File::create(&path)?;
+        // A sparse file exercises the actual production limit without writing
+        // tens of megabytes of fixture data or allocating an oversized input.
+        file.set_len(MAX_CONFIG_BYTES)?;
+        assert_eq!(read_config_text(&path)?.len() as u64, MAX_CONFIG_BYTES);
+        file.set_len(MAX_CONFIG_BYTES + 1)?;
+        let error = read_config_text(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("32 MiB"));
+        Ok(())
+    }
 
     /// Serialize path-override mutations; environment variables are process-global.
     /// pub(crate) so other modules' tests (util service-file round trip)
