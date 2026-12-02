@@ -479,6 +479,10 @@ rust_proxy status --format toon
 
 Live output includes configuration and routing generations, source freshness,
 pending restart fields, the last reload result, health and selection observations.
+`daemon.snapshot.routing_latency_ms` maps applied proxy IDs to the recent latency
+estimates used by least-latency routing, in milliseconds. These estimates share
+the heartbeat's health observation and exclude proxies without a current usable
+measurement. They are separate from the cumulative averages in `proxy_health`.
 An invalid file does not hide the running daemon's last applied configuration.
 Offline output still shows available configuration and historical statistics.
 `rules_active` requires a complete owned routing generation: both reserved IPv4
@@ -686,6 +690,17 @@ without old samples dominating after a long uptime. The cumulative ping average
 and sample count shown in statistics remain historical totals. Recent estimates
 belong to the current daemon and endpoint configuration; restarting or replacing
 an endpoint clears them. Invalid latency measurements are ignored.
+
+Inspect the live estimates to understand least-latency selections:
+
+```bash
+rust_proxy status --json | jq '.daemon.snapshot.routing_latency_ms'
+```
+
+An unknown estimate is omitted; a measured zero remains a valid value. The map
+describes the applied configuration and is unavailable when there is no live
+snapshot. Health and the other eligibility rules still determine which proxies
+can be selected.
 
 ### Connection recovery
 

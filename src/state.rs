@@ -335,6 +335,9 @@ pub struct LiveRuntimeSnapshot {
     pub applied: AppliedRoutingSnapshot,
     pub runtime: RuntimeStateSnapshot,
     pub proxy_health: HashMap<String, ProxyStats>,
+    /// Recent estimates used for routing, independent of cumulative history.
+    #[serde(default)]
+    pub routing_latency_ms: HashMap<String, f64>,
     pub selections: crate::load_balancer::SelectionStats,
     // Shared internally, published separately once per routing generation.
     // Heartbeats and per-connection snapshots never clone the CIDR strings.
@@ -1209,21 +1212,23 @@ impl RuntimeState {
             .context("Runtime configuration not initialized")?;
         // The public surface publishes typed health observations, never opaque
         // transport error text that could carry credentials or a health path.
-        let health = applied
-            .config
-            .proxies
-            .iter()
-            .filter_map(|proxy| {
-                let stats = &observations.get(&proxy.id)?.stats;
-                Some((
-                    proxy.id.clone(),
-                    ProxyStats {
-                        last_failure_reason: None,
-                        ..stats.clone()
-                    },
-                ))
-            })
-            .collect();
+        let mut health = HashMap::new();
+        let mut routing_latency_ms = HashMap::new();
+        for proxy in &applied.config.proxies {
+            let Some(observation) = observations.get(&proxy.id) else {
+                continue;
+            };
+            health.insert(
+                proxy.id.clone(),
+                ProxyStats {
+                    last_failure_reason: None,
+                    ..observation.stats.clone()
+                },
+            );
+            if let Some(latency) = observation.latency_ewma_ms {
+                routing_latency_ms.insert(proxy.id.clone(), latency);
+            }
+        }
         reconcile_degradation_deadline(&mut inner, self.emit_degradation_events);
         inner.observation_sequence = inner.observation_sequence.saturating_add(1);
         Ok(LiveRuntimeSnapshot {
@@ -1238,6 +1243,7 @@ impl RuntimeState {
             applied,
             runtime: runtime_status_snapshot(&inner),
             proxy_health: health,
+            routing_latency_ms,
             selections,
             routing_inventory: inner.routing_inventory.clone(),
         })
@@ -2269,6 +2275,93 @@ mod tests {
         let persisted = &reopened.get_all_stats().await["changing"];
         assert_eq!(persisted.ping_samples, 1016);
         assert!((persisted.ping_avg_ms.unwrap() - 18_080.0 / 1016.0).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_snapshot_exposes_routing_latency_without_restoring_stale_history() -> Result<()> {
+        let state = StateStore::new_for_testing();
+        for _ in 0..1000 {
+            state.record_ping("changing", 10.0).await;
+        }
+        for _ in 0..8 {
+            state
+                .record_health_check("changing", true, Some(1000.0), None, 1)
+                .await;
+        }
+        state.record_ping("zero", 0.0).await;
+        state.record_ping("invalid", f64::NAN).await;
+        state.record_ping("removed", 1.0).await;
+        let mut config = crate::config::AppConfig {
+            proxies: ["changing", "zero", "invalid", "unknown"]
+                .into_iter()
+                .map(|id| crate::config::ProxyConfig {
+                    id: id.into(),
+                    url: "http://127.0.0.1:12345".into(),
+                    auth: crate::config::ProxyAuth::default(),
+                    health_check_url: None,
+                    priority: None,
+                    weight: 100,
+                })
+                .collect(),
+            ..crate::config::AppConfig::default()
+        };
+        let runtime = RuntimeState::new(None);
+        runtime
+            .record_applied_config(&config, Vec::new(), Vec::new(), 1, false, None)
+            .await;
+        let snapshot = runtime
+            .capture_live_snapshot(
+                ProcessIdentity::current()?,
+                PathBuf::from("/tmp/live-latency-config.toml"),
+                &state,
+                crate::load_balancer::LoadBalancer::new().get_stats(),
+                true,
+            )
+            .await?;
+        assert_eq!(snapshot.routing_latency_ms.len(), 2);
+        assert_eq!(snapshot.routing_latency_ms["zero"], 0.0);
+        assert_eq!(
+            Some(snapshot.routing_latency_ms["changing"]),
+            state.get_latency("changing").await
+        );
+        assert!(snapshot.routing_latency_ms["changing"] > 900.0);
+        assert!(snapshot.proxy_health["changing"].ping_avg_ms.unwrap() < 20.0);
+        assert_eq!(snapshot.proxy_health["changing"].ping_samples, 1008);
+        assert!(!snapshot.proxy_health.contains_key("removed"));
+
+        // Existing heartbeat files remain readable after adding the field;
+        // historical health statistics cannot fill a missing live estimate.
+        let mut old_format = serde_json::to_value(&snapshot)?;
+        old_format
+            .as_object_mut()
+            .unwrap()
+            .remove("routing_latency_ms");
+        let old_snapshot: LiveRuntimeSnapshot = serde_json::from_value(old_format)?;
+        assert!(old_snapshot.routing_latency_ms.is_empty());
+        assert_eq!(old_snapshot.proxy_health["changing"].ping_samples, 1008);
+
+        // Reload invalidates a replaced endpoint and removes a deleted proxy.
+        // Neither may reappear in the next generation's routing observations.
+        state.invalidate_observations(&["changing".into()]).await;
+        config.proxies[0].url = "http://127.0.0.1:23456".into();
+        config.proxies.retain(|proxy| proxy.id != "zero");
+        runtime
+            .record_applied_config(&config, Vec::new(), Vec::new(), 2, true, None)
+            .await;
+        let next = runtime
+            .capture_live_snapshot(
+                ProcessIdentity::current()?,
+                PathBuf::from("/tmp/live-latency-config.toml"),
+                &state,
+                crate::load_balancer::LoadBalancer::new().get_stats(),
+                true,
+            )
+            .await?;
+        assert!(next.routing_latency_ms.is_empty());
+        assert_eq!(next.applied.config_generation, 2);
+        assert_eq!(state.get_all_stats().await["changing"].ping_samples, 1008);
+        assert_eq!(snapshot.routing_latency_ms.len(), 2);
         Ok(())
     }
 

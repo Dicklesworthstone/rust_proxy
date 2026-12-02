@@ -1020,11 +1020,9 @@ async fn runtime_observation_reloads_keep_applied_truth_and_machine_secrets_out(
     .await?;
     assert_eq!(rejected["daemon_running"], true);
     assert!(rejected["configured_proxy"].is_null());
-    assert!(
-        rejected["configured_config_error"]
-            .as_str()
-            .is_some_and(|error| error.contains("Failed parsing config"))
-    );
+    assert!(rejected["configured_config_error"]
+        .as_str()
+        .is_some_and(|error| error.contains("Failed parsing config")));
     assert_eq!(rejected["applied_proxy"], "beta");
     assert_eq!(rejected["effective_proxy"], "beta");
     assert_eq!(
@@ -1120,11 +1118,9 @@ async fn runtime_observation_reloads_keep_applied_truth_and_machine_secrets_out(
     assert_eq!(pending.len(), 7);
     let requested: toml::Value = toml::from_str(&std::fs::read_to_string(&config_path)?)?;
     for (field, value) in &restart_fields {
-        assert!(
-            pending
-                .iter()
-                .any(|pending| pending.as_str() == Some(*field))
-        );
+        assert!(pending
+            .iter()
+            .any(|pending| pending.as_str() == Some(*field)));
         assert_eq!(
             reloaded_applied["config"]["settings"][*field],
             applied["config"]["settings"][*field]
@@ -2036,8 +2032,64 @@ async fn daemon_load_balancing_routes_without_samples_and_with_boundary_weights(
 
 /// Recent health measurements must steer actual tunnels after an upstream
 /// slows down, even while its cumulative latency average remains the lowest.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn least_latency_routing_adapts_to_slowdown_and_recovery() -> Result<()> {
+    async fn wait_for_recent_latency_ordering(
+        home: &TestHome,
+        daemon: &mut ManagedDaemon,
+        preferred: &str,
+        other: &str,
+    ) -> Result<serde_json::Value> {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut confirmed_samples: Option<[u64; 2]> = None;
+        loop {
+            anyhow::ensure!(daemon.0.try_wait()?.is_none(), "observed daemon exited");
+            let status = runtime_cli(home, &["status", "--json"])?;
+            let snapshot = &status["daemon"]["snapshot"];
+            let measurements = [preferred, other].map(|id| {
+                let health = &snapshot["proxy_health"][id];
+                if health["health_status"] != "healthy" {
+                    return None;
+                }
+                let samples = health["ping_samples"].as_u64()?;
+                let latency = snapshot["routing_latency_ms"][id].as_f64()?;
+                (samples >= 8 && latency.is_finite() && latency >= 0.0)
+                    .then_some((samples, latency))
+            });
+            if let [Some((preferred_samples, preferred_latency)), Some((other_samples, other_latency))] =
+                measurements
+            {
+                // Observe the same recent estimates the daemon uses to admit
+                // connections. Two fresh probe observations from both peers
+                // must maintain a meaningful margin; repeated heartbeat reads
+                // cannot manufacture stability or count as new measurements.
+                if other_latency - preferred_latency >= 25.0 {
+                    let samples = [preferred_samples, other_samples];
+                    if let Some(previous) = confirmed_samples {
+                        if samples
+                            .iter()
+                            .zip(previous)
+                            .all(|(now, before)| *now > before)
+                        {
+                            return Ok(status);
+                        }
+                    } else {
+                        confirmed_samples = Some(samples);
+                    }
+                } else {
+                    confirmed_samples = None;
+                }
+            } else {
+                confirmed_samples = None;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "recent latency ordering never stabilized for {preferred} before {other}: {status}"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
     require_non_root();
     let alpha = MockProxy::new(0, MockBehavior::DelayedTunnelEcho { latency_ms: 10 }).await?;
     let beta = MockProxy::new(0, MockBehavior::DelayedTunnelEcho { latency_ms: 120 }).await?;
@@ -2065,28 +2117,13 @@ async fn least_latency_routing_adapts_to_slowdown_and_recovery() -> Result<()> {
 
     // Warm a real history through successful CONNECT health probes. Native
     // TCP ping is disabled by the seam, so all samples describe usable tunnels.
-    let warm = wait_runtime(&home, &mut daemon, |status| {
-        ["alpha", "beta"].iter().all(|id| {
-            let stats = &status["daemon"]["snapshot"]["proxy_health"][id];
-            stats["ping_samples"]
-                .as_u64()
-                .is_some_and(|count| count >= 8)
-                && stats["health_status"] == "healthy"
-        })
-    })
-    .await?;
-    let warm_samples = warm["daemon"]["snapshot"]["proxy_health"]["alpha"]["ping_samples"]
-        .as_u64()
-        .context("warm alpha samples")?;
+    // The multi-thread runtime keeps the mock upstreams serving while the
+    // synchronous status CLI observes the independent daemon process.
+    wait_for_recent_latency_ordering(&home, &mut daemon, "alpha", "beta").await?;
     assert_runtime_tunnels(address, &alpha, &beta).await?;
 
     alpha.set_behavior(MockBehavior::DelayedTunnelEcho { latency_ms: 250 });
-    let slowed = wait_runtime(&home, &mut daemon, |status| {
-        status["daemon"]["snapshot"]["proxy_health"]["alpha"]["ping_samples"]
-            .as_u64()
-            .is_some_and(|count| count >= warm_samples + 4)
-    })
-    .await?;
+    let slowed = wait_for_recent_latency_ordering(&home, &mut daemon, "beta", "alpha").await?;
     let health = &slowed["daemon"]["snapshot"]["proxy_health"];
     let alpha_average = health["alpha"]["ping_avg_ms"]
         .as_f64()
@@ -2104,16 +2141,8 @@ async fn least_latency_routing_adapts_to_slowdown_and_recovery() -> Result<()> {
     // remain healthy, and their real request logs identify the relay recipient.
     assert_runtime_tunnels(address, &beta, &alpha).await?;
 
-    let slow_samples = health["alpha"]["ping_samples"]
-        .as_u64()
-        .context("slow alpha samples")?;
     alpha.set_behavior(MockBehavior::DelayedTunnelEcho { latency_ms: 10 });
-    wait_runtime(&home, &mut daemon, |status| {
-        status["daemon"]["snapshot"]["proxy_health"]["alpha"]["ping_samples"]
-            .as_u64()
-            .is_some_and(|count| count >= slow_samples + 6)
-    })
-    .await?;
+    wait_for_recent_latency_ordering(&home, &mut daemon, "alpha", "beta").await?;
     assert_runtime_tunnels(address, &alpha, &beta).await?;
     assert!(graceful_shutdown(&mut daemon.0)?.success());
     Ok(())
