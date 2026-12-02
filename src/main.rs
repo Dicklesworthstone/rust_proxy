@@ -5153,18 +5153,56 @@ async fn run_daemon() -> Result<()> {
         active_id.as_deref(),
     );
 
-    // Every selected upstream needs a known route generation. A partial
-    // startup lookup failure is unsafe too; refresh may retain a previously
-    // successful host, but startup has no such last-good exclusion.
+    // Establish the socket safety mechanism before deciding whether partial
+    // upstream discovery can be admitted. A marked daemon does not need an
+    // unresolved backup's IPv4 exclusions to keep its own sockets out of NAT.
+    // Keep this exact capability decision for installation and every refresh.
+    let (routing_self_exempt, bypass_mark) = if test_mode {
+        (None, None)
+    } else if proxy::can_set_so_mark() {
+        tracing::info!(
+            mark = format_args!("{:#x}", iptables::DIRECT_BYPASS_MARK),
+            "SO_MARK capability verified: daemon sockets will bypass the REDIRECT rule"
+        );
+        (
+            Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+            Some(iptables::DIRECT_BYPASS_MARK),
+        )
+    } else if matches!(
+        config.settings.degradation_policy,
+        config::DegradationPolicy::Direct
+    ) && config.settings.allow_direct_fallback
+    {
+        bail!(
+            "Direct degradation policy requires the SO_MARK capability \
+             (CAP_NET_ADMIN) to exempt the daemon's own connections from \
+             the REDIRECT rule. Without it, direct fallback would be \
+             re-redirected into this proxy in an unbounded loop. Refusing \
+             to install live firewall rules."
+        );
+    } else {
+        tracing::warn!(
+            "SO_MARK unavailable: all upstreams require known exclusions; the Direct \
+             degradation policy will be refused if it is ever triggered"
+        );
+        (None, None)
+    };
+
+    // Unmarked production sockets still require every upstream exclusion.
+    // An independently exempt daemon can retain a failed backup as stale,
+    // provided at least one upstream has a known route for usable startup.
     let upstream_outcomes = tokio::select! {
         outcomes = upstream_source_outcomes(&config) => outcomes?,
         _ = sigint.recv() => return Ok(()),
         _ = sigterm.recv() => return Ok(()),
     };
-    let (upstream_inventory, upstream_excludes) =
-        stage_upstream_outcomes(&RouteInventory::default(), upstream_outcomes).context(
-            "Refusing to start without known upstream routes. Fix name resolution, then retry",
-        )?;
+    let (upstream_inventory, upstream_excludes) = stage_upstream_outcomes(
+        &RouteInventory::default(),
+        upstream_outcomes,
+        routing_self_exempt,
+        test_mode,
+    )
+    .context("Refusing to start without known upstream routes. Fix name resolution, then retry")?;
 
     // A native state reader can outlive cancellation (for example on a
     // stalled filesystem). Keep startup responsive before any listener or
@@ -5255,7 +5293,6 @@ async fn run_daemon() -> Result<()> {
         return Ok(());
     };
     let mut target_inventory = RouteInventory::default();
-    let mut routing_self_exempt = None;
     if test_mode {
         tracing::info!("test mode: skipping firewall mutations (ipset/iptables)");
     } else {
@@ -5270,51 +5307,14 @@ async fn run_daemon() -> Result<()> {
             target_outcomes.context("Target outcomes missing during firewall publication")?,
         )?;
 
-        // Self-exemption: without it the daemon's own direct connections
-        // (Direct degradation policy) are REDIRECTed back into this listener
-        // and loop until fds run out. SO_MARK is precise — only sockets we
-        // marked ourselves are exempt; a uid exemption as root would exempt
-        // every root process on the machine, so it is deliberately not used
-        // for the root-run daemon.
-        let direct_enabled = matches!(
-            config.settings.degradation_policy,
-            config::DegradationPolicy::Direct
-        ) && config.settings.allow_direct_fallback;
-        let (self_exempt, bypass_mark) = if proxy::can_set_so_mark() {
-            tracing::info!(
-                mark = format_args!("{:#x}", iptables::DIRECT_BYPASS_MARK),
-                "SO_MARK self-exemption installed: daemon direct-connect \
-                 sockets bypass the REDIRECT rule"
-            );
-            (
-                Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
-                Some(iptables::DIRECT_BYPASS_MARK),
-            )
-        } else if direct_enabled {
-            bail!(
-                "Direct degradation policy requires the SO_MARK capability \
-                 (CAP_NET_ADMIN) to exempt the daemon's own connections from \
-                 the REDIRECT rule. Without it, direct fallback would be \
-                 re-redirected into this proxy in an unbounded loop. Refusing \
-                 to install live firewall rules."
-            );
-        } else {
-            tracing::warn!(
-                "SO_MARK unavailable: no self-exemption installed; the Direct \
-                 degradation policy will be refused if it is ever triggered"
-            );
-            (None, None)
-        };
-
         install_verified_startup_rules(
             &config,
             &target_inventory.entries(),
             &upstream_excludes,
-            self_exempt,
+            routing_self_exempt,
         )?;
         runtime_state.set_firewall_context(true, bypass_mark).await;
         proxy::set_daemon_firewall_context(bypass_mark, &upstream_excludes)?;
-        routing_self_exempt = self_exempt;
         upstream_inventory.publish_metrics(&RouteInventory::default());
     }
     let initial_sources = target_inventory
@@ -5858,11 +5858,24 @@ fn upstream_outcomes_from_report(
 fn stage_upstream_outcomes(
     previous: &RouteInventory,
     outcomes: Vec<SourceOutcome>,
+    self_exempt: Option<iptables::SelfExemption>,
+    test_mode: bool,
 ) -> Result<(RouteInventory, HashSet<String>)> {
     let mut candidate = previous.clone();
     let entries = candidate.apply(outcomes);
+    // A verified mark bypasses NAT independently of destination DNS. Preserve
+    // an unresolved backup's empty/stale source instead of rejecting working
+    // peers and unrelated target edits. The rootless seam has no NAT at all.
+    // An entirely unresolved pool is still unusable, and unmarked production
+    // must never publish an endpoint without a known exclusion generation.
+    let allow_partial = (test_mode
+        || matches!(self_exempt, Some(iptables::SelfExemption::Mark(mark)) if mark != 0))
+        && candidate
+            .sources
+            .values()
+            .any(|routes| routes.last_success_at.is_some());
     for (source, routes) in &candidate.sources {
-        if routes.last_success_at.is_none() {
+        if routes.last_success_at.is_none() && !allow_partial {
             bail!("No known route for {}; refusing configuration without a safe upstream exclusion generation", source.label());
         }
     }
@@ -5988,7 +6001,8 @@ fn commit_owned_routing_generation_with_budget(
     // refreshes whose unchanged source results would otherwise short-circuit.
     verify_owned_routing_generation(config, &old_entries, &old_excluded, self_exempt)?;
     let (next_targets, entries) = stage_target_outcomes(config, targets, target_outcomes)?;
-    let (next_upstreams, excluded) = stage_upstream_outcomes(upstreams, upstream_outcomes)?;
+    let (next_upstreams, excluded) =
+        stage_upstream_outcomes(upstreams, upstream_outcomes, self_exempt, false)?;
     let changed_exclusions = excluded != old_excluded;
     if changed_exclusions && self_exempt.is_none() && !old_excluded.is_subset(&excluded) {
         bail!("Removing upstream exclusions requires SO_MARK for in-flight configurations; restart the daemon with that capability");
@@ -7203,6 +7217,8 @@ mod tests {
                 RouteSource::Upstream("old.invalid".into()),
                 Err(anyhow::anyhow!("resolver outage")),
             )],
+            None,
+            false,
         )?;
         assert_eq!(entries, route_set(&["192.0.2.1"]));
         assert!(
@@ -7215,7 +7231,9 @@ mod tests {
             vec![(
                 RouteSource::Upstream("new.invalid".into()),
                 Err(anyhow::anyhow!("resolver outage"))
-            )]
+            )],
+            None,
+            false,
         )
         .is_err());
         let report = dns::DnsResolutionReport {
@@ -7227,6 +7245,8 @@ mod tests {
         let (ipv6, exclusions) = stage_upstream_outcomes(
             &previous,
             upstream_outcomes_from_report(vec!["ipv6.invalid".into()], &report),
+            None,
+            false,
         )?;
         assert!(exclusions.is_empty());
         assert_eq!(ipv6.sources.len(), 1);
@@ -7234,6 +7254,115 @@ mod tests {
             .sources
             .values()
             .all(|source| source.last_error.is_none()));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_upstream_discovery_requires_verified_independent_bypass() -> Result<()> {
+        for (exemption, test_mode, accepted) in [
+            (None, false, false),
+            (Some(iptables::SelfExemption::Mark(0)), false, false),
+            (
+                Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+                false,
+                true,
+            ),
+            (None, true, true),
+        ] {
+            let failed = RouteSource::Upstream("admission-backup.invalid".into());
+            let result = stage_upstream_outcomes(
+                &RouteInventory::default(),
+                vec![
+                    (
+                        RouteSource::Upstream("working.invalid".into()),
+                        Ok(route_set(&["192.0.2.8"])),
+                    ),
+                    (
+                        failed.clone(),
+                        Err(anyhow::anyhow!("controlled DNS failure")),
+                    ),
+                ],
+                exemption,
+                test_mode,
+            );
+            assert_eq!(result.is_ok(), accepted);
+            if accepted {
+                let (inventory, entries) = result?;
+                assert_eq!(entries, route_set(&["192.0.2.8"]));
+                let source = &inventory.sources[&failed];
+                assert!(source.entries.is_empty());
+                assert!(source.last_success_at.is_none());
+                assert!(source.last_error.is_some());
+                let snapshot = inventory
+                    .snapshot_sources()
+                    .into_iter()
+                    .find(|source| source.source == failed.label())
+                    .expect("failed source provenance must remain published");
+                assert!(snapshot.stale);
+                assert_eq!(snapshot.entry_count, 0);
+                assert!(snapshot.last_success_at.is_none());
+            }
+            // Independent bypass is a socket-safety guarantee, not a claim
+            // that an entirely unresolved pool provides usable service.
+            assert!(stage_upstream_outcomes(
+                &RouteInventory::default(),
+                vec![(failed, Err(anyhow::anyhow!("controlled DNS failure")))],
+                exemption,
+                test_mode,
+            )
+            .is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn marked_routing_refresh_keeps_working_routes_when_a_new_backup_cannot_resolve() -> Result<()>
+    {
+        for marked in [false, true] {
+            let (config, mut targets, mut upstreams) = owner_fixture();
+            if !marked {
+                ROUTING_BACKEND.with(|backend| backend.borrow_mut().drift(RoutingDrift::Mark));
+            }
+            let failed = RouteSource::Upstream("refresh-backup.invalid".into());
+            let result = iptables::with_test_spawn(routing_backend, || {
+                commit_owned_routing_generation(
+                    &config,
+                    &mut targets,
+                    &mut upstreams,
+                    vec![(
+                        RouteSource::Domain("owner-target.invalid".into()),
+                        Ok(route_set(&["198.51.100.2"])),
+                    )],
+                    vec![
+                        (
+                            RouteSource::Upstream("old.invalid".into()),
+                            Ok(route_set(&["192.0.2.1"])),
+                        ),
+                        (
+                            failed.clone(),
+                            Err(anyhow::anyhow!("controlled DNS failure")),
+                        ),
+                    ],
+                    marked.then_some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+                )
+            });
+            if marked {
+                result?;
+                assert_eq!(targets.entries(), route_set(&["198.51.100.2"]));
+                let source = &upstreams.sources[&failed];
+                assert!(source.entries.is_empty());
+                assert!(source.last_success_at.is_none());
+                assert!(source.last_error.is_some());
+            } else {
+                assert!(result.is_err());
+                assert_eq!(targets.entries(), route_set(&["198.51.100.1"]));
+                assert!(!upstreams.sources.contains_key(&failed));
+            }
+            assert_eq!(upstreams.entries(), route_set(&["192.0.2.1"]));
+            ROUTING_BACKEND.with(|backend| {
+                assert_eq!(backend.borrow().members, targets.entries());
+            });
+        }
         Ok(())
     }
 
@@ -7256,6 +7385,8 @@ mod tests {
         let (inventory, exclusions) = stage_upstream_outcomes(
             &RouteInventory::default(),
             upstream_outcomes_from_report(vec![host.clone()], &report),
+            None,
+            false,
         )?;
         assert_eq!(exclusions, route_set(&["192.0.2.8"]));
         let source = &inventory.sources[&RouteSource::Upstream(host)];

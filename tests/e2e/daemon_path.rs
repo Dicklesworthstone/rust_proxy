@@ -773,6 +773,128 @@ async fn unresolved_upstream_refuses_startup_without_opening_listener() -> Resul
     Ok(())
 }
 
+/// A failed backup must not take a working selection offline when the daemon
+/// has no interception rules. Kernel admission is covered separately by the
+/// marked versus unmarked routing-generation tests.
+#[tokio::test]
+async fn unresolved_backup_preserves_startup_reload_and_selected_proxy_traffic() -> Result<()> {
+    require_non_root();
+    let first = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let next = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    let home = write_test_config(first.port, port)?;
+    let path = home._temp.path().join(".config/rust_proxy/config.toml");
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
+    config["proxies"]
+        .as_array_mut()
+        .context("proxy fixture array")?
+        .push(toml::from_str(
+            "id = 'unavailable'\nurl = 'http://unresolvable-backup.invalid:3128'\n",
+        )?);
+    std::fs::write(&path, toml::to_string_pretty(&config)?)?;
+    let logs = TempDir::new()?;
+    let stderr_path = logs.path().join("daemon.stderr.log");
+    let notify_path = logs.path().join("notify");
+    let receiver = tokio::net::UnixDatagram::bind(&notify_path)?;
+    let mut child = daemon_command(&home, true, &stderr_path)?
+        .env("NOTIFY_SOCKET", &notify_path)
+        .spawn()?;
+    let original_pid = child.id();
+    let runtime_path = home._temp.path().join(".state/rust_proxy/runtime.json");
+    let exercise = async {
+        let mut message = [0; 64];
+        let count = tokio::time::timeout(Duration::from_secs(15), receiver.recv(&mut message))
+            .await
+            .context("an unavailable backup prevented usable startup")??;
+        anyhow::ensure!(
+            &message[..count] == b"READY=1",
+            "unexpected readiness message"
+        );
+        let initial: serde_json::Value = serde_json::from_slice(&std::fs::read(&runtime_path)?)?;
+        anyhow::ensure!(
+            initial["ready"] == true && initial["identity"]["pid"] == original_pid,
+            "readiness did not belong to this daemon"
+        );
+        let failed_source = initial["applied"]["sources"]
+            .as_array()
+            .context("missing source observations")?
+            .iter()
+            .find(|source| source["source"] == "upstream:unresolvable-backup.invalid")
+            .context("failed backup source was hidden")?;
+        anyhow::ensure!(
+            failed_source["stale"] == true
+                && failed_source["entry_count"] == 0
+                && failed_source["last_success_at"].is_null(),
+            "backup unexpectedly resolved or its failure provenance was lost"
+        );
+
+        let mut retained = TcpStream::connect(("127.0.0.1", port)).await?;
+        retained.write_all(PAYLOAD).await?;
+        let mut echoed = vec![0; PAYLOAD.len()];
+        tokio::time::timeout(Duration::from_secs(3), retained.read_exact(&mut echoed)).await??;
+        anyhow::ensure!(
+            echoed == PAYLOAD,
+            "initial selected proxy did not relay exact bytes"
+        );
+        anyhow::ensure!(
+            first.request_count() == 1,
+            "first proxy did not receive the tunnel"
+        );
+
+        config["proxies"]
+            .as_array_mut()
+            .context("proxy fixture array")?
+            .push(toml::from_str(&format!(
+                "id = 'next'\nurl = 'http://127.0.0.1:{}'\n",
+                next.port
+            ))?);
+        config["active_proxy"] = "next".into();
+        std::fs::write(&path, toml::to_string_pretty(&config)?)?;
+        let sent = Command::new("kill")
+            .args(["-HUP", &original_pid.to_string()])
+            .output()?;
+        anyhow::ensure!(sent.status.success(), "SIGHUP failed");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            anyhow::ensure!(child.try_wait()?.is_none(), "reload stopped the daemon");
+            let observed: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&runtime_path)?)?;
+            if observed["identity"]["pid"] == original_pid
+                && observed["ready"] == true
+                && observed["applied"]["config"]["active_proxy"] == "next"
+            {
+                break;
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "failed backup blocked unrelated proxy reload"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let mut fresh = TcpStream::connect(("127.0.0.1", port)).await?;
+        for stream in [&mut retained, &mut fresh] {
+            stream.write_all(PAYLOAD).await?;
+            tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut echoed)).await??;
+            anyhow::ensure!(echoed == PAYLOAD, "reload changed tunnel payload bytes");
+        }
+        anyhow::ensure!(first.request_count() == 1, "retained tunnel reconnected");
+        anyhow::ensure!(
+            next.request_count() == 1,
+            "new tunnel did not use the selected proxy"
+        );
+        anyhow::ensure!(
+            child.id() == original_pid,
+            "reload replaced the daemon process"
+        );
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    let shutdown = graceful_shutdown(&mut child);
+    exercise.with_context(|| read_stderr(&stderr_path))?;
+    shutdown?;
+    Ok(())
+}
+
 /// Saturate the actual daemon's establishment slots with peers that never
 /// reply. The daemon's deadline, not a server deadline, must release capacity.
 /// The original destination still uses the documented rootless seam.

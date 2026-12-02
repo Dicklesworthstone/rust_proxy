@@ -921,6 +921,13 @@ processes' traffic). Consequences:
   are configured, the daemon refuses to install live firewall rules rather
   than risk the loop; with any other policy it starts but refuses Direct at
   use time.
+- When SO_MARK is verified, an unresolved backup does not prevent startup or
+  block a routing refresh while another configured upstream has a known route.
+  Failed sources remain visible as stale, including backups without any prior
+  successful lookup. All configured upstreams must have known routes when
+  SO_MARK is unavailable; startup still rejects an entirely unresolved pool.
+  The daemon keeps its verified socket-mark policy for its lifetime, and a
+  socket that cannot receive the required mark is never dialed unmarked.
 - Without SO_MARK, upstream IPv4 connections are restricted to addresses in
   the successfully applied bypass rules. A fresh DNS answer cannot introduce
   an unprotected connection back into the daemon. Mixed answers can still use
