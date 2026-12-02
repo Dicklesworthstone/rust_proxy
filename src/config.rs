@@ -32,7 +32,8 @@ pub(crate) fn read_config_text(path: &std::path::Path) -> std::io::Result<String
     }
     // Bound actual bytes too: regular files can grow after metadata inspection.
     let mut content = String::new();
-    file.take(MAX_CONFIG_BYTES + 1).read_to_string(&mut content)?;
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_string(&mut content)?;
     if content.len() as u64 > MAX_CONFIG_BYTES {
         return Err(config_size_error());
     }

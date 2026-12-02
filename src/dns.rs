@@ -763,9 +763,8 @@ mod tests {
             }
             let request = String::from_utf8(request)?;
             assert!(request.starts_with("CONNECT target.invalid:443 HTTP/1.1\r\n"));
-            assert!(request.contains(
-                "Proxy-Authorization: Basic cXVvdGEtdXNlcjpxdW90YS1wYXNzd29yZA==\r\n"
-            ));
+            assert!(request
+                .contains("Proxy-Authorization: Basic cXVvdGEtdXNlcjpxdW90YS1wYXNzd29yZA==\r\n"));
             socket
                 .write_all(b"HTTP/1.1 200 Established\r\n\r\n")
                 .await?;

@@ -652,11 +652,15 @@ async fn startup_persistence_waits_are_interruptible_and_bounded() -> Result<()>
                 "systemd received readiness before the required publication"
             );
             anyhow::ensure!(
-                TcpStream::connect(("127.0.0.1", listen_port)).await.is_err(),
+                TcpStream::connect(("127.0.0.1", listen_port))
+                    .await
+                    .is_err(),
                 "startup cancellation left the listener open"
             );
             anyhow::ensure!(
-                std::fs::symlink_metadata(&stalled_path)?.file_type().is_fifo(),
+                std::fs::symlink_metadata(&stalled_path)?
+                    .file_type()
+                    .is_fifo(),
                 "startup replaced the stalled fixture instead of bounding its wait"
             );
             Ok(())

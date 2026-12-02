@@ -481,8 +481,11 @@ Live output includes configuration and routing generations, source freshness,
 pending restart fields, the last reload result, health and selection observations.
 An invalid file does not hide the running daemon's last applied configuration.
 Offline output still shows available configuration and historical statistics.
-`rules_active` requires the applied ipset, OUTPUT jump and matching REDIRECT;
-it is unavailable when the CLI cannot inspect the firewall.
+`rules_active` requires a complete owned routing generation: both reserved IPv4
+sets, the first unique OUTPUT jump, and the exact ordered exclusions and REDIRECT.
+Extra or conditional rules cannot be certified merely because the expected
+REDIRECT is present. The value is unavailable when inspection fails or the sets
+use unsupported extensions such as timeouts, counters, comments, or `nomatch`.
 
 ### `rust_proxy test`
 
@@ -493,9 +496,11 @@ rust_proxy test https://api.openai.com --json
 rust_proxy test api.openai.com --no-dns --verbose
 ```
 
-With a verified live daemon and successful DNS resolution, the command inspects
-the applied ipset and destination exclusions. If kernel inspection is unavailable,
-it uses the matching published inventory, including retained provider ranges and
+With a verified live daemon and successful DNS resolution, the command verifies
+the complete routing generation before evaluating target membership and exclusions.
+An incomplete or unrecognized generation cannot certify either proxied or direct
+traffic. Without usable kernel evidence, the command uses the matching published
+inventory, including retained provider ranges and
 addresses shared with other target hostnames. `address_routes` explains source
 matches and exclusions, while `prediction_basis` distinguishes `live_ipset`,
 `applied_inventory`, and configuration-only predictions. `kernel_verified` is

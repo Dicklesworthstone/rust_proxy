@@ -2,7 +2,9 @@
 //!
 //! These fixtures use the test process's real PID/start/boot identity and a
 //! listener it owns. They do not run a routing daemon, install NAT rules, or
-//! qualify kernel routing. An empty PATH prevents any firewall-tool execution.
+//! qualify kernel routing. An empty PATH prevents host firewall-tool execution;
+//! complete-kernel-inspection tests install explicit read-only command stubs
+//! into that private directory.
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -206,6 +208,113 @@ impl InventoryFixture {
             self.state_dir.join("runtime.json"),
             serde_json::to_vec_pretty(&self.runtime)?,
         )?;
+        Ok(())
+    }
+
+    /// Exercise the real CLI's firewall inspection without modifying a host
+    /// rule. The old presence-only check would accept the malformed chains
+    /// because the expected REDIRECT still exists in every one of them.
+    fn install_firewall_inspection(&self, fault: &str) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let port = self.runtime["applied"]["config"]["settings"]["listen_port"]
+            .as_u64()
+            .context("fixture listener port")?;
+        let mut rules = format!(
+            "-N INVENTORY_CHAIN\n\
+             -A INVENTORY_CHAIN -d 127.0.0.0/8 -m comment --comment \"rust_proxy:v1:inventory_targets\" -j RETURN\n\
+             -A INVENTORY_CHAIN -m mark --mark 0x52500001 -j RETURN\n\
+             -A INVENTORY_CHAIN -d 203.0.113.9/32 -p tcp -j RETURN\n\
+             -A INVENTORY_CHAIN -p tcp -m set --match-set inventory_targets dst -j REDIRECT --to-ports {port}\n"
+        );
+        let upstream = "-A INVENTORY_CHAIN -d 203.0.113.9/32 -p tcp -j RETURN\n";
+        let mut header =
+            "family inet hashsize 1024 maxelem 65536 bucketsize 12 initval 0x0410ad3f".to_string();
+        let mut temporary_header = header.clone();
+        let mut members = "192.0.2.7\n203.0.113.0/24\n127.0.0.0/8\n".to_string();
+        match fault {
+            "marked" => {}
+            "unmarked" => {
+                rules = rules.replace(
+                    "-A INVENTORY_CHAIN -m mark --mark 0x52500001 -j RETURN\n",
+                    "",
+                );
+            }
+            "unconditional-return" => {
+                rules = rules.replace(
+                    upstream,
+                    &format!("-A INVENTORY_CHAIN -j RETURN\n{upstream}"),
+                );
+            }
+            "unconditional-drop" => {
+                rules = rules.replace(upstream, &format!("-A INVENTORY_CHAIN -j DROP\n{upstream}"));
+            }
+            "udp-exclusion" => {
+                rules = rules.replace(upstream, &upstream.replace("-p tcp", "-p udp"));
+            }
+            "port-exclusion" => {
+                rules = rules.replace(upstream, &upstream.replace("-p tcp", "-p tcp --dport 443"));
+            }
+            "marked-exclusion" => {
+                rules = rules.replace(
+                    upstream,
+                    &upstream.replace("-p tcp", "-p tcp -m mark --mark 0x1234"),
+                );
+            }
+            "foreign-owner" => {
+                rules = rules.replace("rust_proxy:v1:inventory_targets", "foreign");
+            }
+            "foreign-mark" => rules = rules.replace("0x52500001", "0x1234"),
+            "set-counters" => {
+                header.push_str(" counters");
+                members = "192.0.2.7 packets 1 bytes 1\n".into();
+            }
+            "set-timeout" => {
+                header.push_str(" timeout 30");
+                members = "192.0.2.7 timeout 30\n".into();
+            }
+            "set-forceadd" => header.push_str(" forceadd"),
+            "temporary-counters" => temporary_header.push_str(" counters"),
+            "temporary-timeout" => temporary_header.push_str(" timeout 30"),
+            "member-counters" => members = "192.0.2.7 packets 1 bytes 1\n".into(),
+            "member-comment" => members = "192.0.2.7 comment \"foreign\"\n".into(),
+            "member-timeout" => members = "192.0.2.7 timeout 30\n".into(),
+            "member-nomatch" => members.push_str("203.0.113.8 nomatch\n"),
+            "member-invalid" => members.push_str("203.0.113.0/99\n"),
+            _ => anyhow::bail!("unknown inspection fixture: {fault}"),
+        }
+        std::fs::write(self.empty_path.join("chain.rules"), rules)?;
+        for (name, options, entries) in [
+            ("inventory_targets", header.as_str(), members.as_str()),
+            ("inventory_targets_tmp", temporary_header.as_str(), ""),
+        ] {
+            std::fs::write(
+                self.empty_path.join(format!("{name}.list")),
+                format!("Name: {name}\nType: hash:net\nHeader: {options}\nMembers:\n{entries}"),
+            )?;
+        }
+        let iptables = format!(
+            r#"#!/bin/sh
+case "$*" in
+    '-t nat -S INVENTORY_CHAIN') exec /bin/cat "${{0%/*}}/chain.rules" ;;
+    '-t nat -S OUTPUT') printf '%s\n' '-P OUTPUT ACCEPT' '-A OUTPUT -j INVENTORY_CHAIN' ;;
+    '-t nat -C INVENTORY_CHAIN -p tcp -m set --match-set inventory_targets dst -j REDIRECT --to-ports {port}') exit 0 ;;
+    *) printf 'unexpected iptables inspection: %s\n' "$*" >&2; exit 64 ;;
+esac
+"#
+        );
+        let ipset = r#"#!/bin/sh
+case "$*" in
+    'list inventory_targets'|'list inventory_targets_tmp')
+        exec /bin/cat "${0%/*}/$2.list" ;;
+    *) printf 'unexpected ipset inspection: %s\n' "$*" >&2; exit 64 ;;
+esac
+"#;
+        for (name, script) in [("iptables", iptables.as_str()), ("ipset", ipset)] {
+            let path = self.empty_path.join(name);
+            std::fs::write(&path, script)?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+        }
         Ok(())
     }
 
@@ -447,6 +556,101 @@ async fn test_uses_published_shared_ip_and_exclusion_evidence_when_kernel_is_una
                 assert_eq!(rows[0]["exclusions"][0]["kind"], kind);
             }
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_and_status_require_complete_kernel_routing_instead_of_redirect_presence() -> Result<()>
+{
+    let mut fixture = InventoryFixture::new()?;
+    for fault in [
+        "marked",
+        "unmarked",
+        "unconditional-return",
+        "unconditional-drop",
+        "udp-exclusion",
+        "port-exclusion",
+        "marked-exclusion",
+        "foreign-owner",
+        "foreign-mark",
+    ] {
+        fixture.install_firewall_inspection(fault)?;
+        fixture.refresh_heartbeat()?;
+        fixture.publish(true)?;
+        let complete = matches!(fault, "marked" | "unmarked");
+        let status = fixture.machine(&["status"], "json").await?;
+        assert_eq!(status["rules_active"], complete, "{fault}: {status}");
+
+        let cases: &[(&str, bool)] = if complete {
+            &[
+                ("192.0.2.7", true),
+                ("203.0.113.8", true),
+                ("203.0.113.9", false),
+                ("127.0.0.1", false),
+                ("198.51.100.7", false),
+            ]
+        } else {
+            &[("192.0.2.7", true)]
+        };
+        for &(address, expected) in cases {
+            fixture.refresh_heartbeat()?;
+            fixture.publish(true)?;
+            let report = fixture.machine(&["test", address], "json").await?;
+            assert_eq!(report["would_proxy"], expected, "{fault}: {report}");
+            assert_eq!(report["kernel_verified"], complete, "{fault}: {report}");
+            if complete {
+                assert_eq!(
+                    report["prediction_basis"], "live_ipset",
+                    "{fault}: {report}"
+                );
+                assert_eq!(report["live_ipset_match"], expected, "{fault}: {report}");
+            } else {
+                assert!(report["live_ipset_match"].is_null(), "{fault}: {report}");
+                assert_eq!(
+                    report["prediction_basis"], "applied_inventory",
+                    "An altered live chain must not turn retained inventory into kernel proof: {fault}: {report}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_and_status_refuse_extended_ipsets_instead_of_certifying_direct_traffic() -> Result<()>
+{
+    let mut fixture = InventoryFixture::new()?;
+    for fault in [
+        "set-counters",
+        "set-timeout",
+        "set-forceadd",
+        "temporary-counters",
+        "temporary-timeout",
+        "member-counters",
+        "member-comment",
+        "member-timeout",
+        "member-nomatch",
+        "member-invalid",
+    ] {
+        fixture.install_firewall_inspection(fault)?;
+        fixture.refresh_heartbeat()?;
+        fixture.publish(true)?;
+        let status = fixture.machine(&["status"], "json").await?;
+        assert!(status["rules_active"].is_null(), "{fault}: {status}");
+        fixture.refresh_heartbeat()?;
+        fixture.publish(true)?;
+        let report = fixture.machine(&["test", "192.0.2.7"], "json").await?;
+        assert_eq!(report["kernel_verified"], false, "{fault}: {report}");
+        assert!(report["live_ipset_match"].is_null(), "{fault}: {report}");
+        assert_eq!(
+            report["prediction_basis"], "applied_inventory",
+            "{fault}: {report}"
+        );
+        assert_eq!(
+            report["would_proxy"], true,
+            "Unsupported kernel data must not become a verified direct route: {fault}: {report}"
+        );
     }
     Ok(())
 }

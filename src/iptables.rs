@@ -581,6 +581,55 @@ fn require_owned_set_shape(ipset_name: &str, snapshot: &str) -> Result<()> {
     Ok(())
 }
 
+/// Routing uses plain, permanent hash:net members. Timeout, counter, comment,
+/// skbinfo and forceadd extensions are never enabled by this daemon and must
+/// not be interpreted as that representation. Teardown deliberately retains
+/// the ownership/type check above so an unsupported extension cannot strand
+/// resources that this daemon already owns.
+fn require_routing_set_shape(ipset_name: &str, snapshot: &str) -> Result<()> {
+    require_owned_set_shape(ipset_name, snapshot)?;
+    let header = snapshot
+        .lines()
+        .find_map(|line| line.strip_prefix("Header:"))
+        .context("ipset listing omitted its Header field")?;
+    let mut fields = header.split_whitespace();
+    let mut seen = HashSet::new();
+    while let Some(option) = fields.next() {
+        let value = fields.next();
+        let valid = seen.insert(option)
+            && value.is_some_and(|value| match option {
+                "family" => value == "inet",
+                "hashsize" | "maxelem" | "bucketsize" => {
+                    value.bytes().all(|byte| byte.is_ascii_digit())
+                        && value.parse::<u32>().is_ok_and(|number| number > 0)
+                }
+                "initval" => value
+                    .strip_prefix("0x")
+                    .or_else(|| value.strip_prefix("0X"))
+                    .map_or_else(
+                        || {
+                            value.bytes().all(|byte| byte.is_ascii_digit())
+                                && value.parse::<u32>().is_ok()
+                        },
+                        |hex| {
+                            hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+                                && u32::from_str_radix(hex, 16).is_ok()
+                        },
+                    ),
+                _ => false,
+            });
+        anyhow::ensure!(
+            valid,
+            "Cannot verify routing ipset '{ipset_name}': unsupported or malformed header option '{option}'"
+        );
+    }
+    anyhow::ensure!(
+        seen.contains("family"),
+        "Cannot verify routing ipset '{ipset_name}': missing IPv4 family"
+    );
+    Ok(())
+}
+
 fn require_owned_chain(chain_name: &str, ipset_name: &str) -> Result<()> {
     let rules = read_chain_rules(chain_name)?
         .with_context(|| format!("Owned routing chain '{chain_name}' is missing"))?;
@@ -775,12 +824,12 @@ pub fn owned_ipset_members(chain_name: &str, ipset_name: &str) -> Result<HashSet
     require_owned_chain(chain_name, ipset_name)?;
     let snapshot = read_ipset(ipset_name)?
         .with_context(|| format!("Owned target ipset '{ipset_name}' is missing"))?;
-    require_owned_set_shape(ipset_name, &snapshot)?;
+    require_routing_set_shape(ipset_name, &snapshot)?;
     let live = parse_ipset_members(&snapshot)?;
     let temporary_name = format!("{ipset_name}_tmp");
     let snapshot = read_ipset(&temporary_name)?
         .with_context(|| format!("Owned temporary ipset '{temporary_name}' is missing"))?;
-    require_owned_set_shape(&temporary_name, &snapshot)?;
+    require_routing_set_shape(&temporary_name, &snapshot)?;
     Ok(live)
 }
 
@@ -820,21 +869,29 @@ fn build_restore_stream(ipset_name: &str, sorted_ips: &[&String]) -> String {
     stream
 }
 
-/// Read the live member list of `ipset_name` from the `Members:` section of
-/// `ipset list` (one CIDR per line). Missing sets and malformed listings fail
-/// rather than falsely reporting an empty applied generation.
-fn current_ipset_members(ipset_name: &str) -> Result<HashSet<String>> {
-    let out = dispatch("ipset", &["list", ipset_name], None)?;
-    parse_ipset_members(&out)
-}
-
 fn parse_ipset_members(out: &str) -> Result<HashSet<String>> {
     let mut members = HashSet::new();
     let mut in_members = false;
     for line in out.lines() {
         match line.trim() {
-            "Members:" => in_members = true,
+            "Members:" => {
+                anyhow::ensure!(!in_members, "ipset listing repeated its Members section");
+                in_members = true;
+            }
             m if in_members && !m.is_empty() => {
+                let valid = if let Some((address, prefix)) = m.split_once('/') {
+                    address.parse::<std::net::Ipv4Addr>().is_ok()
+                        && prefix.bytes().all(|byte| byte.is_ascii_digit())
+                        && prefix
+                            .parse::<u8>()
+                            .is_ok_and(|prefix| (1..=32).contains(&prefix))
+                } else {
+                    m.parse::<std::net::Ipv4Addr>().is_ok()
+                };
+                anyhow::ensure!(
+                    valid,
+                    "Cannot verify ipset member '{m}': expected a plain IPv4 address or CIDR without extensions"
+                );
                 members.insert(m.to_string());
             }
             _ => {}
@@ -987,13 +1044,6 @@ fn restore_chain(
     payload.push_str("COMMIT\n");
     run_with_stdin("iptables-restore", &["--noflush", "--wait", "2"], &payload)?;
     Ok(())
-}
-
-/// Reconcile a potentially failed batch's commit point against live members.
-/// A restore can commit its swap before a command completion error is observed.
-pub fn ipset_members(ipset_name: &str) -> Result<HashSet<String>> {
-    validate_ipset_name(ipset_name)?;
-    current_ipset_members(ipset_name)
 }
 
 pub fn clear_rules(chain_name: &str, ipset_name: &str) -> Result<()> {
@@ -1202,39 +1252,12 @@ pub fn chain_snapshot(chain_name: &str) -> Result<ChainSnapshot> {
     }
 }
 
-/// Existence alone is not routing: require the first, unique owned OUTPUT
-/// jump, matching ipset and the TCP REDIRECT to the applied listener port.
+/// Existence alone is not routing: require the complete owned chain, both
+/// reserved IPv4 sets, and the first, unique OUTPUT jump. An extra RETURN,
+/// DROP or conditional exclusion must never be reported as healthy routing
+/// merely because the expected REDIRECT still exists later in the chain.
 pub fn routing_rules_active(chain: &str, ipset: &str, port: u16) -> Result<bool> {
-    validate_chain_name(chain)?;
-    validate_ipset_name(ipset)?;
-    if !ipset_present(ipset)? || !output_jump_active(chain)? {
-        return Ok(false);
-    }
-    let port = port.to_string();
-    match run(
-        "iptables",
-        &[
-            "-t",
-            "nat",
-            "-C",
-            chain,
-            "-p",
-            "tcp",
-            "-m",
-            "set",
-            "--match-set",
-            ipset,
-            "dst",
-            "-j",
-            "REDIRECT",
-            "--to-ports",
-            &port,
-        ],
-    ) {
-        Ok(_) => Ok(true),
-        Err(error) if is_missing(&error, "iptables", true) => Ok(false),
-        Err(error) => Err(error.context("Could not verify applied routing rules")),
-    }
+    Ok(diagnostic_routing_generation(chain, ipset, port)?.is_some())
 }
 
 /// A present jump can be bypassed by an earlier RETURN or another firewall
@@ -1282,6 +1305,42 @@ pub struct OwnedRoutingGeneration {
     pub target_entries: HashSet<String>,
 }
 
+impl OwnedRoutingGeneration {
+    /// Predict ordinary, unmarked IPv4 TCP traffic using only the verified
+    /// generation. The chain's loopback and upstream RETURNs take precedence
+    /// over matching target addresses and provider networks.
+    pub fn would_proxy(&self, address: std::net::Ipv4Addr) -> bool {
+        !crate::routing::matches_entry(address, LOOPBACK_EXCLUSION)
+            && !self.upstream_exclusions.contains(&address.to_string())
+            && self
+                .target_entries
+                .iter()
+                .any(|entry| crate::routing::matches_entry(address, entry))
+    }
+}
+
+/// Read-only diagnostics do not own the daemon's socket-mark setting. Accept
+/// either complete shape this daemon installs, with the same strict parser
+/// and set/OUTPUT checks used before publishing a production generation.
+/// Unknown or altered rules return no verified generation; callers must not
+/// relabel an applied-inventory prediction as current kernel verification.
+pub fn diagnostic_routing_generation(
+    chain: &str,
+    ipset: &str,
+    port: u16,
+) -> Result<Option<OwnedRoutingGeneration>> {
+    read_owned_routing_generation(chain, ipset, |rules| {
+        parse_owned_routing_exclusions(
+            rules,
+            chain,
+            ipset,
+            port,
+            Some(SelfExemption::Mark(DIRECT_BYPASS_MARK)),
+        )
+        .or_else(|| parse_owned_routing_exclusions(rules, chain, ipset, port, None))
+    })
+}
+
 /// Inspect a complete live owned generation, including its target membership.
 /// A matching destination list alone is insufficient: a missing bypass mark,
 /// extra rule, misplaced REDIRECT, preempted OUTPUT jump or foreign set must
@@ -1293,20 +1352,29 @@ pub fn owned_routing_generation(
     port: u16,
     self_exempt: Option<SelfExemption>,
 ) -> Result<Option<OwnedRoutingGeneration>> {
+    read_owned_routing_generation(chain, ipset, |rules| {
+        parse_owned_routing_exclusions(rules, chain, ipset, port, self_exempt)
+    })
+}
+
+fn read_owned_routing_generation(
+    chain: &str,
+    ipset: &str,
+    parse_exclusions: impl FnOnce(&str) -> Option<HashSet<String>>,
+) -> Result<Option<OwnedRoutingGeneration>> {
     let _deadline = OperationDeadline::within(COMMAND_TIMEOUT);
     validate_chain_name(chain)?;
     validate_ipset_name(ipset)?;
     let Some(rules) = read_chain_rules(chain)? else {
         return Ok(None);
     };
-    let Some(excluded) = parse_owned_routing_exclusions(&rules, chain, ipset, port, self_exempt)
-    else {
+    let Some(excluded) = parse_exclusions(&rules) else {
         return Ok(None);
     };
     let Some(set) = read_ipset(ipset)? else {
         return Ok(None);
     };
-    require_owned_set_shape(ipset, &set)?;
+    require_routing_set_shape(ipset, &set)?;
     let target_entries = parse_ipset_members(&set)?;
     // A missing/replaced scratch set cannot be recreated by a live refresh:
     // its ownership must be acquired again through controlled startup.
@@ -1314,7 +1382,7 @@ pub fn owned_routing_generation(
     let Some(temporary) = read_ipset(&temporary_name)? else {
         return Ok(None);
     };
-    require_owned_set_shape(&temporary_name, &temporary)?;
+    require_routing_set_shape(&temporary_name, &temporary)?;
     if !output_jump_active(chain)? {
         return Ok(None);
     }
@@ -1394,31 +1462,6 @@ fn parse_owned_routing_exclusions(
         }
     }
     Some(excluded)
-}
-
-/// Destination RETURNs ahead of our REDIRECT exempt loopback and upstream
-/// addresses even when a target shares that IP. Read the applied chain rather
-/// than resolving the requested proxy configuration again.
-pub fn destination_exclusions(chain: &str) -> Result<HashSet<String>> {
-    validate_chain_name(chain)?;
-    let rules = dispatch("iptables", &["-t", "nat", "-S", chain], None)?;
-    Ok(parse_destination_exclusions(&rules))
-}
-
-fn parse_destination_exclusions(rules: &str) -> HashSet<String> {
-    let mut excluded = HashSet::new();
-    for line in rules.lines().filter(|line| line.starts_with("-A ")) {
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        if tokens.windows(2).any(|pair| pair == ["-j", "REDIRECT"]) {
-            break;
-        }
-        if tokens.windows(2).any(|pair| pair == ["-j", "RETURN"]) {
-            if let Some(pair) = tokens.windows(2).find(|pair| pair[0] == "-d") {
-                excluded.insert(pair[1].to_owned());
-            }
-        }
-    }
-    excluded
 }
 
 #[cfg(test)]
@@ -1963,7 +2006,36 @@ wait
                 if fault == "chain-permission" {
                     return Err(test_command_failure("iptables", 1, "Permission denied"));
                 }
-                Ok(complete_generation_rules())
+                let rules = complete_generation_rules();
+                let redirect = "-A VERIFY_CHAIN -p tcp -m set --match-set verify_set dst -j REDIRECT --to-ports 12345\n";
+                Ok(match fault {
+                    "chain-unmarked" => {
+                        rules.replace("-A VERIFY_CHAIN -m mark --mark 0x52500001 -j RETURN\n", "")
+                    }
+                    "chain-preempted-return" => {
+                        rules.replace(redirect, &format!("-A VERIFY_CHAIN -j RETURN\n{redirect}"))
+                    }
+                    "chain-preempted-drop" => {
+                        rules.replace(redirect, &format!("-A VERIFY_CHAIN -j DROP\n{redirect}"))
+                    }
+                    "chain-udp-exclusion" => {
+                        rules.replace("-d 192.0.2.1/32 -p tcp", "-d 192.0.2.1/32 -p udp")
+                    }
+                    "chain-port-exclusion" => rules.replace(
+                        "-d 192.0.2.1/32 -p tcp",
+                        "-d 192.0.2.1/32 -p tcp --dport 443",
+                    ),
+                    "chain-mark-exclusion" => rules.replace(
+                        "-d 192.0.2.1/32 -p tcp",
+                        "-d 192.0.2.1/32 -p tcp -m mark --mark 0x1234",
+                    ),
+                    "chain-unowned" => rules.replace("rust_proxy:v1:verify_set", "foreign"),
+                    "chain-unknown-mark" => rules.replace("0x52500001", "0x1234"),
+                    "chain-partial-mark" => rules.replace("0x52500001", "0x52500001/0xffff"),
+                    "chain-redirect-absent" => rules.replace(redirect, ""),
+                    "chain-wrong-port" => rules.replace("--to-ports 12345", "--to-ports 12346"),
+                    _ => rules,
+                })
             }
             ("iptables", ["-t", "nat", "-S", "OUTPUT"]) => {
                 if fault == "output-absent" {
@@ -1992,10 +2064,6 @@ wait
                 };
                 Ok(format!("-P OUTPUT ACCEPT\n{rules}"))
             }
-            (
-                "iptables",
-                ["-t", "nat", "-C", "VERIFY_CHAIN", "-p", "tcp", "-m", "set", "--match-set", "verify_set", "dst", "-j", "REDIRECT", "--to-ports", "12345"],
-            ) => Ok(String::new()),
             ("ipset", ["list", name]) if matches!(*name, "verify_set" | "verify_set_tmp") => {
                 let prefix = if *name == "verify_set_tmp" {
                     "temporary"
@@ -2015,8 +2083,32 @@ wait
                 if fault == "set-members" && *name == "verify_set" {
                     return Ok("Name: verify_set\nType: hash:net\nHeader: family inet\n".into());
                 }
+                let mut header =
+                    "family inet hashsize 1024 maxelem 65536 bucketsize 12 initval 0x12345678"
+                        .to_string();
+                if fault == format!("{prefix}-counters") {
+                    header.push_str(" counters");
+                } else if fault == format!("{prefix}-timeout") {
+                    header.push_str(" timeout 30");
+                }
+                let members = if *name == "verify_set" {
+                    match fault {
+                        "set-member-counters" => "198.51.100.7 packets 1 bytes 1\n203.0.113.0/24\n",
+                        "set-member-timeout" => "198.51.100.7 timeout 30\n203.0.113.0/24\n",
+                        "set-member-comment" => {
+                            "198.51.100.7 comment \"foreign\"\n203.0.113.0/24\n"
+                        }
+                        "set-member-nomatch" => {
+                            "198.51.100.7\n203.0.113.0/24\n203.0.113.9 nomatch\n"
+                        }
+                        "set-member-invalid" => "198.51.100.7\n203.0.113.0/99\n",
+                        _ => "198.51.100.7\n203.0.113.0/24\n",
+                    }
+                } else {
+                    "198.51.100.7\n203.0.113.0/24\n"
+                };
                 Ok(format!(
-                    "Name: {name}\nType: {}\nHeader: family inet\nMembers:\n198.51.100.7\n203.0.113.0/24\n",
+                    "Name: {name}\nType: {}\nHeader: {header}\nMembers:\n{members}",
                     if fault == format!("{prefix}-shape") {
                         "hash:ip"
                     } else {
@@ -2145,13 +2237,214 @@ wait
     }
 
     #[test]
-    fn diagnostic_exclusions_respect_destination_returns_before_redirect() {
-        let rules = "-N LIVE\n-A LIVE -d 127.0.0.0/8 -j RETURN\n-A LIVE -m mark --mark 0x1234 -j RETURN\n-A LIVE -d 192.0.2.10/32 -p tcp -j RETURN\n-A LIVE -p tcp -m set --match-set targets dst -j REDIRECT --to-ports 12345\n-A LIVE -d 192.0.2.20/32 -j RETURN\n";
-        assert_eq!(
-            parse_destination_exclusions(rules),
-            HashSet::from(["127.0.0.0/8".into(), "192.0.2.10/32".into()])
-        );
-        assert!(parse_destination_exclusions("-N EMPTY\n").is_empty());
+    fn diagnostic_generation_rejects_preempted_and_conditional_chain_rules() {
+        for (fault, active) in [
+            ("", true),
+            ("chain-unmarked", true),
+            ("chain-preempted-return", false),
+            ("chain-preempted-drop", false),
+            ("chain-udp-exclusion", false),
+            ("chain-port-exclusion", false),
+            ("chain-mark-exclusion", false),
+            ("chain-unowned", false),
+            ("chain-unknown-mark", false),
+            ("chain-partial-mark", false),
+            ("chain-redirect-absent", false),
+            ("chain-wrong-port", false),
+        ] {
+            GENERATION_INSPECTION_FAULT.with(|value| value.set(fault));
+            with_test_spawn(generation_inspection_command, || {
+                assert_eq!(
+                    diagnostic_routing_generation("VERIFY_CHAIN", "verify_set", 12345)
+                        .unwrap()
+                        .is_some(),
+                    active,
+                    "diagnostic accepted {fault}",
+                );
+                assert_eq!(
+                    routing_rules_active("VERIFY_CHAIN", "verify_set", 12345).unwrap(),
+                    active,
+                    "status accepted {fault}",
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn diagnostic_generation_requires_complete_sets_and_preserves_inspection_errors() {
+        for fault in [
+            "chain-absent",
+            "chain-permission",
+            "set-absent",
+            "set-permission",
+            "set-shape",
+            "set-members",
+            "temporary-absent",
+            "temporary-permission",
+            "temporary-shape",
+            "output-absent",
+            "jump-permission",
+        ] {
+            GENERATION_INSPECTION_FAULT.with(|value| value.set(fault));
+            with_test_spawn(generation_inspection_command, || {
+                let generation = diagnostic_routing_generation("VERIFY_CHAIN", "verify_set", 12345);
+                let active = routing_rules_active("VERIFY_CHAIN", "verify_set", 12345);
+                if fault.ends_with("absent") {
+                    assert_eq!(generation.unwrap(), None, "{fault}");
+                    assert!(!active.unwrap(), "{fault}");
+                } else {
+                    assert!(generation.is_err(), "diagnostic hid {fault}");
+                    assert!(active.is_err(), "status hid {fault}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn generation_inspection_refuses_ipset_extensions_without_claiming_direct_routes() {
+        for fault in [
+            "set-counters",
+            "set-timeout",
+            "temporary-counters",
+            "temporary-timeout",
+            "set-member-counters",
+            "set-member-timeout",
+            "set-member-comment",
+            "set-member-nomatch",
+            "set-member-invalid",
+        ] {
+            GENERATION_INSPECTION_FAULT.with(|value| value.set(fault));
+            with_test_spawn(generation_inspection_command, || {
+                assert!(
+                    diagnostic_routing_generation("VERIFY_CHAIN", "verify_set", 12345).is_err(),
+                    "diagnostic trusted {fault}",
+                );
+                assert!(
+                    routing_rules_active("VERIFY_CHAIN", "verify_set", 12345).is_err(),
+                    "status trusted {fault}",
+                );
+                assert!(
+                    owned_routing_generation(
+                        "VERIFY_CHAIN",
+                        "verify_set",
+                        12345,
+                        Some(SelfExemption::Mark(DIRECT_BYPASS_MARK)),
+                    )
+                    .is_err(),
+                    "publication trusted {fault}",
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn routing_set_shape_accepts_kernel_tuning_but_refuses_match_extensions() {
+        let snapshot = |header: &str| {
+            format!("Name: routes\nType: hash:net\nHeader: {header}\nMembers:\n192.0.2.7\n")
+        };
+        for header in [
+            "family inet",
+            "family inet hashsize 1024 maxelem 65536",
+            "family inet hashsize 1024 maxelem 65536 bucketsize 12 initval 0x0410ad3f",
+            "initval 4294967295 maxelem 65536 family inet bucketsize 14 hashsize 2048",
+            "family inet initval 0",
+            "family inet initval 0XFFFFFFFF",
+        ] {
+            require_routing_set_shape("routes", &snapshot(header)).unwrap();
+        }
+        for option in [
+            "counters",
+            "timeout 0",
+            "timeout 30",
+            "comment",
+            "skbinfo",
+            "forceadd",
+            "nomatch",
+            "netmask 24",
+            "unknown 1",
+            "hashsize",
+            "hashsize zero",
+            "maxelem 0",
+            "bucketsize +12",
+            "initval 0x+1",
+            "initval 0x100000000",
+            "hashsize 1024 hashsize 2048",
+            "family inet",
+        ] {
+            let listing = snapshot(&format!("family inet {option}"));
+            assert!(
+                require_routing_set_shape("routes", &listing).is_err(),
+                "routing accepted {option}",
+            );
+            // Routing representation checks must not weaken the existing
+            // ability to tear down these positively owned IPv4 resources.
+            require_owned_set_shape("routes", &listing).unwrap();
+        }
+    }
+
+    #[test]
+    fn ipset_member_parser_rejects_extended_or_malformed_records_as_a_whole() {
+        let listing = |member: &str| format!("Members:\n192.0.2.7\n{member}\n");
+        for member in [
+            "198.51.100.9",
+            "203.0.113.0/24",
+            "0.0.0.0/1",
+            "192.0.2.8/32",
+        ] {
+            assert!(parse_ipset_members(&listing(member))
+                .unwrap()
+                .contains(member));
+        }
+        assert!(parse_ipset_members("Members:\n").unwrap().is_empty());
+        for member in [
+            "192.0.2.8 packets 1 bytes 1",
+            "192.0.2.8 timeout 30",
+            "192.0.2.8 comment \"retained\"",
+            "192.0.2.8 nomatch",
+            "192.0.2.8 skbmark 0x1",
+            "203.0.113.0/24 nomatch",
+            "192.0.2.0/0",
+            "192.0.2.0/33",
+            "192.0.2.0/+24",
+            "192.0.2.0/24/1",
+            "192.0.2.0/",
+            "::ffff:192.0.2.8",
+            "named.example",
+            "192.0.2.8,443",
+            "Members:",
+        ] {
+            assert!(
+                parse_ipset_members(&listing(member)).is_err(),
+                "trusted partial member list containing {member}",
+            );
+        }
+        assert!(parse_ipset_members("Name: routes\n").is_err());
+    }
+
+    #[test]
+    fn verified_generation_applies_loopback_and_upstream_exclusions_before_target_matches() {
+        let generation = OwnedRoutingGeneration {
+            target_entries: HashSet::from([
+                "192.0.2.7".into(),
+                "203.0.113.0/24".into(),
+                "127.0.0.0/8".into(),
+            ]),
+            upstream_exclusions: HashSet::from(["203.0.113.9".into()]),
+        };
+        for (address, expected) in [
+            ("192.0.2.7", true),
+            ("203.0.113.8", true),
+            ("203.0.113.9", false),
+            ("198.51.100.7", false),
+            ("127.0.0.1", false),
+            ("127.255.255.255", false),
+        ] {
+            assert_eq!(
+                generation.would_proxy(address.parse().unwrap()),
+                expected,
+                "{address}"
+            );
+        }
     }
 
     /// Captured spawn: (program, argv, stdin payload).

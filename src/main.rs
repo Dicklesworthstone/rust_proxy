@@ -3298,25 +3298,17 @@ async fn test_cmd(url: &str, verbose: bool, no_dns: bool, output: &OutputDispatc
         .filter(|snapshot| !snapshot.test_mode && !resolved_ips.is_empty())
         .and_then(|snapshot| {
             let settings = &snapshot.applied.config.settings;
-            let active = iptables::routing_rules_active(
+            let generation = iptables::diagnostic_routing_generation(
                 &settings.chain_name,
                 &settings.ipset_name,
                 settings.listen_port,
             )
-            .ok()?;
-            if !active {
-                return Some(false);
-            }
-            let members = iptables::ipset_members(&settings.ipset_name).ok()?;
-            let excluded = iptables::destination_exclusions(&settings.chain_name).ok()?;
-            Some(resolved_ips.iter().any(|ip| {
-                !excluded
+            .ok()??;
+            Some(
+                addresses
                     .iter()
-                    .any(|entry| ip == entry || ip_in_cidr(ip, entry))
-                    && members
-                        .iter()
-                        .any(|entry| ip == entry || ip_in_cidr(ip, entry))
-            }))
+                    .any(|address| generation.would_proxy(*address)),
+            )
         });
     let (would_proxy, prediction_basis) = if let Some(matched) = live_ipset_match {
         (Some(matched), "live_ipset")
