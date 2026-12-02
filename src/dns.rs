@@ -8,8 +8,13 @@ use tokio::sync::Semaphore;
 /// Maximum concurrent DNS lookups to avoid overwhelming the resolver
 const MAX_CONCURRENT_DNS: usize = 32;
 static SYSTEM_LOOKUP_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_DNS);
-/// Bulk discovery cannot consume the entire native resolver budget. The
-/// remaining eight slots stay available to forwarding and health probes.
+/// Discovery and probes together cannot consume the forwarding reserve.
+/// A cancelled health check can leave native DNS running just like a refresh.
+const MAX_NON_FORWARDING_DNS: usize = 28;
+static NON_FORWARDING_LOOKUP_SLOTS: Semaphore = Semaphore::const_new(MAX_NON_FORWARDING_DNS);
+/// Bulk discovery also leaves room for probes within the non-forwarding
+/// quota: four probe workers and four live forwarding workers remain available
+/// when the entire discovery budget is stalled.
 const MAX_BACKGROUND_DNS: usize = 24;
 static BACKGROUND_LOOKUP_SLOTS: Semaphore = Semaphore::const_new(MAX_BACKGROUND_DNS);
 
@@ -135,8 +140,21 @@ pub(crate) async fn lookup_socket_addrs(host: &str, port: u16) -> Result<Vec<Soc
     lookup_socket_addrs_with_slots(host, port, &SYSTEM_LOOKUP_SLOTS).await
 }
 
+/// Health, ping and diagnostic lookups cannot consume the capacity reserved
+/// for live tunnels, even when a native resolver outlives its probe deadline.
+pub(crate) async fn lookup_probe_socket_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    lookup_socket_addrs_with_quotas(
+        host,
+        port,
+        &SYSTEM_LOOKUP_SLOTS,
+        Some(&NON_FORWARDING_LOOKUP_SLOTS),
+        None,
+    )
+    .await
+}
+
 /// Routing batches and provider feeds share a smaller quota before entering
-/// the global worker pool, so stalled discovery alone cannot starve traffic.
+/// the probe/global worker pools, so stalled discovery cannot starve either.
 pub(crate) async fn lookup_background_socket_addrs(
     host: &str,
     port: u16,
@@ -145,6 +163,7 @@ pub(crate) async fn lookup_background_socket_addrs(
         host,
         port,
         &SYSTEM_LOOKUP_SLOTS,
+        Some(&NON_FORWARDING_LOOKUP_SLOTS),
         Some(&BACKGROUND_LOOKUP_SLOTS),
     )
     .await
@@ -155,13 +174,14 @@ async fn lookup_socket_addrs_with_slots(
     port: u16,
     slots: &'static Semaphore,
 ) -> Result<Vec<SocketAddr>> {
-    lookup_socket_addrs_with_quotas(host, port, slots, None).await
+    lookup_socket_addrs_with_quotas(host, port, slots, None, None).await
 }
 
 async fn lookup_socket_addrs_with_quotas(
     host: &str,
     port: u16,
     slots: &'static Semaphore,
+    non_forwarding_slots: Option<&'static Semaphore>,
     background_slots: Option<&'static Semaphore>,
 ) -> Result<Vec<SocketAddr>> {
     // Numeric endpoints need no system resolver and must remain usable even
@@ -171,28 +191,31 @@ async fn lookup_socket_addrs_with_quotas(
     }
     let host = host.to_owned();
     let lookup = move || Ok((host.as_str(), port).to_socket_addrs()?.collect());
-    match background_slots {
-        Some(background_slots) => {
-            bounded_background_system_lookup(slots, background_slots, lookup).await
-        }
-        None => bounded_system_lookup(slots, lookup).await,
-    }
+    bounded_system_lookup_with_quotas(slots, non_forwarding_slots, background_slots, lookup).await
 }
 
-async fn bounded_background_system_lookup(
+async fn bounded_system_lookup_with_quotas(
     slots: &'static Semaphore,
-    background_slots: &'static Semaphore,
+    non_forwarding_slots: Option<&'static Semaphore>,
+    background_slots: Option<&'static Semaphore>,
     lookup: impl FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
 ) -> Result<Vec<SocketAddr>> {
-    // Acquire the background quota first: waiting discovery must never hold
-    // the global slots reserved for foreground callers.
-    let background_slot = background_slots.acquire().await?;
+    // Acquire the most restricted quota first: queued discovery must not hold
+    // probe capacity, and queued probes must not hold forwarding capacity.
+    let background_slot = match background_slots {
+        Some(quota) => Some(quota.acquire().await?),
+        None => None,
+    };
+    let non_forwarding_slot = match non_forwarding_slots {
+        Some(quota) => Some(quota.acquire().await?),
+        None => None,
+    };
     // The closure moves into bounded_system_lookup's native worker together
-    // with its global permit. Cancelling after spawn keeps both permits until
-    // that worker exits; cancelling while it waits for a global slot drops
-    // this closure and returns the background permit without spawning work.
+    // with its global permit. Cancelling after spawn keeps every permit until
+    // that worker exits; cancelling while queued returns any acquired permits
+    // without spawning work.
     bounded_system_lookup(slots, move || {
-        let _background_slot = background_slot;
+        let _quota_slots = (background_slot, non_forwarding_slot);
         lookup()
     })
     .await
@@ -340,12 +363,14 @@ mod tests {
     #[tokio::test]
     async fn cancelled_background_resolver_preserves_foreground_capacity() {
         static GLOBAL: Semaphore = Semaphore::const_new(2);
+        static NON_FORWARDING: Semaphore = Semaphore::const_new(1);
         static BACKGROUND: Semaphore = Semaphore::const_new(1);
         let (started, running) = tokio::sync::oneshot::channel();
         let (release, blocker) = std::sync::mpsc::channel();
-        let first = tokio::spawn(bounded_background_system_lookup(
+        let first = tokio::spawn(bounded_system_lookup_with_quotas(
             &GLOBAL,
-            &BACKGROUND,
+            Some(&NON_FORWARDING),
+            Some(&BACKGROUND),
             move || {
                 started.send(()).unwrap();
                 blocker.recv().unwrap();
@@ -359,15 +384,21 @@ mod tests {
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled());
         assert_eq!(BACKGROUND.available_permits(), 0);
+        assert_eq!(NON_FORWARDING.available_permits(), 0);
         assert_eq!(GLOBAL.available_permits(), 1);
 
         // A replacement discovery caller cannot use the foreground reserve,
         // even though the cancelled caller's native lookup is still running.
         let (entered, mut observed) = tokio::sync::oneshot::channel();
-        let waiting = bounded_background_system_lookup(&GLOBAL, &BACKGROUND, move || {
-            let _ = entered.send(());
-            Ok(Vec::new())
-        });
+        let waiting = bounded_system_lookup_with_quotas(
+            &GLOBAL,
+            Some(&NON_FORWARDING),
+            Some(&BACKGROUND),
+            move || {
+                let _ = entered.send(());
+                Ok(Vec::new())
+            },
+        );
         assert!(tokio::time::timeout(Duration::from_millis(30), waiting)
             .await
             .is_err());
@@ -395,6 +426,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(BACKGROUND.available_permits(), 1);
+        assert_eq!(NON_FORWARDING.available_permits(), 1);
         drop(recovered);
         assert_eq!(GLOBAL.available_permits(), 2);
     }
@@ -402,20 +434,28 @@ mod tests {
     #[tokio::test]
     async fn cancelling_background_wait_for_global_returns_its_quota() {
         static GLOBAL: Semaphore = Semaphore::const_new(1);
+        static NON_FORWARDING: Semaphore = Semaphore::const_new(1);
         static BACKGROUND: Semaphore = Semaphore::const_new(1);
         let occupied = GLOBAL.acquire().await.unwrap();
         let (entered, mut observed) = tokio::sync::oneshot::channel();
         {
-            let waiting = bounded_background_system_lookup(&GLOBAL, &BACKGROUND, move || {
-                let _ = entered.send(());
-                Ok(Vec::new())
-            });
+            let waiting = bounded_system_lookup_with_quotas(
+                &GLOBAL,
+                Some(&NON_FORWARDING),
+                Some(&BACKGROUND),
+                move || {
+                    let _ = entered.send(());
+                    Ok(Vec::new())
+                },
+            );
             tokio::pin!(waiting);
             assert!(futures::poll!(&mut waiting).is_pending());
             assert_eq!(BACKGROUND.available_permits(), 0);
+            assert_eq!(NON_FORWARDING.available_permits(), 0);
             assert_eq!(GLOBAL.available_permits(), 0);
         }
         assert_eq!(BACKGROUND.available_permits(), 1);
+        assert_eq!(NON_FORWARDING.available_permits(), 1);
         assert_eq!(
             observed.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Closed)
@@ -425,20 +465,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn background_socket_literals_bypass_both_exhausted_quotas() -> Result<()> {
+    async fn cancelling_background_wait_for_probe_quota_returns_discovery_slot() {
+        static GLOBAL: Semaphore = Semaphore::const_new(2);
+        static NON_FORWARDING: Semaphore = Semaphore::const_new(1);
+        static BACKGROUND: Semaphore = Semaphore::const_new(1);
+        let occupied = NON_FORWARDING.acquire().await.unwrap();
+        let (entered, mut observed) = tokio::sync::oneshot::channel();
+        {
+            let waiting = bounded_system_lookup_with_quotas(
+                &GLOBAL,
+                Some(&NON_FORWARDING),
+                Some(&BACKGROUND),
+                move || {
+                    let _ = entered.send(());
+                    Ok(Vec::new())
+                },
+            );
+            tokio::pin!(waiting);
+            assert!(futures::poll!(&mut waiting).is_pending());
+            assert_eq!(BACKGROUND.available_permits(), 0);
+            assert_eq!(NON_FORWARDING.available_permits(), 0);
+            assert_eq!(GLOBAL.available_permits(), 2);
+        }
+        assert_eq!(BACKGROUND.available_permits(), 1);
+        assert_eq!(NON_FORWARDING.available_permits(), 0);
+        assert_eq!(GLOBAL.available_permits(), 2);
+        assert_eq!(
+            observed.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+        drop(occupied);
+        assert_eq!(NON_FORWARDING.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn background_socket_literals_bypass_all_exhausted_quotas() -> Result<()> {
         static GLOBAL: Semaphore = Semaphore::const_new(1);
+        static NON_FORWARDING: Semaphore = Semaphore::const_new(1);
         static BACKGROUND: Semaphore = Semaphore::const_new(1);
         let _global = GLOBAL.acquire().await?;
+        let _non_forwarding = NON_FORWARDING.acquire().await?;
         let _background = BACKGROUND.acquire().await?;
         for host in ["127.0.0.1", "::1", "::ffff:192.0.2.8"] {
             for port in [0, u16::MAX] {
                 let addresses = tokio::time::timeout(
                     Duration::from_millis(100),
-                    lookup_socket_addrs_with_quotas(host, port, &GLOBAL, Some(&BACKGROUND)),
+                    lookup_socket_addrs_with_quotas(
+                        host,
+                        port,
+                        &GLOBAL,
+                        Some(&NON_FORWARDING),
+                        Some(&BACKGROUND),
+                    ),
                 )
                 .await??;
                 assert_eq!(addresses, vec![SocketAddr::new(host.parse()?, port)]);
                 assert_eq!(GLOBAL.available_permits(), 0);
+                assert_eq!(NON_FORWARDING.available_permits(), 0);
                 assert_eq!(BACKGROUND.available_permits(), 0);
             }
         }
@@ -612,6 +695,241 @@ mod tests {
         for direct in [false, true] {
             exchange(direct, "localhost", &listener).await?;
         }
+        assert_eq!(SYSTEM_LOOKUP_SLOTS.available_permits(), MAX_CONCURRENT_DNS);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_probe_dns_preserves_live_hostname_tunnels() -> Result<()> {
+        use crate::config::{HealthCheckTarget, ProxyAuth, ProxyConfig};
+        use crate::proxy::{RetryConfig, UpstreamProxy};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        const CHILD_MARKER: &str = "RUST_PROXY_TEST_PROBE_DNS_BUDGET_CHILD";
+        const TEST_NAME: &str = "dns::tests::stalled_probe_dns_preserves_live_hostname_tunnels";
+        if std::env::var(CHILD_MARKER).as_deref() != Ok("1") {
+            // The real quotas are process-wide. Saturate them in an isolated
+            // test process so unrelated parallel tests retain their DNS budget.
+            let mut child = tokio::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", TEST_NAME, "--nocapture", "--test-threads=1"])
+                .env(CHILD_MARKER, "1")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::inherit())
+                .kill_on_drop(true)
+                .spawn()?;
+            let status = match tokio::time::timeout(Duration::from_secs(15), child.wait()).await {
+                Ok(status) => status?,
+                Err(_) => {
+                    child.kill().await?;
+                    anyhow::bail!("isolated probe DNS-budget test exceeded fifteen seconds");
+                }
+            };
+            anyhow::ensure!(
+                status.success(),
+                "isolated probe DNS-budget test failed: {status}"
+            );
+            return Ok(());
+        }
+
+        async fn stall_native_lookup(background: bool) -> Result<std::sync::mpsc::Sender<()>> {
+            let (started, running) = tokio::sync::oneshot::channel();
+            let (release, blocker) = std::sync::mpsc::channel();
+            let task = tokio::spawn(bounded_system_lookup_with_quotas(
+                &SYSTEM_LOOKUP_SLOTS,
+                Some(&NON_FORWARDING_LOOKUP_SLOTS),
+                background.then_some(&BACKGROUND_LOOKUP_SLOTS),
+                move || {
+                    let _ = started.send(());
+                    // Dropping the sender also releases this worker if an
+                    // assertion fails, so runtime shutdown cannot hang.
+                    let _ = blocker.recv();
+                    Ok(Vec::new())
+                },
+            ));
+            tokio::time::timeout(Duration::from_secs(2), running).await??;
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            Ok(release)
+        }
+
+        async fn reply_to_connect(listener: &TcpListener, echo: bool) -> Result<()> {
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                anyhow::ensure!(request.len() < 1024, "unexpected CONNECT request size");
+                request.push(socket.read_u8().await?);
+            }
+            let request = String::from_utf8(request)?;
+            assert!(request.starts_with("CONNECT target.invalid:443 HTTP/1.1\r\n"));
+            assert!(request.contains(
+                "Proxy-Authorization: Basic cXVvdGEtdXNlcjpxdW90YS1wYXNzd29yZA==\r\n"
+            ));
+            socket
+                .write_all(b"HTTP/1.1 200 Established\r\n\r\n")
+                .await?;
+            if echo {
+                let mut payload = [0; 8];
+                socket.read_exact(&mut payload).await?;
+                assert_eq!(&payload, b"live-dns");
+                socket.write_all(&payload).await?;
+            }
+            Ok(())
+        }
+
+        async fn assert_probe_works(
+            proxy: &ProxyConfig,
+            target: &HealthCheckTarget,
+            listener: &TcpListener,
+        ) -> Result<()> {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let (health, server) = tokio::join!(
+                    crate::health::check_proxy_health(proxy, 1000, target),
+                    reply_to_connect(listener, false),
+                );
+                server?;
+                assert!(health.success, "probe failed: {:?}", health.failure_reason);
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let proxy = ProxyConfig {
+            id: "dns-reserved-forwarding".into(),
+            url: format!("http://localhost:{port}"),
+            auth: ProxyAuth {
+                username: Some("quota-user".into()),
+                password: Some("quota-password".into()),
+                ..ProxyAuth::default()
+            },
+            priority: None,
+            health_check_url: None,
+            weight: 100,
+        };
+        let connect_target = HealthCheckTarget::Connect {
+            host: "target.invalid".into(),
+            port: 443,
+        };
+        let mut releases = Vec::new();
+        for _ in 0..MAX_BACKGROUND_DNS {
+            releases.push(stall_native_lookup(true).await?);
+        }
+        assert_eq!(BACKGROUND_LOOKUP_SLOTS.available_permits(), 0);
+        // Discovery retains its own smaller quota: the health service still
+        // resolves localhost and performs a real authenticated CONNECT here.
+        assert_probe_works(&proxy, &connect_target, &listener).await?;
+        for _ in MAX_BACKGROUND_DNS..MAX_NON_FORWARDING_DNS {
+            releases.push(stall_native_lookup(false).await?);
+        }
+        assert_eq!(NON_FORWARDING_LOOKUP_SLOTS.available_permits(), 0);
+        assert_eq!(
+            SYSTEM_LOOKUP_SLOTS.available_permits(),
+            MAX_CONCURRENT_DNS - MAX_NON_FORWARDING_DNS,
+        );
+
+        // Actual health consumers must queue behind the non-forwarding quota.
+        // Failure alone is not enough: a bypassed quota could open TCP and then
+        // time out awaiting a response, so also require no accepted connection.
+        for target in [
+            connect_target.clone(),
+            HealthCheckTarget::Get {
+                url: "http://target.invalid/health".into(),
+            },
+            HealthCheckTarget::Get {
+                url: "https://target.invalid/health".into(),
+            },
+        ] {
+            let health = crate::health::check_proxy_health(&proxy, 100, &target).await;
+            assert!(!health.success);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+        let direct_target = HealthCheckTarget::Connect {
+            host: "localhost".into(),
+            port,
+        };
+        assert!(
+            !crate::health::check_target_reachable(100, &direct_target)
+                .await
+                .success
+        );
+        assert!(tokio::time::timeout(
+            Duration::from_millis(100),
+            crate::proxy::connect_probe_tcp("localhost", port),
+        )
+        .await
+        .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
+
+        // Numeric probes require no resolver worker and remain usable.
+        let mut numeric = crate::proxy::connect_probe_tcp("127.0.0.1", port).await?;
+        let (mut numeric_peer, _) = listener.accept().await?;
+        numeric.write_all(b"numeric").await?;
+        let mut numeric_payload = [0; 7];
+        numeric_peer.read_exact(&mut numeric_payload).await?;
+        assert_eq!(&numeric_payload, b"numeric");
+        drop((numeric, numeric_peer));
+
+        // Live traffic uses a hostname, not the numeric fast path: it must
+        // establish the authenticated tunnel and carry exact application bytes
+        // while every canceled discovery/probe worker remains blocked.
+        let upstream = UpstreamProxy::from_config(&proxy)?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::try_join!(
+                async {
+                    let (mut socket, trailer) = crate::proxy::try_proxy_connect(
+                        &upstream,
+                        "target.invalid",
+                        443,
+                        &RetryConfig::default(),
+                    )
+                    .await?;
+                    assert!(trailer.is_empty());
+                    socket.write_all(b"live-dns").await?;
+                    let mut echoed = [0; 8];
+                    socket.read_exact(&mut echoed).await?;
+                    assert_eq!(&echoed, b"live-dns");
+                    Ok::<_, anyhow::Error>(())
+                },
+                reply_to_connect(&listener, true),
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert_eq!(NON_FORWARDING_LOOKUP_SLOTS.available_permits(), 0);
+        assert_eq!(
+            SYSTEM_LOOKUP_SLOTS.available_permits(),
+            MAX_CONCURRENT_DNS - MAX_NON_FORWARDING_DNS,
+        );
+
+        for release in releases {
+            release.send(())?;
+        }
+        let recovered = tokio::time::timeout(
+            Duration::from_secs(2),
+            SYSTEM_LOOKUP_SLOTS.acquire_many(u32::try_from(MAX_CONCURRENT_DNS)?),
+        )
+        .await??;
+        assert_eq!(
+            NON_FORWARDING_LOOKUP_SLOTS.available_permits(),
+            MAX_NON_FORWARDING_DNS
+        );
+        assert_eq!(
+            BACKGROUND_LOOKUP_SLOTS.available_permits(),
+            MAX_BACKGROUND_DNS
+        );
+        drop(recovered);
+        assert_probe_works(&proxy, &connect_target, &listener).await?;
         assert_eq!(SYSTEM_LOOKUP_SLOTS.available_permits(), MAX_CONCURRENT_DNS);
         Ok(())
     }

@@ -84,22 +84,45 @@ pub fn set_daemon_firewall_context(mark: Option<u32>, excluded: &HashSet<String>
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum ConnectionPurpose {
+    Forwarding,
+    Probe,
+}
+
 /// Exempt daemon upstream traffic before SYN, including DNS changes and
 /// connections accepted under a configuration whose exclusions were removed.
 /// A required mark failure never falls back to an unmarked connection.
 pub async fn connect_daemon_tcp(host: &str, port: u16) -> Result<TcpStream> {
+    connect_daemon_tcp_for(host, port, ConnectionPurpose::Forwarding).await
+}
+
+/// Keep health and ping DNS work out of the capacity reserved for tunnels,
+/// while retaining exactly the daemon's socket marks and routing exclusions.
+pub(crate) async fn connect_probe_tcp(host: &str, port: u16) -> Result<TcpStream> {
+    connect_daemon_tcp_for(host, port, ConnectionPurpose::Probe).await
+}
+
+async fn connect_daemon_tcp_for(
+    host: &str,
+    port: u16,
+    purpose: ConnectionPurpose,
+) -> Result<TcpStream> {
     let policy = DAEMON_SOCKET_POLICY
         .read()
         .map_err(|_| anyhow!("Daemon socket policy is unavailable"))?
         .clone();
-    let addresses = crate::dns::lookup_socket_addrs(host, port).await?;
+    let addresses = match purpose {
+        ConnectionPurpose::Forwarding => crate::dns::lookup_socket_addrs(host, port).await?,
+        ConnectionPurpose::Probe => crate::dns::lookup_probe_socket_addrs(host, port).await?,
+    };
     connect_approved_addresses(addresses.into_iter(), &policy).await
 }
 
 /// Supplemental CLI probes intentionally use ordinary direct sockets, while
-/// sharing the daemon's bounded resolver and address fallback behavior.
+/// sharing the probe resolver quota and address fallback behavior.
 pub(crate) async fn connect_direct_tcp(host: &str, port: u16) -> Result<TcpStream> {
-    let addresses = crate::dns::lookup_socket_addrs(host, port).await?;
+    let addresses = crate::dns::lookup_probe_socket_addrs(host, port).await?;
     connect_approved_addresses(addresses.into_iter(), &DaemonSocketPolicy::default()).await
 }
 
@@ -1224,9 +1247,46 @@ pub(crate) async fn try_proxy_connect(
     target_port: u16,
     retry_config: &RetryConfig,
 ) -> Result<(TcpStream, Vec<u8>)> {
+    try_proxy_connect_for(
+        upstream,
+        target_host,
+        target_port,
+        retry_config,
+        ConnectionPurpose::Forwarding,
+    )
+    .await
+}
+
+/// Probe the same authenticated CONNECT contract without consuming native
+/// DNS capacity reserved for user traffic. Health probes do not retry TCP.
+pub(crate) async fn try_proxy_probe_connect(
+    upstream: &UpstreamProxy,
+    target_host: &str,
+    target_port: u16,
+) -> Result<(TcpStream, Vec<u8>)> {
+    try_proxy_connect_for(
+        upstream,
+        target_host,
+        target_port,
+        &RetryConfig {
+            max_retries: 0,
+            ..RetryConfig::default()
+        },
+        ConnectionPurpose::Probe,
+    )
+    .await
+}
+
+async fn try_proxy_connect_for(
+    upstream: &UpstreamProxy,
+    target_host: &str,
+    target_port: u16,
+    retry_config: &RetryConfig,
+    purpose: ConnectionPurpose,
+) -> Result<(TcpStream, Vec<u8>)> {
     tokio::time::timeout(
         Duration::from_secs(TRY_ALL_TIMEOUT_PER_PROXY_SECS),
-        connect_tunnel_once(upstream, target_host, target_port, retry_config),
+        connect_tunnel_once(upstream, target_host, target_port, retry_config, purpose),
     )
     .await
     .context("Proxy CONNECT establishment timed out (ten-second total budget)")?
@@ -1237,9 +1297,10 @@ async fn connect_tunnel_once(
     target_host: &str,
     target_port: u16,
     retry_config: &RetryConfig,
+    purpose: ConnectionPurpose,
 ) -> Result<(TcpStream, Vec<u8>)> {
     // Connect to upstream proxy
-    let mut upstream_socket = connect_with_retry(upstream, retry_config).await?;
+    let mut upstream_socket = connect_with_retry(upstream, retry_config, purpose).await?;
 
     // Build auth header
     let auth_header = upstream.auth_header();
@@ -1429,18 +1490,27 @@ fn is_timeout(error: &anyhow::Error) -> bool {
 
 /// Retry TCP failures, including each attempt's application deadline.
 /// The enclosing CONNECT operation retains its overall establishment budget.
-async fn connect_with_retry(upstream: &UpstreamProxy, config: &RetryConfig) -> Result<TcpStream> {
+async fn connect_with_retry(
+    upstream: &UpstreamProxy,
+    config: &RetryConfig,
+    purpose: ConnectionPurpose,
+) -> Result<TcpStream> {
     let host = upstream.host.as_str();
     let port = upstream.port;
     let mut last_error = None;
     let mut backoff_ms = config.initial_backoff_ms;
 
     for attempt in 0..=config.max_retries {
-        let connected =
-            tokio::time::timeout(Duration::from_secs(5), connect_daemon_tcp(host, port))
-                .await
-                .context("Upstream TCP connect timed out")
-                .and_then(|result| result);
+        let connect = async {
+            match purpose {
+                ConnectionPurpose::Forwarding => connect_daemon_tcp(host, port).await,
+                ConnectionPurpose::Probe => connect_probe_tcp(host, port).await,
+            }
+        };
+        let connected = tokio::time::timeout(Duration::from_secs(5), connect)
+            .await
+            .context("Upstream TCP connect timed out")
+            .and_then(|result| result);
         match connected {
             Ok(stream) => {
                 if attempt > 0 {
@@ -2981,6 +3051,7 @@ mod tests {
                     initial_backoff_ms: 10,
                     max_backoff_ms: 20,
                 },
+                ConnectionPurpose::Forwarding,
             ),
         )
         .await

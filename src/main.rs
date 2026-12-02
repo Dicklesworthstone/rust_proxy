@@ -3771,7 +3771,7 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
     let connect_start = Instant::now();
     let connect_result = tokio::time::timeout(
         timeout,
-        proxy::connect_daemon_tcp(&upstream.host, upstream.port),
+        proxy::connect_probe_tcp(&upstream.host, upstream.port),
     )
     .await;
     let connect_duration = connect_start.elapsed();
@@ -5622,7 +5622,7 @@ async fn run_daemon() -> Result<()> {
 async fn ping_proxy(host: &str, port: u16, timeout_ms: u64) -> Result<f64> {
     let timeout = util::format_timeout(timeout_ms)?;
     let start = Instant::now();
-    let connect = proxy::connect_daemon_tcp(host, port);
+    let connect = proxy::connect_probe_tcp(host, port);
     let stream = tokio::time::timeout(timeout, connect)
         .await
         .context("Ping timed out")??;

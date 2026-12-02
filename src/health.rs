@@ -1,7 +1,7 @@
 use crate::config::{AppConfig, HealthCheckTarget, ProxyConfig};
 use crate::metrics;
 use crate::proxy::{
-    read_response_head_with_headers, try_proxy_connect, ResponseHead, RetryConfig, UpstreamProxy,
+    read_response_head_with_headers, try_proxy_probe_connect, ResponseHead, UpstreamProxy,
 };
 use crate::state::{HealthStatus, RuntimeState, StateStore};
 use anyhow::{Context, Result};
@@ -203,16 +203,7 @@ async fn check_proxy_with_target(
     match target {
         HealthCheckTarget::Connect { host, port } => {
             // Same credential header, parser and finite establishment budget as forwarding.
-            try_proxy_connect(
-                upstream,
-                host,
-                *port,
-                &RetryConfig {
-                    max_retries: 0,
-                    ..RetryConfig::default()
-                },
-            )
-            .await?;
+            try_proxy_probe_connect(upstream, host, *port).await?;
             Ok(())
         }
         HealthCheckTarget::Get { url } => check_proxy_get(upstream, url).await,
@@ -227,16 +218,7 @@ async fn check_proxy_get(upstream: &UpstreamProxy, url: &str) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("Missing host in URL"))?;
     let port = parsed_url.port_or_known_default().unwrap_or(80);
     if parsed_url.scheme() == "https" {
-        let (stream, early) = try_proxy_connect(
-            upstream,
-            host,
-            port,
-            &RetryConfig {
-                max_retries: 0,
-                ..RetryConfig::default()
-            },
-        )
-        .await?;
+        let (stream, early) = try_proxy_probe_connect(upstream, host, port).await?;
         if !early.is_empty() {
             anyhow::bail!("Unexpected bytes before health-check TLS ClientHello");
         }
@@ -246,7 +228,7 @@ async fn check_proxy_get(upstream: &UpstreamProxy, url: &str) -> Result<()> {
             .map_err(anyhow::Error::msg)?;
         return check_https_get(stream, &parsed_url, tls_config).await;
     }
-    let mut stream = crate::proxy::connect_daemon_tcp(&upstream.host, upstream.port).await?;
+    let mut stream = crate::proxy::connect_probe_tcp(&upstream.host, upstream.port).await?;
     send_get(&mut stream, &parsed_url, true, &upstream.auth_header()).await
 }
 
@@ -2858,8 +2840,7 @@ mod tests {
                 weight: 100,
             };
             let upstream = UpstreamProxy::from_config(&proxy)?;
-            let (stream, early) =
-                try_proxy_connect(&upstream, host, 443, &RetryConfig::default()).await?;
+            let (stream, early) = try_proxy_probe_connect(&upstream, host, 443).await?;
             assert!(early.is_empty());
             let url = url::Url::parse(&format!("https://{host}/health?tls=1"))?;
             let result = timeout(

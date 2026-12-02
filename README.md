@@ -937,6 +937,11 @@ a worker counts against the caller's deadline. If an operating-system lookup
 outlives its caller, it keeps its worker slot until it returns; repeated timeouts
 cannot accumulate unlimited resolver work. Literal IPv4 and IPv6 endpoints
 bypass that queue and remain usable when all resolver workers are occupied.
+Discovery and probes together may use at most 28 of the 32 workers, reserving
+four for live forwarding even when both kinds of background work stall.
+Routing discovery and provider feeds have a further 24-worker limit, leaving
+room for health and latency probes as well. These quotas stay held by the
+native worker after its caller times out and are released only when it returns.
 
 Health checks use the same authenticated, bounded CONNECT parser as forwarding.
 `407` means the proxy is unusable with the configured credentials. A `GET http://...`
