@@ -151,6 +151,265 @@ metrics_enabled = false
 ''')
 
 
+def acquisition_wrapper():
+    """Forward a real acquisition, injecting only at its command boundary."""
+    fixture = Path(os.environ["RP_KERNEL_ACQUISITION_FIXTURE"])
+    settings = json.loads((fixture / "settings.json").read_text())
+    program = Path(sys.argv[0]).name
+    executable = settings["executables"][program]
+    args = sys.argv[1:]
+    if args == ["--version"] or (program == "nft" and args != ["-f", "-"]):
+        os.execv(executable, [executable, *args])
+    payload = sys.stdin.buffer.read()
+    chain = settings["chain"]
+    marker = f"rust_proxy:acquiring:v1:{settings['ipset']}".encode()
+    acquiring = marker in payload and (
+        f'create chain ip nat "{chain}"'.encode() in payload
+        or f"-N {chain}\n".encode() in payload
+    )
+    if not acquiring:
+        return subprocess.run([executable, *args], input=payload, timeout=8).returncode
+
+    parent = os.getppid()
+    require(json.loads(RECEIPT.read_text())["identity"]["pid"] == parent,
+            "acquisition wrapper is not a child of the recorded daemon")
+    event = {"parent_pid": parent, "wrapper_pid": os.getpid(), "program": program}
+    if settings["mode"] == "race":
+        # This is a separate real command after the daemon's absence probes.
+        # The acquisition must reject this chain without appending its marker.
+        run(settings["executables"]["iptables"], "-t", "nat", "-N", chain)
+        run(settings["executables"]["iptables"], "-t", "nat", "-A", chain,
+            "-m", "comment", "--comment", "rp-acquisition-foreign", "-j", "RETURN")
+        event["foreign_firewall"] = firewall()
+    result = subprocess.run([executable, *args], input=payload, timeout=8)
+    event["returncode"] = result.returncode
+    if settings["mode"] == "crash" and result.returncode == 0:
+        # Freeze the entire daemon before returning success to its command
+        # runner. No later set creation/checkpoint can run while the harness
+        # inspects the actual kernel, even on a delayed CI worker.
+        os.kill(parent, signal.SIGSTOP)
+    pending_event = fixture / "event.pending.json"
+    pending_event.write_text(json.dumps(event))
+    pending_event.rename(fixture / "event.json")
+    return result.returncode
+
+
+def acquisition_environment(env, scenario, mode, resources):
+    fixture = WORK / scenario
+    fixture.mkdir(mode=0o700)
+    commands = fixture / "bin"
+    commands.mkdir(mode=0o700)
+    executables = {name: shutil.which(name) for name in ("iptables", "iptables-restore", "nft")}
+    for name in ("iptables-restore", "nft"):
+        if executables[name]:
+            (commands / name).symlink_to(SCRIPT)
+    (fixture / "settings.json").write_text(json.dumps({
+        "executables": executables, "chain": resources[0], "ipset": resources[1], "mode": mode,
+    }))
+    return dict(env, PATH=str(commands) + os.pathsep + env.get("PATH", ""),
+                RP_KERNEL_ACQUISITION_FIXTURE=str(fixture)), fixture
+
+
+def rejected_command(binary, env, command, description):
+    result = subprocess.run([binary, command], env=env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+    require(result.returncode > 0, f"{description} unexpectedly succeeded: {result.stdout}")
+    return result
+
+
+def qualify_foreign_acquisition(binary, env, config, baseline, mode):
+    chain, _, _ = FIRST
+    write_config(config, FIRST)
+    run(binary, "targets", "add", "selected.test", env=env)
+    command_env = env
+    fixture = None
+    if mode == "race":
+        command_env, fixture = acquisition_environment(env, "acquisition-race", mode, FIRST)
+    else:
+        run("iptables", "-t", "nat", "-N", chain)
+        if mode == "nonempty":
+            run("iptables", "-t", "nat", "-A", chain, "-m", "comment",
+                "--comment", "rp-acquisition-foreign", "-j", "RETURN")
+    expected = firewall()
+    startup = rejected_command(binary, command_env, "daemon", f"{mode} foreign-chain startup")
+    if fixture is not None:
+        require((fixture / "event.json").exists(),
+                f"startup failed before the foreign-chain race: {startup.stdout}")
+        event = json.loads((fixture / "event.json").read_text())
+        require(event["returncode"] > 0, "exclusive acquisition accepted a raced foreign chain")
+        expected = tuple(event["foreign_firewall"])
+        receipt = json.loads(RECEIPT.read_text())
+        require(receipt["acquisition"] == "reserved"
+                and receipt["identity"]["pid"] == event["parent_pid"],
+                "failed raced acquisition lost its reserved ownership evidence")
+    else:
+        require("unowned chain" in startup.stdout,
+                f"startup did not reject the preexisting foreign chain: {startup.stdout}")
+        require(not RECEIPT.exists(), "preexisting foreign chain acquired an ownership receipt")
+    receipt_bytes = RECEIPT.read_bytes() if RECEIPT.exists() else None
+    require(firewall() == expected, f"{mode} acquisition changed foreign firewall state")
+    rejected_command(binary, env, "cleanup-stale", f"{mode} foreign-chain cleanup")
+    require(firewall() == expected
+            and (RECEIPT.read_bytes() if RECEIPT.exists() else None) == receipt_bytes,
+            f"{mode} cleanup changed the foreign chain or discarded ownership evidence")
+
+    # Remove only this fixture's known foreign rule/chain, after proving the
+    # daemon and cleanup command both preserve them. Normal cleanup then owns
+    # removal of any receipt and PID evidence left by the failed acquisition.
+    if mode != "empty":
+        run("iptables", "-t", "nat", "-D", chain, "-m", "comment",
+            "--comment", "rp-acquisition-foreign", "-j", "RETURN")
+    run("iptables", "-t", "nat", "-X", chain)
+    run(binary, "cleanup-stale", env=env)
+    require(firewall() == baseline and not RECEIPT.exists() and not PID_FILE.exists(),
+            f"{mode} fixture did not return to the original foreign baseline")
+    print(f"PASS {mode} foreign chain preserved through acquisition and cleanup refusal", flush=True)
+
+
+def qualify_acquisition_crash(binary, env, config, log, baseline, changed, scenario_prefix=""):
+    scenario = scenario_prefix + ("acquisition-changed" if changed else "acquisition-crash")
+    chain, ipset, _ = FIRST
+    write_config(config, FIRST)
+    run(binary, "targets", "add", "selected.test", env=env)
+    command_env, fixture = acquisition_environment(env, scenario, "crash", FIRST)
+    with (WORK / f"{scenario}.log").open("w+") as daemon_log:
+        with subprocess.Popen([binary, "daemon"], env=command_env, stdout=daemon_log,
+                              stderr=subprocess.STDOUT) as daemon:
+            try:
+                wait_for(daemon, "atomic acquisition command", (fixture / "event.json").exists)
+                event = json.loads((fixture / "event.json").read_text())
+                require(event["parent_pid"] == daemon.pid and event["returncode"] == 0,
+                        "wrapper did not observe the real daemon's successful acquisition")
+                process_state = next(line.split()[1] for line in
+                                     Path(f"/proc/{daemon.pid}/status").read_text().splitlines()
+                                     if line.startswith("State:"))
+                require(process_state == "T", "acquisition daemon was not stopped at the boundary")
+                receipt_bytes = RECEIPT.read_bytes()
+                receipt = json.loads(receipt_bytes)
+                require(receipt["identity"]["pid"] == int(PID_FILE.read_text()) == daemon.pid
+                        and receipt["acquisition"] == "reserved"
+                        and (receipt["chain_name"], receipt["ipset_name"]) == (chain, ipset),
+                        "acquisition advanced past the reserved receipt before the crash")
+                pending = run("iptables", "-t", "nat", "-S", chain).splitlines()
+                require(len(pending) == 2 and pending[0] == f"-N {chain}",
+                        f"atomic acquisition did not leave exactly one marked rule: {pending}")
+                run("iptables", "-t", "nat", "-C", chain, "-d", "127.0.0.0/8",
+                    "-m", "comment", "--comment", f"rust_proxy:acquiring:v1:{ipset}",
+                    "-j", "RETURN")
+                rules, members = firewall()
+                require([line for line in rules.splitlines() if line not in pending]
+                        == baseline[0].splitlines() and members == baseline[1],
+                        "acquisition created sets/OUTPUT routing or changed foreign resources")
+                daemon.kill()
+                require(daemon.wait(timeout=3) == -signal.SIGKILL,
+                        "acquisition interruption was not a real SIGKILL")
+                # Namespace PID 1 adopts the stopped daemon's command wrapper.
+                # Its only work after publishing the event is returning status.
+                wrapper_deadline = time.monotonic() + 3
+                while time.monotonic() < wrapper_deadline:
+                    reaped, wrapper_status = os.waitpid(event["wrapper_pid"], os.WNOHANG)
+                    if reaped:
+                        require(os.waitstatus_to_exitcode(wrapper_status) == 0,
+                                "acquisition wrapper did not exit successfully")
+                        break
+                    time.sleep(0.02)
+                else:
+                    raise RuntimeError("acquisition wrapper did not exit after daemon SIGKILL")
+                require(RECEIPT.read_bytes() == receipt_bytes and firewall() == (rules, members),
+                        "SIGKILL did not preserve the exact pending acquisition evidence")
+            finally:
+                if daemon.poll() is None:
+                    daemon.kill()
+                    daemon.wait(timeout=3)
+                if sys.exc_info()[0]:
+                    daemon_log.seek(0)
+                    print(daemon_log.read(), file=sys.stderr)
+
+    if changed:
+        run("iptables", "-t", "nat", "-A", chain, "-m", "comment",
+            "--comment", "rp-acquisition-foreign", "-j", "RETURN")
+        changed_firewall = firewall()
+        for command in ("cleanup-stale", "daemon"):
+            rejected_command(binary, env, command, "changed pending-chain recovery")
+            require(firewall() == changed_firewall and RECEIPT.read_bytes() == receipt_bytes,
+                    "recovery changed a foreign rule or discarded the pending receipt")
+        run("iptables", "-t", "nat", "-D", chain, "-m", "comment",
+            "--comment", "rp-acquisition-foreign", "-j", "RETURN")
+        print("PASS changed pending chain and receipt preserved on cleanup and restart", flush=True)
+
+    # Changed configuration must not hide the pending predecessor's names.
+    replacement = ("RP_AFTER_ACQUIRE", "rp_after_acquire", 19082)
+    write_config(config, replacement)
+    qualify_daemon(binary, env, log, replacement, baseline, signal.SIGTERM,
+                   scenario=f"{scenario}-replacement")
+    require(firewall() == baseline and not RECEIPT.exists() and not PID_FILE.exists(),
+            "replacement did not recover and clean the pending acquisition")
+    print(f"PASS {scenario}: real SIGKILL after atomic creation recovered before proxy traffic",
+          flush=True)
+
+
+def qualify_legacy_acquisition(binary, env, config, log):
+    names = {"iptables": "iptables-legacy", "iptables-restore": "iptables-legacy-restore",
+             "iptables-save": "iptables-legacy-save"}
+    executables = {name: shutil.which(legacy) for name, legacy in names.items()}
+    missing = [names[name] for name, path in executables.items() if path is None]
+    if missing:
+        print(f"UNAVAILABLE legacy acquisition: missing {', '.join(missing)}", flush=True)
+        return
+    probe = subprocess.run([executables["iptables"], "-t", "nat", "-S"], text=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8)
+    if probe.returncode:
+        print(f"UNAVAILABLE legacy acquisition: kernel NAT inspection failed: {probe.stderr}",
+              flush=True)
+        return
+    commands = WORK / "legacy-tools"
+    commands.mkdir(mode=0o700)
+    for name, executable in executables.items():
+        (commands / name).symlink_to(executable)
+    previous_path = os.environ.get("PATH")
+    legacy_path = str(commands) + os.pathsep + (previous_path or "")
+    try:
+        # Helpers inspect the same backend as the daemon; the aliases and
+        # both NAT tables are confined to this disposable namespace.
+        os.environ["PATH"] = legacy_path
+        legacy_env = dict(env, PATH=legacy_path)
+        qualify_acquisition_crash(binary, legacy_env, config, log, firewall(), False,
+                                  scenario_prefix="legacy-")
+    finally:
+        if previous_path is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = previous_path
+
+
+def qualify_dormant_table(binary, env, config, baseline):
+    tables = json.loads(run("nft", "-j", "list", "tables"))["nftables"]
+    nat = [entry["table"] for entry in tables if "table" in entry
+           and entry["table"].get("family") == "ip" and entry["table"].get("name") == "nat"]
+    require(len(nat) == 1 and not nat[0].get("flags"),
+            "dormant-table fixture requires one originally unflagged ip/nat table")
+    original = run("nft", "-j", "list", "table", "ip", "nat")
+    write_config(config, FIRST)
+    run(binary, "targets", "add", "selected.test", env=env)
+    try:
+        run("nft", "-f", "-", input="add table ip nat { flags dormant; }\n")
+        dormant = run("nft", "-j", "list", "table", "ip", "nat")
+        startup = rejected_command(binary, env, "daemon", "dormant foreign-table startup")
+        require("dormant" in startup.stdout and not RECEIPT.exists() and not PID_FILE.exists(),
+                f"dormant table was not rejected before ownership publication: {startup.stdout}")
+        require(run("nft", "-j", "list", "table", "ip", "nat") == dormant
+                and firewall() == baseline,
+                "rejected startup reactivated or changed the foreign dormant table")
+    finally:
+        # Only the fixture's temporary flag is restored; never flush/delete
+        # the foreign table or any of its existing chains and rules.
+        run("nft", "-f", "-", input="add table ip nat\n")
+    require(run("nft", "-j", "list", "table", "ip", "nat") == original
+            and firewall() == baseline, "dormant fixture failed to restore its original flag state")
+    print("PASS dormant foreign NAT table rejected without reactivation or ownership receipt",
+          flush=True)
+
+
 def isolated(binary, namespace_fds):
     # Verify separation from the launching process using inherited namespace
     # descriptors, before mount, address, firewall or daemon operations.
@@ -232,6 +491,14 @@ def isolated(binary, namespace_fds):
                         f"restart after {drift} changed foreign firewall state")
                 print(f"PASS controlled restart restored target traffic after {drift} OUTPUT drift",
                       flush=True)
+            for mode in ("empty", "nonempty", "race"):
+                qualify_foreign_acquisition(binary, env, config, baseline, mode)
+            for changed in (False, True):
+                qualify_acquisition_crash(binary, env, config, log, baseline, changed)
+            if "(nf_tables)" in run("iptables", "--version"):
+                qualify_dormant_table(binary, env, config, baseline)
+                qualify_legacy_acquisition(binary, env, config, log)
+                require(firewall() == baseline, "legacy acquisition changed the native firewall")
         finally:
             remote.kill()
     return 0
@@ -513,6 +780,8 @@ def qualify_daemon(binary, env, log, resources, baseline, stop_signal,
 
 
 def main():
+    if Path(sys.argv[0]).name in ("nft", "iptables-restore"):
+        return acquisition_wrapper()
     if sys.argv[1:2] == ["--peer"]:
         asyncio.run(peer(*map(Path, sys.argv[2:])))
         return 0
@@ -526,13 +795,16 @@ def main():
     for tool in ("unshare", "mount", "ip", "iptables", "iptables-restore", "iptables-save", "ipset"):
         if not shutil.which(tool):
             return unavailable(f"missing {tool}")
+    firewall_version = run("iptables", "--version").strip()
+    if "(nf_tables)" in firewall_version and not shutil.which("nft"):
+        return unavailable("the nf_tables backend requires nft for exclusive chain acquisition")
     binary = str(Path(sys.argv[1]).resolve(strict=True))
     require(os.path.isfile(binary) and os.access(binary, os.X_OK), "binary must be executable")
     options = ["unshare", "--net", "--mount", "--propagation", "private",
                "--pid", "--fork", "--kill-child", "--mount-proc"]
     if subprocess.run(options + ["true"], timeout=5).returncode:
         return unavailable("cannot create disposable network, mount and PID namespaces")
-    print(f"Linux {platform.release()}, {run('iptables', '--version').strip()}, "
+    print(f"Linux {platform.release()}, {firewall_version}, "
           f"binary SHA256 {hashlib.sha256(Path(binary).read_bytes()).hexdigest()}", flush=True)
     fds = [os.open(f"/proc/self/ns/{ns}", os.O_RDONLY) for ns in ("mnt", "net", "pid")]
     try:

@@ -1946,11 +1946,15 @@ fn cleanup_stale_locked(
 }
 
 fn diagnose_cmd(_output: &OutputDispatcher) -> Result<()> {
-    let iptables_ok = std::process::Command::new("iptables")
+    let iptables_version = std::process::Command::new("iptables")
         .arg("-V")
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+        .ok()
+        .filter(|output| output.status.success());
+    let iptables_ok = iptables_version.is_some();
+    let nft_required = iptables_version
+        .as_ref()
+        .is_some_and(|output| String::from_utf8_lossy(&output.stdout).contains("(nf_tables)"));
     let ipset_ok = std::process::Command::new("ipset")
         .arg("--version")
         .output()
@@ -1967,6 +1971,20 @@ fn diagnose_cmd(_output: &OutputDispatcher) -> Result<()> {
         if restore_ok { "ok" } else { "missing" }
     );
     println!("ipset:    {}", if ipset_ok { "ok" } else { "missing" });
+    if nft_required {
+        let nft_ok = std::process::Command::new("nft")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        println!(
+            "nft:      {} (required for atomic nf_tables acquisition)",
+            if nft_ok {
+                "ok"
+            } else {
+                "missing; install nftables"
+            }
+        );
+    }
     Ok(())
 }
 
@@ -2058,7 +2076,7 @@ async fn doctor_cmd(output: &OutputDispatcher, offline: bool) -> Result<()> {
     // 3. Check state directory
     checks.push(check_state_directory().await);
 
-    // 4. Check system dependencies (iptables, iptables-restore, ipset)
+    // 4. Check firewall tools, including nft for the nf_tables backend.
     checks.extend(check_system_dependencies().await);
 
     // 5. Check listen port availability (if config loaded)
@@ -2302,11 +2320,15 @@ async fn check_system_dependencies() -> Vec<DoctorCheck> {
     let mut checks = Vec::new();
 
     // Check iptables
-    let iptables_ok = std::process::Command::new("iptables")
+    let iptables_version = std::process::Command::new("iptables")
         .arg("-V")
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+        .ok()
+        .filter(|output| output.status.success());
+    let iptables_ok = iptables_version.is_some();
+    let nft_required = iptables_version
+        .as_ref()
+        .is_some_and(|output| String::from_utf8_lossy(&output.stdout).contains("(nf_tables)"));
 
     if iptables_ok {
         checks.push(DoctorCheck::ok("iptables", "Available"));
@@ -2332,6 +2354,25 @@ async fn check_system_dependencies() -> Vec<DoctorCheck> {
             "Install the iptables package; routing reload requires iptables-restore",
         )
     });
+
+    if nft_required {
+        let nft_ok = std::process::Command::new("nft")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        checks.push(if nft_ok {
+            DoctorCheck::ok(
+                "nft",
+                "Available for exclusive, atomic nf_tables acquisition",
+            )
+        } else {
+            DoctorCheck::error(
+                "nft",
+                "Required by the active nf_tables backend but not available",
+                "Install nftables (apt install nftables / dnf install nftables)",
+            )
+        });
+    }
 
     // Check ipset
     let ipset_ok = std::process::Command::new("ipset")
@@ -9069,7 +9110,7 @@ mod tests {
     fn partial_firewall_acquisition_backend(
         program: &str,
         args: &[&str],
-        _: Option<&str>,
+        payload: Option<&str>,
     ) -> Result<String> {
         CLEANUP_LOCK_PATH.with(|path| {
             assert!(
@@ -9084,7 +9125,18 @@ mod tests {
             ));
         });
         match (program, args) {
+            ("iptables" | "iptables-restore", ["--version"]) => {
+                return Ok(format!("{program} v1.8.11 (legacy)"));
+            }
             ("iptables", ["-t", "nat", "-S", "RETRY_PROXY"]) => {
+                let created = CLEANUP_COMMANDS.with(|commands| {
+                    commands.borrow().iter().any(|(program, args)| {
+                        program == "iptables-restore" && args == &["--noflush", "--wait", "2"]
+                    })
+                });
+                if created {
+                    return Ok("-N RETRY_PROXY\n-A RETRY_PROXY -m comment --comment rust_proxy:acquiring:v1:retry_targets -d 127.0.0.0/8 -j RETURN\n".into());
+                }
                 return Err(iptables::test_command_failure(
                     "iptables",
                     1,
@@ -9107,9 +9159,11 @@ mod tests {
         assert_eq!(receipt.ipset_name, "retry_targets");
         assert_eq!(receipt.identity.pid, std::process::id());
         match (program, args) {
-            ("iptables", ["-t", "nat", "-N", "RETRY_PROXY"])
-            | ("iptables", ["-t", "nat", "-A", "RETRY_PROXY", ..])
-            | ("ipset", ["create", "retry_targets", ..]) => Ok(String::new()),
+            ("iptables-restore", ["--noflush", "--wait", "2"]) => {
+                assert_eq!(payload, Some("*nat\n-N RETRY_PROXY\n-A RETRY_PROXY -m comment --comment rust_proxy:acquiring:v1:retry_targets -d 127.0.0.0/8 -j RETURN\nCOMMIT\n"));
+                Ok(String::new())
+            }
+            ("ipset", ["create", "retry_targets", ..]) => Ok(String::new()),
             ("ipset", ["create", "retry_targets_tmp", ..]) => {
                 bail!("controlled temporary-set acquisition failure")
             }
@@ -9118,6 +9172,116 @@ mod tests {
             }
             _ => bail!("unexpected acquisition command: {program} {args:?}"),
         }
+    }
+
+    #[test]
+    fn firewall_acquisition_requires_a_durable_exclusive_receipt() -> Result<()> {
+        use util::PublicationSyncPoint::{Directory, File};
+
+        fn inspect_empty_namespace(
+            program: &str,
+            args: &[&str],
+            _: Option<&str>,
+        ) -> Result<String> {
+            CLEANUP_LOCK_PATH.with(|path| {
+                assert!(state::DaemonOwnership::acquire(&path.borrow()).is_err());
+            });
+            CLEANUP_COMMANDS.with(|commands| {
+                commands.borrow_mut().push((
+                    program.into(),
+                    args.iter().map(|value| (*value).into()).collect(),
+                ));
+            });
+            match (program, args) {
+                ("iptables" | "iptables-restore", ["--version"]) => {
+                    Ok(format!("{program} v1.8.11 (legacy)"))
+                }
+                ("iptables", ["-t", "nat", "-S", "RECORDED_CHAIN"]) => {
+                    Err(iptables::test_command_failure(
+                        "iptables",
+                        1,
+                        "No chain/target/match by that name",
+                    ))
+                }
+                ("ipset", ["list", "recorded_targets" | "recorded_targets_tmp"]) => {
+                    Err(iptables::test_command_failure(
+                        "ipset",
+                        1,
+                        "The set with the given name does not exist",
+                    ))
+                }
+                _ => bail!("kernel mutation preceded durable ownership: {program} {args:?}"),
+            }
+        }
+
+        for case in ["file_sync", "directory_sync", "raced_receipt"] {
+            let fixture = CleanupReceiptFixture::new()?;
+            fixture.prepare_backend(false);
+            let mut resources = fixture.startup_resources()?;
+            state::write_pidfile(&fixture.pid_path, std::process::id())?;
+            resources.pid_written = true;
+            let mut foreign = fixture.receipt.clone();
+            foreign.identity.start_ticks += 1;
+            let foreign_bytes = serde_json::to_vec_pretty(&foreign)?;
+            let receipt_path = fixture.receipt_path.clone();
+            let injected = std::rc::Rc::new(std::cell::Cell::new(false));
+            let hook_injected = injected.clone();
+            let result = util::with_publication_sync_hook(
+                move |path, point| {
+                    if path != receipt_path {
+                        return Ok(());
+                    }
+                    if case == "raced_receipt" && point == File {
+                        std::fs::write(path, &foreign_bytes)?;
+                        hook_injected.set(true);
+                    } else if (case == "file_sync" && point == File)
+                        || (case == "directory_sync" && point == Directory)
+                    {
+                        hook_injected.set(true);
+                        return Err(std::io::Error::from_raw_os_error(libc::EIO));
+                    }
+                    Ok(())
+                },
+                || {
+                    iptables::with_test_spawn(inspect_empty_namespace, || {
+                        resources.prepare_firewall(fixture.receipt.clone())
+                    })
+                },
+            );
+            assert!(injected.get(), "{case}: durability barrier was not reached");
+            assert!(result.is_err(), "{case}: unsafe acquisition was admitted");
+            assert!(!resources.firewall_started);
+            assert!(resources.firewall.is_none());
+            CLEANUP_COMMANDS.with(|commands| {
+                assert!(
+                    commands.borrow().iter().all(|(program, args)| {
+                        matches!(program.as_str(), "iptables" | "iptables-restore")
+                            && args == &["--version"]
+                            || program == "iptables"
+                                && args == &["-t", "nat", "-S", "RECORDED_CHAIN"]
+                            || program == "ipset"
+                                && matches!(args.first().map(String::as_str), Some("list"))
+                    }),
+                    "{case}: acquisition mutated kernel resources"
+                );
+            });
+            let expected = match case {
+                "file_sync" => None,
+                "directory_sync" => Some(fixture.receipt.clone()),
+                _ => Some(foreign),
+            };
+            assert_eq!(
+                state::FirewallReceipt::load(&fixture.receipt_path)?,
+                expected
+            );
+            resources.cleanup()?;
+            assert_eq!(
+                state::FirewallReceipt::load(&fixture.receipt_path)?,
+                expected
+            );
+            assert!(!fixture.pid_path.exists());
+        }
+        Ok(())
     }
 
     #[test]

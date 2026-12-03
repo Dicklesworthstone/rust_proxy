@@ -489,6 +489,159 @@ fn acquisition_marker(ipset_name: &str) -> String {
     format!("rust_proxy:acquiring:v1:{ipset_name}")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirewallBackend {
+    Legacy,
+    NfTables,
+}
+
+fn parse_firewall_backend(program: &str, version: &str) -> Result<FirewallBackend> {
+    let version = version.trim();
+    anyhow::ensure!(
+        version.starts_with(&format!("{program} v")),
+        "Cannot identify {program} backend from version output: {version:?}"
+    );
+    match version.split_whitespace().last() {
+        Some("(legacy)") => Ok(FirewallBackend::Legacy),
+        Some("(nf_tables)") => Ok(FirewallBackend::NfTables),
+        _ => bail!(
+            "Unsupported {program} backend in version output: {version:?}; use an explicitly identified legacy or nf_tables backend"
+        ),
+    }
+}
+
+fn require_active_nft_table(table: &serde_json::Value) -> Result<()> {
+    let Some(flags) = table.get("flags") else {
+        return Ok(());
+    };
+    // nft emits one flag as a string and multiple flags as an array. A dormant
+    // table unregisters its hooks: valid-looking chains cannot forward traffic.
+    let flags = match flags {
+        serde_json::Value::String(_) => std::slice::from_ref(flags),
+        serde_json::Value::Array(flags) => flags.as_slice(),
+        _ => bail!("Cannot verify nft table ip nat: malformed table flags"),
+    };
+    anyhow::ensure!(
+        flags.iter().all(serde_json::Value::is_string),
+        "Cannot verify nft table ip nat: malformed table flags"
+    );
+    anyhow::ensure!(
+        !flags.iter().any(|flag| flag.as_str() == Some("dormant")),
+        "Refusing routing acquisition in dormant nft table ip nat: its hooks are inactive; preserve the existing table and explicitly activate it before starting"
+    );
+    // owner/persist tables belong to another netlink owner; future flags also
+    // need an explicit compatibility decision before acquiring resources.
+    anyhow::ensure!(
+        flags.is_empty(),
+        "Refusing routing acquisition in nft table ip nat with unsupported table flags: {flags:?}"
+    );
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ChainAcquisition {
+    Legacy,
+    NfTables { create_table: bool },
+}
+
+impl ChainAcquisition {
+    /// Select an exclusive transaction before publishing recovery ownership.
+    /// iptables-nft-restore --noflush can skip a new-chain command when retrying
+    /// a generation conflict, then append to a chain another writer created.
+    /// Native nft `create` retains the kernel's exclusive-create requirement.
+    fn preflight() -> Result<Self> {
+        let backend = parse_firewall_backend("iptables", &run("iptables", &["--version"])?)?;
+        let restore_backend = parse_firewall_backend(
+            "iptables-restore",
+            &run("iptables-restore", &["--version"])?,
+        )?;
+        anyhow::ensure!(
+            backend == restore_backend,
+            "iptables and iptables-restore use different backends; configure matching legacy or nf_tables alternatives before starting"
+        );
+        if backend == FirewallBackend::Legacy {
+            return Ok(Self::Legacy);
+        }
+
+        let tables = run("nft", &["-j", "list", "tables"]).context(
+            "The iptables nf_tables backend requires nft for exclusive, crash-recoverable chain acquisition; install the nftables package",
+        )?;
+        let tables: serde_json::Value =
+            serde_json::from_str(&tables).context("Could not parse nft table inventory")?;
+        let entries = tables
+            .get("nftables")
+            .and_then(serde_json::Value::as_array)
+            .context("nft table inventory omitted its nftables array")?;
+        let mut table_exists = false;
+        for entry in entries {
+            let Some(table) = entry.get("table") else {
+                continue;
+            };
+            let family = table
+                .get("family")
+                .and_then(serde_json::Value::as_str)
+                .context("nft table inventory contains a table without a family")?;
+            let name = table
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .context("nft table inventory contains a table without a name")?;
+            if family == "ip" && name == "nat" {
+                require_active_nft_table(table)?;
+                table_exists = true;
+            }
+        }
+        Ok(Self::NfTables {
+            create_table: !table_exists,
+        })
+    }
+
+    fn create(self, chain_name: &str, ipset_name: &str) -> Result<()> {
+        let marker = acquisition_marker(ipset_name);
+        match self {
+            Self::Legacy => {
+                // A :CHAIN declaration can flush/adopt an existing chain even
+                // with --noflush. Only an explicit -N is an exclusive create.
+                let payload = format!(
+                    "*nat\n-N {chain_name}\n{}\nCOMMIT\n",
+                    marker_rule(chain_name, &marker)
+                );
+                run_with_stdin("iptables-restore", &["--noflush", "--wait", "2"], &payload)?;
+            }
+            Self::NfTables { create_table } => {
+                // Bare `add table` can reactivate an existing dormant table.
+                // Create it only if absent, and fail the entire transaction if
+                // another writer creates it after our read-only inventory.
+                let table = if create_table {
+                    "create table ip nat\n"
+                } else {
+                    ""
+                };
+                let payload = format!(
+                    "{table}create chain ip nat \"{chain_name}\"\nadd rule ip nat \"{chain_name}\" ip daddr {LOOPBACK_EXCLUSION} counter return comment \"{marker}\"\n"
+                );
+                run_with_stdin("nft", &["-f", "-"], &payload)?;
+            }
+        }
+
+        // Confirm the native nft rule remains readable through the same
+        // iptables ownership interface used by crash recovery and teardown.
+        let rules = read_chain_rules(chain_name)?
+            .with_context(|| format!("Acquired routing chain '{chain_name}' is missing"))?;
+        anyhow::ensure!(
+            has_unique_marker(chain_name, &marker, &rules)
+                && rules
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .all(|line| {
+                        line.split_whitespace().eq(["-N", chain_name])
+                            || has_unique_marker(chain_name, &marker, line)
+                    }),
+            "Acquired routing chain '{chain_name}' does not contain exactly its readable ownership marker; preserving recovery evidence"
+        );
+        Ok(())
+    }
+}
+
 /// Durable checkpoints only grant ownership after an exclusive set creation
 /// has succeeded. A name which merely passed preflight is never a claim on a
 /// set another process may have created in the meantime.
@@ -680,41 +833,17 @@ pub fn prepare_owned_routing(
         primary.is_none() && temporary.is_none(),
         "Refusing to adopt unowned ipset '{ipset_name}' or '{temporary_name}' without a matching rust_proxy chain marker. Inspect and explicitly remove legacy/foreign resources before retrying"
     );
+    let acquisition = ChainAcquisition::preflight()?;
     record_acquisition(RoutingAcquisition::Reserved)?;
 
-    // Exclusive creation also rejects a name claimed between the probes and
-    // this command. Do not use -exist or a restore declaration to acquire it.
-    run("iptables", &["-t", "nat", "-N", chain_name])?;
-    // This pending marker identifies only the acquired chain. It cannot grant
-    // ownership of a set until exclusive creation of BOTH sets succeeds.
-    let marker = acquisition_marker(ipset_name);
-    let mark = run(
-        "iptables",
-        &[
-            "-t",
-            "nat",
-            "-A",
-            chain_name,
-            "-m",
-            "comment",
-            "--comment",
-            &marker,
-            "-d",
-            LOOPBACK_EXCLUSION,
-            "-j",
-            "RETURN",
-        ],
-    );
-    if let Err(error) = mark {
-        // -X succeeds only while the new chain is still empty. Never flush an
-        // unmarked chain after an ambiguous write failure.
-        return match run("iptables", &["-t", "nat", "-X", chain_name]) {
-            Ok(_) => Err(error.context("Failed recording routing resource ownership")),
-            Err(rollback) => Err(anyhow::anyhow!(
-                "Failed recording routing resource ownership: {error}; empty-chain rollback failed: {rollback}"
-            )),
-        };
-    }
+    // Creation and its pending marker commit together. A lost command reply
+    // leaves either no chain or an identifiable acquisition, never an unmarked
+    // object that cannot be distinguished from a foreign chain on restart.
+    // Retain the receipt after ambiguous failures; recovery inspects the marker
+    // before touching any object, and no set has been created at this point.
+    acquisition
+        .create(chain_name, ipset_name)
+        .context("Failed atomically acquiring routing chain ownership")?;
     if let Err(error) = create_ipset(ipset_name) {
         // No successful set acquisition: in particular, an intervening foreign
         // set collision must not be destroyed by startup rollback.
@@ -2892,6 +3021,9 @@ wait
     struct FirewallModel {
         chains: std::collections::HashMap<String, Vec<String>>,
         sets: std::collections::HashMap<String, HashSet<String>>,
+        nft_backend: bool,
+        nat_table: bool,
+        nat_flags: Option<serde_json::Value>,
         fault: Option<&'static str>,
         mutations: Vec<String>,
     }
@@ -2916,7 +3048,38 @@ wait
     fn model_spawn(program: &str, args: &[&str], payload: Option<&str>) -> Result<String> {
         FIREWALL_MODEL.with(|slot| {
             let mut model = slot.borrow_mut();
-            if program == "iptables" && args[..3] == ["-t", "nat", "-S"] {
+            if matches!(program, "iptables" | "iptables-restore") && args == ["--version"] {
+                anyhow::ensure!(model.fault != Some("version-failure"), "injected version failure");
+                let nft = model.nft_backend ^ (program == "iptables-restore" && model.fault == Some("mismatched-backends"));
+                let backend = if model.fault == Some("unknown-backend") {
+                    "unknown"
+                } else if nft {
+                    "nf_tables"
+                } else {
+                    "legacy"
+                };
+                return Ok(format!("{program} v1.8.11 ({backend})"));
+            }
+            if program == "nft" && args == ["-j", "list", "tables"] {
+                anyhow::ensure!(model.fault != Some("missing-nft"), "nft executable unavailable");
+                return Ok(match model.fault {
+                    Some("malformed-inventory") => "not json".into(),
+                    Some("missing-inventory") => "{}".into(),
+                    Some("malformed-table") => r#"{"nftables":[{"table":{"family":"ip"}}]}"#.into(),
+                    _ if model.nat_table => {
+                        let mut table = serde_json::json!({"family": "ip", "name": "nat"});
+                        if let Some(flags) = &model.nat_flags {
+                            table["flags"] = flags.clone();
+                        }
+                        serde_json::json!({"nftables": [{"table": table}]}).to_string()
+                    }
+                    _ => r#"{"nftables":[{"table":{"family":"ip6","name":"nat","flags":"dormant"}},{"table":{"family":"ip","name":"filter","flags":"future-flag"}}]}"#.into(),
+                });
+            }
+            if program == "iptables" && args.starts_with(&["-t", "nat", "-S"]) {
+                if model.fault == Some("unreadable-acquisition") && model.chains.contains_key(args[3]) && args[3] == "OWNED" {
+                    return Ok("incompatible native rule".into());
+                }
                 return model.chains.get(args[3]).map(|rules| {
                     format!("-N {}\n{}", args[3], rules.join("\n"))
                 }).ok_or_else(|| missing_object(program));
@@ -2931,19 +3094,6 @@ wait
             model.mutations.push(format!("{program} {}", args.join(" ")));
             match program {
                 "iptables" => match args[2] {
-                    "-N" => {
-                        anyhow::ensure!(model.fault != Some("new-chain"), "injected chain acquisition failure");
-                        anyhow::ensure!(!model.chains.contains_key(args[3]), "chain already exists");
-                        model.chains.insert(args[3].into(), Vec::new());
-                    }
-                    "-A" => {
-                        anyhow::ensure!(model.fault != Some("pending"), "injected pending-marker failure");
-                        model.chains.get_mut(args[3]).context("missing chain")?.push(args[2..].join(" "));
-                    }
-                    "-X" => {
-                        anyhow::ensure!(model.chains.get(args[3]).is_some_and(Vec::is_empty), "chain is not empty");
-                        model.chains.remove(args[3]);
-                    }
                     "-D" => return Err(missing_object(program)),
                     _ => bail!("unexpected model iptables command: {args:?}"),
                 },
@@ -2983,7 +3133,21 @@ wait
                     _ => bail!("unexpected model ipset command: {args:?}"),
                 },
                 "iptables-restore" => {
+                    assert_eq!(args, ["--noflush", "--wait", "2"]);
                     let payload = payload.context("missing table transaction")?;
+                    let acquiring = payload.contains("-N OWNED\n");
+                    if acquiring {
+                        assert!(!model.nft_backend, "nft restore cannot exclusively acquire chains");
+                        assert!(!payload.lines().any(|line| line.starts_with(':')));
+                        if matches!(model.fault, Some("chain-collision" | "empty-chain-collision")) {
+                            let rules = if model.fault == Some("empty-chain-collision") {
+                                Vec::new()
+                            } else {
+                                vec!["-A OWNED -d 203.0.113.77/32 -j RETURN".into()]
+                            };
+                            model.chains.insert("OWNED".into(), rules);
+                        }
+                    }
                     let publishing = model.chains.get("OWNED").is_some_and(|rules| rules.iter().any(|rule| rule.contains("rust_proxy:acquiring:")))
                         && payload.contains("rust_proxy:v1:");
                     anyhow::ensure!(!publishing || model.fault != Some("final"), "injected final-marker rejection");
@@ -2992,14 +3156,70 @@ wait
                         let words: Vec<_> = line.split_whitespace().collect();
                         match words[0] {
                             "*nat" | "COMMIT" => {},
+                            "-N" => {
+                                anyhow::ensure!(model.fault != Some("new-chain"), "injected chain acquisition failure");
+                                anyhow::ensure!(!next.contains_key(words[1]), "chain already exists");
+                                next.insert(words[1].into(), Vec::new());
+                            }
                             "-F" => next.get_mut(words[1]).context("missing chain")?.clear(),
-                            "-A" => next.get_mut(words[1]).context("missing chain")?.push(line.into()),
+                            "-A" => {
+                                anyhow::ensure!(!acquiring || model.fault != Some("pending"), "injected pending-marker failure");
+                                next.get_mut(words[1]).context("missing chain")?.push(line.into());
+                            }
                             "-X" => { next.remove(words[1]).context("missing chain")?; },
                             _ => bail!("unexpected model table transaction: {line}"),
                         }
                     }
                     model.chains = next;
+                    model.nat_table = true;
+                    if acquiring {
+                        anyhow::ensure!(model.fault != Some("acquisition-after-commit"), "injected lost acquisition reply");
+                        assert_ne!(model.fault, Some("acquisition-crash"), "controlled loss after atomic chain acquisition");
+                    }
                     anyhow::ensure!(!publishing || model.fault != Some("final-after-commit"), "injected ambiguous committed marker");
+                }
+                "nft" => {
+                    assert_eq!(args, ["-f", "-"]);
+                    assert!(model.nft_backend);
+                    let payload = payload.context("missing nft acquisition transaction")?;
+                    if model.fault == Some("table-collision") {
+                        model.nat_table = true;
+                        model.chains.insert("RACED_TABLE".into(), vec!["-A RACED_TABLE -j RETURN".into()]);
+                    }
+                    if matches!(model.fault, Some("chain-collision" | "empty-chain-collision")) {
+                        let rules = if model.fault == Some("empty-chain-collision") {
+                            Vec::new()
+                        } else {
+                            vec!["-A OWNED -d 203.0.113.77/32 -j RETURN".into()]
+                        };
+                        model.chains.insert("OWNED".into(), rules);
+                    }
+                    let mut next = model.chains.clone();
+                    let mut next_table = model.nat_table;
+                    for line in payload.lines() {
+                        let words: Vec<_> = line.split_whitespace().map(|word| word.trim_matches('"')).collect();
+                        match words.as_slice() {
+                            ["create", "table", "ip", "nat"] => {
+                                anyhow::ensure!(!next_table, "table already exists");
+                                next_table = true;
+                            }
+                            ["create", "chain", "ip", "nat", name] => {
+                                anyhow::ensure!(model.fault != Some("new-chain"), "injected chain acquisition failure");
+                                anyhow::ensure!(next_table, "missing nat table");
+                                anyhow::ensure!(!next.contains_key(*name), "chain already exists");
+                                next.insert((*name).into(), Vec::new());
+                            }
+                            ["add", "rule", "ip", "nat", name, "ip", "daddr", "127.0.0.0/8", "counter", "return", "comment", marker] => {
+                                anyhow::ensure!(model.fault != Some("pending"), "injected pending-marker failure");
+                                next.get_mut(*name).context("missing chain")?.push(format!("-A {name} -d 127.0.0.0/8 -m comment --comment \"{marker}\" -j RETURN"));
+                            }
+                            _ => bail!("unexpected nft acquisition transaction: {line}"),
+                        }
+                    }
+                    model.chains = next;
+                    model.nat_table = next_table;
+                    anyhow::ensure!(model.fault != Some("acquisition-after-commit"), "injected lost acquisition reply");
+                    assert_ne!(model.fault, Some("acquisition-crash"), "controlled loss after atomic chain acquisition");
                 }
                 _ => bail!("unexpected model executable: {program}"),
             }
@@ -3009,6 +3229,7 @@ wait
 
     fn model_fixture() -> FirewallModel {
         FirewallModel {
+            nat_table: true,
             chains: std::collections::HashMap::from([(
                 "FOREIGN".into(),
                 vec!["-A FOREIGN -j RETURN".into()],
@@ -3019,6 +3240,311 @@ wait
             )]),
             ..FirewallModel::default()
         }
+    }
+
+    #[test]
+    fn acquisition_prerequisites_fail_before_receipt_or_kernel_mutation() {
+        for nft_backend in [false, true] {
+            for fault in [
+                "version-failure",
+                "unknown-backend",
+                "mismatched-backends",
+                "missing-nft",
+                "malformed-inventory",
+                "missing-inventory",
+                "malformed-table",
+            ] {
+                if !nft_backend
+                    && matches!(
+                        fault,
+                        "missing-nft"
+                            | "malformed-inventory"
+                            | "missing-inventory"
+                            | "malformed-table"
+                    )
+                {
+                    continue;
+                }
+                let mut fixture = model_fixture();
+                fixture.nft_backend = nft_backend;
+                fixture.fault = Some(fault);
+                FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
+                let recorded = Cell::new(None);
+                with_test_spawn(model_spawn, || {
+                    assert!(
+                        prepare_owned_routing("OWNED", "owned_targets", |checkpoint| {
+                            recorded.set(Some(checkpoint));
+                            Ok(())
+                        })
+                        .is_err()
+                    );
+                });
+                assert_eq!(recorded.get(), None, "published receipt for {fault}");
+                FIREWALL_MODEL.with(|model| {
+                    assert_eq!(
+                        *model.borrow(),
+                        fixture,
+                        "prerequisite {fault} mutated the firewall"
+                    );
+                });
+            }
+        }
+        for version in [
+            "",
+            "iptables v1.8.11",
+            "iptables-save v1.8.11 (legacy)",
+            "unrecognized (nf_tables)",
+        ] {
+            assert!(parse_firewall_backend("iptables", version).is_err());
+        }
+    }
+
+    #[test]
+    fn atomic_chain_acquisition_preserves_existing_tables_and_foreign_resources() -> Result<()> {
+        for nft_backend in [false, true] {
+            for table_exists in [false, true] {
+                let mut fixture = model_fixture();
+                fixture.nft_backend = nft_backend;
+                fixture.nat_table = table_exists;
+                if nft_backend && table_exists {
+                    fixture.nat_flags = Some(serde_json::json!([]));
+                }
+                if !table_exists {
+                    fixture.chains.clear();
+                }
+                FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
+                with_test_spawn(model_spawn, || -> Result<()> {
+                    prepare_owned_routing("OWNED", "owned_targets", |_| Ok(()))?;
+                    FIREWALL_MODEL.with(|model| {
+                        let model = model.borrow();
+                        assert!(model.nat_table);
+                        assert!(has_unique_marker(
+                            "OWNED",
+                            &ownership_marker("owned_targets"),
+                            &model.chains["OWNED"].join("\n")
+                        ));
+                        assert!(model.sets.contains_key("owned_targets"));
+                        assert!(model.sets.contains_key("owned_targets_tmp"));
+                        assert_eq!(
+                            model.mutations[0],
+                            if nft_backend {
+                                "nft -f -"
+                            } else {
+                                "iptables-restore --noflush --wait 2"
+                            }
+                        );
+                        assert!(model
+                            .mutations
+                            .iter()
+                            .all(|command| !command.starts_with("iptables -t nat -N")
+                                && !command.starts_with("iptables -t nat -A")));
+                    });
+                    clear_rules("OWNED", "owned_targets")?;
+                    FIREWALL_MODEL.with(|model| {
+                        assert_eq!(model.borrow().chains, fixture.chains);
+                        assert_eq!(model.borrow().sets, fixture.sets);
+                    });
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_acquisition_refuses_inactive_or_unknown_table_flags_before_receipt() {
+        for flags in [
+            serde_json::json!("dormant"),
+            serde_json::json!(["dormant"]),
+            serde_json::json!(["owner", "dormant"]),
+            serde_json::json!("owner"),
+            serde_json::json!("persist"),
+            serde_json::json!(["future-flag"]),
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!(["dormant", 1]),
+            serde_json::json!({"dormant": true}),
+        ] {
+            let mut fixture = model_fixture();
+            fixture.nft_backend = true;
+            fixture.nat_flags = Some(flags.clone());
+            FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
+            let recorded = Cell::new(None);
+            with_test_spawn(model_spawn, || {
+                assert!(
+                    prepare_owned_routing("OWNED", "owned_targets", |checkpoint| {
+                        recorded.set(Some(checkpoint));
+                        Ok(())
+                    })
+                    .is_err()
+                );
+            });
+            assert_eq!(recorded.get(), None, "published receipt for flags {flags}");
+            FIREWALL_MODEL.with(|model| {
+                assert_eq!(
+                    *model.borrow(),
+                    fixture,
+                    "modified foreign table, flags, chain or set for {flags}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn atomic_chain_acquisition_refuses_empty_and_populated_foreign_races() {
+        for nft_backend in [false, true] {
+            for fault in ["chain-collision", "empty-chain-collision"] {
+                let mut fixture = model_fixture();
+                fixture.nft_backend = nft_backend;
+                fixture.fault = Some(fault);
+                FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
+                let recorded = Cell::new(None);
+                with_test_spawn(model_spawn, || {
+                    assert!(
+                        prepare_owned_routing("OWNED", "owned_targets", |checkpoint| {
+                            recorded.set(Some(checkpoint));
+                            Ok(())
+                        })
+                        .is_err()
+                    );
+                    assert_eq!(recorded.get(), Some(RoutingAcquisition::Reserved));
+                    FIREWALL_MODEL.with(|model| {
+                        let mut model = model.borrow_mut();
+                        assert_eq!(model.sets, fixture.sets);
+                        assert_eq!(model.chains["FOREIGN"], fixture.chains["FOREIGN"]);
+                        assert_eq!(
+                            model.chains["OWNED"],
+                            if fault == "empty-chain-collision" {
+                                Vec::<String>::new()
+                            } else {
+                                vec!["-A OWNED -d 203.0.113.77/32 -j RETURN".into()]
+                            }
+                        );
+                        model.mutations.clear();
+                    });
+                    let raced = FIREWALL_MODEL.with(|model| model.borrow().clone());
+                    assert!(
+                        clear_recorded_rules("OWNED", "owned_targets", recorded.get()).is_err()
+                    );
+                    FIREWALL_MODEL.with(|model| {
+                        assert_eq!(*model.borrow(), raced, "cleanup adopted a raced chain")
+                    });
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn native_acquisition_refuses_a_concurrently_created_table() -> Result<()> {
+        let mut fixture = model_fixture();
+        fixture.nft_backend = true;
+        fixture.nat_table = false;
+        fixture.chains.clear();
+        fixture.fault = Some("table-collision");
+        FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
+        with_test_spawn(model_spawn, || -> Result<()> {
+            let recorded = Cell::new(None);
+            assert!(
+                prepare_owned_routing("OWNED", "owned_targets", |checkpoint| {
+                    recorded.set(Some(checkpoint));
+                    Ok(())
+                })
+                .is_err()
+            );
+            assert_eq!(recorded.get(), Some(RoutingAcquisition::Reserved));
+            FIREWALL_MODEL.with(|model| {
+                let mut model = model.borrow_mut();
+                assert!(model.nat_table);
+                assert!(!model.chains.contains_key("OWNED"));
+                assert_eq!(model.chains.len(), 1);
+                assert_eq!(model.sets, fixture.sets);
+                assert_eq!(model.mutations, ["nft -f -"]);
+                model.mutations.clear();
+            });
+            let raced = FIREWALL_MODEL.with(|model| model.borrow().clone());
+            clear_recorded_rules("OWNED", "owned_targets", recorded.get())?;
+            FIREWALL_MODEL.with(|model| assert_eq!(*model.borrow(), raced));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn committed_chain_is_recoverable_before_first_set_or_command_acknowledgement() -> Result<()> {
+        for nft_backend in [false, true] {
+            for fault in ["acquisition-crash", "acquisition-after-commit"] {
+                let mut fixture = model_fixture();
+                fixture.nft_backend = nft_backend;
+                fixture.fault = Some(fault);
+                FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
+                with_test_spawn(model_spawn, || -> Result<()> {
+                    let recorded = Cell::new(None);
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        prepare_owned_routing("OWNED", "owned_targets", |checkpoint| {
+                            recorded.set(Some(checkpoint));
+                            Ok(())
+                        })
+                    }));
+                    if fault == "acquisition-crash" {
+                        assert!(outcome.is_err());
+                    } else {
+                        assert!(outcome.unwrap().is_err());
+                    }
+                    assert_eq!(recorded.get(), Some(RoutingAcquisition::Reserved));
+                    FIREWALL_MODEL.with(|model| {
+                        let mut model = model.borrow_mut();
+                        assert!(has_unique_marker(
+                            "OWNED",
+                            &acquisition_marker("owned_targets"),
+                            &model.chains["OWNED"].join("\n")
+                        ));
+                        assert_eq!(model.sets, fixture.sets);
+                        model.fault = None;
+                        model.mutations.clear();
+                    });
+                    let interrupted = FIREWALL_MODEL.with(|model| model.borrow().clone());
+                    assert!(clear_rules("OWNED", "owned_targets").is_err());
+                    FIREWALL_MODEL.with(|model| assert_eq!(*model.borrow(), interrupted));
+                    clear_recorded_rules("OWNED", "owned_targets", recorded.get())?;
+                    FIREWALL_MODEL.with(|model| {
+                        let mut model = model.borrow_mut();
+                        assert_eq!(model.chains, fixture.chains);
+                        assert_eq!(model.sets, fixture.sets);
+                        model.mutations.clear();
+                    });
+                    clear_recorded_rules("OWNED", "owned_targets", recorded.get())?;
+                    FIREWALL_MODEL.with(|model| assert!(model.borrow().mutations.is_empty()));
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_acquisition_does_not_create_sets_or_discard_recovery_marker() -> Result<()> {
+        for nft_backend in [false, true] {
+            let mut fixture = model_fixture();
+            fixture.nft_backend = nft_backend;
+            fixture.fault = Some("unreadable-acquisition");
+            FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
+            with_test_spawn(model_spawn, || -> Result<()> {
+                assert!(prepare_owned_routing("OWNED", "owned_targets", |_| Ok(())).is_err());
+                FIREWALL_MODEL.with(|model| {
+                    let mut model = model.borrow_mut();
+                    assert_eq!(model.sets, fixture.sets);
+                    assert!(has_unique_marker(
+                        "OWNED",
+                        &acquisition_marker("owned_targets"),
+                        &model.chains["OWNED"].join("\n")
+                    ));
+                    model.fault = None;
+                });
+                clear_recorded_rules("OWNED", "owned_targets", Some(RoutingAcquisition::Reserved))?;
+                FIREWALL_MODEL.with(|model| assert_eq!(model.borrow().chains, fixture.chains));
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -3123,42 +3649,45 @@ wait
 
     #[test]
     fn acquisition_rolls_back_only_confirmed_objects_at_each_failure() {
-        for fault in [
-            "new-chain",
-            "pending",
-            "primary",
-            "temporary",
-            "final",
-            "final-after-commit",
-            "primary-collision",
-            "temporary-collision",
-        ] {
-            let mut fixture = model_fixture();
-            fixture.fault = Some(fault);
-            FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
-            with_test_spawn(model_spawn, || {
-                assert!(prepare_owned_routing("OWNED", "owned_targets", |_| Ok(())).is_err())
-            });
-            FIREWALL_MODEL.with(|model| {
-                let model = model.borrow();
-                assert_eq!(
-                    model.chains, fixture.chains,
-                    "failed {fault} left a claimed chain"
-                );
-                let mut expected_sets = fixture.sets;
-                if fault.ends_with("-collision") {
-                    let name = if fault.starts_with("primary") {
-                        "owned_targets"
-                    } else {
-                        "owned_targets_tmp"
-                    };
-                    expected_sets.insert(name.into(), set_of(&["203.0.113.77"]));
-                }
-                assert_eq!(
-                    model.sets, expected_sets,
-                    "failed {fault} altered foreign data or leaked an acquired set"
-                );
-            });
+        for nft_backend in [false, true] {
+            for fault in [
+                "new-chain",
+                "pending",
+                "primary",
+                "temporary",
+                "final",
+                "final-after-commit",
+                "primary-collision",
+                "temporary-collision",
+            ] {
+                let mut fixture = model_fixture();
+                fixture.nft_backend = nft_backend;
+                fixture.fault = Some(fault);
+                FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
+                with_test_spawn(model_spawn, || {
+                    assert!(prepare_owned_routing("OWNED", "owned_targets", |_| Ok(())).is_err())
+                });
+                FIREWALL_MODEL.with(|model| {
+                    let model = model.borrow();
+                    assert_eq!(
+                        model.chains, fixture.chains,
+                        "failed {fault} left a claimed chain"
+                    );
+                    let mut expected_sets = fixture.sets;
+                    if fault.ends_with("-collision") {
+                        let name = if fault.starts_with("primary") {
+                            "owned_targets"
+                        } else {
+                            "owned_targets_tmp"
+                        };
+                        expected_sets.insert(name.into(), set_of(&["203.0.113.77"]));
+                    }
+                    assert_eq!(
+                        model.sets, expected_sets,
+                        "failed {fault} altered foreign data or leaked an acquired set"
+                    );
+                });
+            }
         }
     }
 

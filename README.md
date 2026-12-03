@@ -411,7 +411,10 @@ manually.
 
 Before its first firewall mutation, the daemon records its chain, ipset, listener
 port, configuration path, and process/boot identity in
-`/run/rust_proxy.firewall.json`. Startup and `cleanup-stale` recover those recorded
+`/run/rust_proxy.firewall.json`. Initial publication cannot replace an existing
+record, and both file data and the directory entry must be synced before
+acquisition proceeds. A sync failure retains any visible record for recovery.
+Startup and `cleanup-stale` recover those recorded
 resources even after the configuration's names or path change. A valid record
 also permits cleanup when the configuration is missing or invalid. Direct daemon
 startup performs this recovery before watching or validating the requested
@@ -422,11 +425,21 @@ retry. Reused PIDs and unreaped
 exited processes do not count as live owners; a record from a previous boot
 does not authorize changing the current boot's kernel objects.
 
+The chain and its acquisition marker are created in one exclusive transaction.
+A crash at this boundary leaves either no chain or a marked chain that the next
+startup can recover. Legacy iptables uses an atomic restore transaction. With
+the `nf_tables` backend, startup requires the `nft` command from the `nftables`
+package to create the chain exclusively without adopting a competing chain.
+`iptables` and `iptables-restore` must select the same backend. Missing tools or
+inconsistent backends stop startup before recording a new acquisition.
+Startup also rejects dormant or unsupported native NAT table flags before
+claiming ownership, preserving the existing table's state.
+
 Startup also checkpoints each successful, exclusive set creation in this record.
 If startup stops before publishing the final chain marker, recovery can remove
 the confirmed sets and the marked acquisition chain. It preserves unexpected
 rules and any present set whose acquisition was not acknowledged. A crash
-between kernel creation and its durable checkpoint remains ambiguous and
+between set creation and its durable checkpoint remains ambiguous and
 requires operator inspection; configured names alone never authorize cleanup.
 
 Older daemons without an ownership record still require their original
@@ -846,7 +859,7 @@ Upstream Proxy → Internet
 
 ### Qualifying Linux kernel routing
 
-On a Linux test host with Python 3.10+, util-linux, iproute2, iptables and
+On a Linux test host with Python 3.10+, util-linux, iproute2, iptables, nftables and
 ipset, run the same packet-path test used by Linux CI against a freshly built binary:
 
 ```bash
@@ -869,7 +882,12 @@ only after recovering the old redirects. The fixture also inserts a foreign
 OUTPUT RETURN and duplicates an owned jump, verifies bypass/status reporting
 and fatal drift detection, and checks cleanup plus working traffic after a
 controlled restart. SIGTERM and failure cleanup must preserve foreign firewall
-state and remove the PID file and ownership receipt. Exit 0 means the packet
+state and remove the PID file and ownership receipt. Acquisition cases kill the
+daemon immediately after the marked chain commits, verify replacement traffic,
+and require preservation of foreign or subsequently changed chains. Native
+table flags are checked explicitly; legacy acquisition is also exercised when
+its tools and kernel support are available, otherwise reported as unavailable.
+Exit 0 means the packet
 and teardown checks passed. Exit 77 reports missing Linux privileges, tools or
 kernel support. The test prints its binary hash, kernel, firewall backend and
 observed rules for the test record.
@@ -883,13 +901,13 @@ sudo rust_proxy daemon
 sudo rust_proxy deactivate
 ```
 
-### "iptables: missing" or "ipset: missing"
+### Missing firewall tools
 
 Install dependencies (Ubuntu/Debian):
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y iptables ipset
+sudo apt-get install -y iptables ipset nftables
 ```
 
 ### "No active proxy configured"
