@@ -3359,8 +3359,19 @@ mod tests {
                         .await?;
                     started.send(())?;
                     let mut extra = Vec::new();
-                    socket.read_to_end(&mut extra).await?;
-                    assert!(extra.is_empty());
+                    // The write/notification does not mean the client has read
+                    // these bytes. Cancellation may drop that socket with an
+                    // unread response, which TCP reports as reset rather than
+                    // EOF. Both prove closure; other errors or bytes do not.
+                    match socket.read_to_end(&mut extra).await {
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                        Err(error) => {
+                            return Err(error)
+                                .context("Failed waiting for incomplete probe closure");
+                        }
+                    }
+                    assert!(extra.is_empty(), "incomplete probe sent unexpected bytes");
                     Ok::<_, anyhow::Error>(())
                 });
             }

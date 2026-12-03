@@ -1109,6 +1109,96 @@ async fn busy_config_transaction_fails_without_changing_last_good_bytes() -> any
     Ok(())
 }
 
+#[tokio::test]
+async fn persisted_fifo_inputs_cannot_hang_cli_or_daemon_startup() -> anyhow::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::FileTypeExt;
+
+    for filename in ["state.json", "runtime.json"] {
+        let harness = TestHarness::new().await?;
+        let config = cli_8bnf_config(&harness)?;
+        std::fs::write(&harness.config_path, toml::to_string(&config)?)?;
+        let fifo = harness.state_dir.join(filename);
+        if fifo.exists() {
+            std::fs::rename(&fifo, fifo.with_extension("previous"))?;
+        }
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes())?;
+        // SAFETY: a live terminated path in the test's isolated state directory.
+        anyhow::ensure!(
+            unsafe { libc::mkfifo(name.as_ptr(), 0o600) } == 0,
+            "create persisted FIFO"
+        );
+        let notify_path = harness.state_dir.join("notify.sock");
+        let notify = std::os::unix::net::UnixDatagram::bind(&notify_path)?;
+        notify.set_nonblocking(true)?;
+        let cases: &[&[&str]] = if filename == "state.json" {
+            &[&["list", "--json"], &["status", "--json"], &["daemon"]]
+        } else {
+            &[&["status", "--json"], &["reload"], &["daemon"]]
+        };
+        for args in cases {
+            let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rust_proxy"));
+            command
+                .args(*args)
+                .env("RUST_PROXY_CONFIG", &harness.config_path)
+                .env("RUST_PROXY_STATE_DIR", &harness.state_dir)
+                .env("RUST_PROXY_TEST_MODE", "1")
+                .env("RUST_PROXY_OUTPUT_FORMAT", "json")
+                .env_remove("NOTIFY_SOCKET")
+                .kill_on_drop(true);
+            if args[0] == "daemon" {
+                command.env("NOTIFY_SOCKET", &notify_path);
+            }
+            let output = tokio::time::timeout(std::time::Duration::from_secs(3), command.output())
+                .await
+                .context("CLI waited for a persisted FIFO writer")??;
+            eprintln!(
+                "persisted FIFO {filename} {args:?}: {}\n{}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if filename == "runtime.json" && args[0] == "status" {
+                assert!(output.status.success());
+                let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+                assert_eq!(report["daemon"]["status"], "unavailable");
+                assert_eq!(report["daemon_running"], false);
+            } else {
+                assert!(!output.status.success());
+                let error = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    error.contains(if filename == "state.json" || args[0] == "daemon" {
+                        "regular file"
+                    } else {
+                        "unavailable"
+                    })
+                );
+            }
+            if args[0] == "daemon" {
+                let mut message = [0; 128];
+                assert_eq!(
+                    notify.recv(&mut message).unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock,
+                    "failed startup must not notify service readiness"
+                );
+            }
+            assert!(std::fs::metadata(&fifo)?.file_type().is_fifo());
+        }
+        // Preserve the test-owned input, then prove commands recover without
+        // leftover writer locks or invented corrupt-state quarantine files.
+        std::fs::rename(&fifo, fifo.with_extension("fifo-preserved"))?;
+        assert!(!std::fs::read_dir(&harness.state_dir)?.any(|entry| entry
+            .is_ok_and(|entry| entry.file_name().to_string_lossy().contains(".corrupt-"))));
+        let recovered = harness.run_command(&["list", "--json"]);
+        assert!(
+            recovered.success,
+            "CLI failed to recover: {}",
+            recovered.stderr
+        );
+    }
+    Ok(())
+}
+
 async fn health_target_cli(
     harness: &TestHarness,
     args: &[&str],

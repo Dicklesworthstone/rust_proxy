@@ -7866,8 +7866,13 @@ mod tests {
         // An intentional empty withdrawal is still transactional. A rejected
         // swap must preserve the prior committed routes and their provenance.
         ROUTING_BACKEND.with(|backend| backend.borrow_mut().reject_set = true);
-        let error = commit(&config, &mut targets, &mut upstreams, vec![failed_pending()])
-            .unwrap_err();
+        let error = commit(
+            &config,
+            &mut targets,
+            &mut upstreams,
+            vec![failed_pending()],
+        )
+        .unwrap_err();
         assert!(
             error.to_string().contains("controlled pre-swap refusal"),
             "{error:#}"
@@ -7884,7 +7889,12 @@ mod tests {
         // The successful removal and repeated failed refreshes must never
         // revive the address of the withdrawn source.
         for _ in 0..3 {
-            commit(&config, &mut targets, &mut upstreams, vec![failed_pending()])?;
+            commit(
+                &config,
+                &mut targets,
+                &mut upstreams,
+                vec![failed_pending()],
+            )?;
             assert!(targets.entries().is_empty());
             assert!(!targets.sources.contains_key(&removed));
             assert!(targets.sources[&pending].last_error.is_some());
@@ -7918,8 +7928,8 @@ mod tests {
     }
 
     #[test]
-    fn target_withdrawal_preserves_enabled_feeds_but_rejects_new_unresolved_sources(
-    ) -> Result<()> {
+    fn target_withdrawal_preserves_enabled_feeds_but_rejects_new_unresolved_sources() -> Result<()>
+    {
         let removed = RouteSource::Domain("withdrawal-resolved.invalid".into());
         let pending = RouteSource::Domain("withdrawal-pending.invalid".into());
         let aws = RouteSource::Provider("aws");

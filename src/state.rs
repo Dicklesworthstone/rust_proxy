@@ -10,6 +10,56 @@ use tokio::time::{Duration, Instant};
 
 use crate::config::state_dir;
 
+// Historical counters and the separately published routing inventory can be
+// larger than configuration, but must not permit unbounded input allocation.
+const MAX_STATE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Check the same descriptor that is read, following ordinary file symlinks
+/// without blocking on a FIFO or reading an unbounded device. The byte limit
+/// also covers files that grow after the metadata check.
+fn read_persisted_bytes(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Persisted data must be a regular file",
+        ));
+    }
+    if metadata.len() > limit {
+        return Err(persisted_size_error(limit));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(persisted_size_error(limit));
+    }
+    Ok(bytes)
+}
+
+fn persisted_size_error(limit: u64) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("Persisted data exceeds the {limit} byte input limit"),
+    )
+}
+
+/// Never publish a generation that our own bounded readers would reject.
+fn serialize_persisted_json(value: &impl Serialize) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec_pretty(value)?;
+    if bytes.len() as u64 > MAX_STATE_FILE_BYTES {
+        return Err(persisted_size_error(MAX_STATE_FILE_BYTES))
+            .context("Refusing to publish persisted data larger than the 64 MiB limit");
+    }
+    Ok(bytes)
+}
+
 /// Health status of a proxy
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -69,7 +119,7 @@ pub struct State {
 
 impl State {
     pub fn load(path: &Path) -> Result<Self> {
-        let bytes = match fs::read(path) {
+        let bytes = match read_persisted_bytes(path, MAX_STATE_FILE_BYTES) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default());
@@ -88,7 +138,7 @@ impl State {
     fn load_locked(transaction: &crate::util::PersistenceLock) -> Result<Self> {
         use std::os::unix::ffi::OsStrExt;
         let path = transaction.path();
-        let bytes = match fs::read(path) {
+        let bytes = match read_persisted_bytes(path, MAX_STATE_FILE_BYTES) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default());
@@ -144,7 +194,7 @@ impl State {
     }
 
     fn save_locked(&self, transaction: &crate::util::PersistenceLock) -> Result<()> {
-        transaction.write(serde_json::to_string_pretty(self)?.as_bytes())
+        transaction.write(&serialize_persisted_json(self)?)
     }
 
     pub fn update(path: &Path, mutate: impl FnOnce(&mut Self)) -> Result<Self> {
@@ -386,9 +436,13 @@ fn routing_inventory_path(runtime_path: &Path) -> PathBuf {
 pub fn publish_runtime_snapshot(path: &Path, snapshot: &LiveRuntimeSnapshot) -> Result<()> {
     let transaction = crate::util::PersistenceLock::acquire(path)?;
     let path = transaction.path();
-    let previous = fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<LiveRuntimeSnapshot>(&bytes).ok());
+    let previous = match read_persisted_bytes(path, MAX_STATE_FILE_BYTES) {
+        Ok(bytes) => serde_json::from_slice::<LiveRuntimeSnapshot>(&bytes).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        // An unreadable snapshot may be a newer owner's sequence. Neither
+        // discard it nor hold the directory lock waiting for a FIFO writer.
+        Err(error) => return Err(error).context("Cannot read the previous runtime snapshot"),
+    };
     if let Some(previous) = &previous {
         // A cancelled old worker must not overwrite a newer process or a
         // stopped snapshot. Process start ticks and sequence are ordered
@@ -401,6 +455,7 @@ pub fn publish_runtime_snapshot(path: &Path, snapshot: &LiveRuntimeSnapshot) -> 
         }
     }
 
+    let snapshot_bytes = serialize_persisted_json(snapshot)?;
     if snapshot.applied.route_inventory_available {
         let routes_path = routing_inventory_path(path);
         let same_generation = previous.as_ref().is_some_and(|previous| {
@@ -431,13 +486,21 @@ pub fn publish_runtime_snapshot(path: &Path, snapshot: &LiveRuntimeSnapshot) -> 
                 routes_target.parent() == path.parent() && routes_target != path,
                 "Routing inventory must target a separate file in the same persistence directory"
             );
+            match fs::metadata(&routes_target) {
+                Ok(metadata) => anyhow::ensure!(
+                    metadata.is_file(),
+                    "Routing inventory must be a regular file"
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("Cannot inspect routing inventory"),
+            }
             crate::util::atomic_write_resolved(
                 &routes_target,
-                serde_json::to_string_pretty(&publication)?.as_bytes(),
+                &serialize_persisted_json(&publication)?,
             )?;
         }
     }
-    transaction.write(serde_json::to_string_pretty(snapshot)?.as_bytes())
+    transaction.write(&snapshot_bytes)
 }
 
 pub fn observe_routing_inventory(runtime: &RuntimeObservation) -> RoutingInventoryObservation {
@@ -481,7 +544,7 @@ fn observe_routing_inventory_at(
     if !live.applied.route_inventory_available {
         return unavailable("not_published");
     }
-    let bytes = match fs::read(path) {
+    let bytes = match read_persisted_bytes(path, MAX_STATE_FILE_BYTES) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return unavailable("missing");
@@ -615,7 +678,7 @@ fn signal_identified_process(identity: &ProcessIdentity, signal: libc::c_int) ->
 
 fn observe_runtime_at(config_path: &Path, runtime_path: &Path) -> RuntimeObservation {
     let observation = || -> Result<RuntimeObservation> {
-        let bytes = match fs::read(runtime_path) {
+        let bytes = match read_persisted_bytes(runtime_path, MAX_STATE_FILE_BYTES) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(RuntimeObservation {
@@ -1760,7 +1823,8 @@ where
 /// Read a pid from `path`; None if missing or unparseable (both treated as
 /// "no usable record").
 pub fn read_pidfile(path: &std::path::Path) -> Option<u32> {
-    let content = std::fs::read_to_string(path).ok()?;
+    let bytes = read_persisted_bytes(path, 64).ok()?;
+    let content = std::str::from_utf8(&bytes).ok()?;
     content
         .trim()
         .parse::<u32>()
@@ -2822,6 +2886,249 @@ mod tests {
             1,
             "read failure created a false quarantine"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn persisted_reads_bound_input_without_quarantining_io_failures() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let path = work.join("state.json");
+        let alias = work.join("state-alias.json");
+        fs::write(&path, br#"{"proxies":{}}"#)?;
+        std::os::unix::fs::symlink(&path, &alias)?;
+        assert!(State::load(&alias)?.proxies.is_empty());
+        let bytes = fs::read(&path)?;
+        assert_eq!(read_persisted_bytes(&alias, bytes.len() as u64)?, bytes);
+        assert_eq!(
+            read_persisted_bytes(&alias, bytes.len() as u64 - 1)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        let replacement = work.join("replacement.json");
+        let mut changed = State::default();
+        changed.proxies.insert(
+            "changed".into(),
+            ProxyStats {
+                bytes_sent: 7,
+                ..ProxyStats::default()
+            },
+        );
+        fs::write(&replacement, serde_json::to_vec(&changed)?)?;
+        fs::rename(&path, work.join("previous.json"))?;
+        fs::rename(&replacement, &path)?;
+        assert_eq!(State::load(&alias)?.proxies["changed"].bytes_sent, 7);
+        assert!(fs::symlink_metadata(&alias)?.file_type().is_symlink());
+
+        for nonregular in [work.as_path(), Path::new("/dev/zero")] {
+            assert_eq!(
+                read_persisted_bytes(nonregular, MAX_STATE_FILE_BYTES)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+        let large = work.join("oversized.json");
+        let file = fs::File::create(&large)?;
+        file.set_len(MAX_STATE_FILE_BYTES + 1)?;
+        let count = fs::read_dir(&work)?.count();
+        for result in [
+            State::load(&large),
+            State::update(&large, |_| panic!("unreadable state reached mutation")),
+        ] {
+            let error = result.unwrap_err();
+            assert!(format!("{error:#}").contains("byte input limit"));
+        }
+        assert_eq!(fs::metadata(&large)?.len(), MAX_STATE_FILE_BYTES + 1);
+        assert_eq!(fs::read_dir(&work)?.count(), count);
+
+        // procfs advertises zero bytes while returning a longer regular-file
+        // stream. This exercises the actual read cap, not just metadata.len().
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            read_persisted_bytes(Path::new("/proc/self/stat"), 1)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn persisted_fifo_reads_fail_promptly_without_stranding_publication_locks() -> Result<()>
+    {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+
+        let work = tempfile::tempdir()?.keep();
+        let fifo = work.join("blocked.json");
+        let alias = work.join("alias.json");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes())?;
+        // SAFETY: a live terminated pathname inside the test-owned directory.
+        anyhow::ensure!(
+            unsafe { libc::mkfifo(name.as_ptr(), 0o600) } == 0,
+            "create state FIFO"
+        );
+        std::os::unix::fs::symlink(&fifo, &alias)?;
+        let config = work.join("config.toml");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let snapshot = snapshot_with_inventory(
+            live_fixture(&config, listener.local_addr()?.port()).await?,
+            &["192.0.2.7"],
+        );
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let check = || -> Result<()> {
+                let runtime = RuntimeObservation {
+                    status: "ready".into(),
+                    age_ms: Some(0),
+                    snapshot: Some(snapshot.clone()),
+                };
+                for path in [&fifo, &alias] {
+                    for result in [
+                        State::load(path),
+                        State::update(path, |_| panic!("FIFO reached mutation")),
+                    ] {
+                        assert!(format!("{:#}", result.unwrap_err()).contains("regular file"));
+                    }
+                    assert!(read_pidfile(path).is_none());
+                    assert_eq!(observe_runtime_at(&config, path).status, "unavailable");
+                    assert_eq!(
+                        observe_routing_inventory_at(&runtime, path).status,
+                        "unavailable"
+                    );
+                    assert!(format!(
+                        "{:#}",
+                        publish_runtime_snapshot(path, &snapshot).unwrap_err()
+                    )
+                    .contains("regular file"));
+                }
+                assert!(fs::metadata(&fifo)?.file_type().is_fifo());
+                assert!(fs::symlink_metadata(&alias)?.file_type().is_symlink());
+                assert!(!fs::read_dir(&work)?.any(|entry| entry
+                    .is_ok_and(|entry| entry.file_name().to_string_lossy().contains(".corrupt-"))));
+                // Both failing writers acquired this directory; neither may
+                // strand it or mutate the original FIFO to enable recovery.
+                State::update(&work.join("recovered.json"), |_| {})?;
+                Ok(())
+            };
+            let _ = sender.send(check());
+        });
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .context("persisted reader waited for a FIFO writer")??;
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("persisted reader worker panicked"))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn runtime_publication_preserves_an_unreadable_previous_generation() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        anyhow::ensure!(
+            unsafe { libc::geteuid() } != 0,
+            "read-permission control requires non-root"
+        );
+        let work = tempfile::tempdir()?.keep();
+        let path = work.join("runtime.json");
+        let routes_path = routing_inventory_path(&path);
+        let config = work.join("config.toml");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let snapshot = snapshot_with_inventory(
+            live_fixture(&config, listener.local_addr()?.port()).await?,
+            &["192.0.2.7"],
+        );
+        publish_runtime_snapshot(&path, &snapshot)?;
+        let original = fs::read(&path)?;
+        let original_routes = fs::read(&routes_path)?;
+        let original_permissions = fs::metadata(&path)?.permissions();
+        let mut next = snapshot_with_inventory(snapshot, &["198.51.100.19"]);
+        next.sequence += 1;
+        next.applied.routing_generation += 1;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
+        let rejected = publish_runtime_snapshot(&path, &next);
+        // Restore the fixture before any assertion can unwind.
+        fs::set_permissions(&path, original_permissions)?;
+        let rejected = rejected.expect_err("unreadable sequence was silently replaced");
+        assert!(format!("{rejected:#}").contains("Cannot read the previous runtime snapshot"));
+        assert_eq!(fs::read(&path)?, original);
+        assert_eq!(fs::read(&routes_path)?, original_routes);
+
+        // Retrying the same candidate must release the failed transaction's
+        // directory lock and advance both publications together.
+        next.captured_boot_nanos = boot_time_nanos()?;
+        publish_runtime_snapshot(&path, &next)?;
+        let observed = observe_runtime_at(&config, &path);
+        assert!(observed.ready());
+        assert_eq!(observed.snapshot.as_ref().unwrap().sequence, next.sequence);
+        let inventory = observe_routing_inventory_at(&observed, &routes_path);
+        assert_eq!(inventory.status, "available");
+        let inventory = inventory
+            .snapshot
+            .context("missing replacement inventory")?;
+        assert_eq!(
+            inventory.routing_generation,
+            next.applied.routing_generation
+        );
+        assert_eq!(inventory.routes.sources[0].entries, vec!["198.51.100.19"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn runtime_publication_preserves_fifo_routing_inventory_and_prior_runtime() -> Result<()>
+    {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+        let work = tempfile::tempdir()?.keep();
+        let path = work.join("runtime.json");
+        let routes_path = routing_inventory_path(&path);
+        let config = work.join("config.toml");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let snapshot = snapshot_with_inventory(
+            live_fixture(&config, listener.local_addr()?.port()).await?,
+            &["192.0.2.7"],
+        );
+        publish_runtime_snapshot(&path, &snapshot)?;
+        let original = fs::read(&path)?;
+        let saved_routes = work.join("routing.previous.json");
+        fs::rename(&routes_path, &saved_routes)?;
+        let fifo_path = std::ffi::CString::new(routes_path.as_os_str().as_bytes())?;
+        // SAFETY: the path is a valid NUL-terminated string in this fixture.
+        anyhow::ensure!(
+            unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) } == 0,
+            "cannot create routing FIFO: {}",
+            std::io::Error::last_os_error()
+        );
+        let mut next = snapshot_with_inventory(snapshot, &["198.51.100.19"]);
+        next.sequence += 1;
+        next.applied.routing_generation += 1;
+        let rejected = publish_runtime_snapshot(&path, &next)
+            .expect_err("routing publication silently replaced a FIFO");
+        assert!(format!("{rejected:#}").contains("Routing inventory must be a regular file"));
+        assert!(fs::symlink_metadata(&routes_path)?.file_type().is_fifo());
+        assert_eq!(fs::read(&path)?, original);
+
+        // Preserve the special-file fixture, repair its path, and prove the
+        // failed publication released the lock for a complete retry.
+        fs::rename(&routes_path, work.join("routing.fifo-preserved"))?;
+        fs::rename(&saved_routes, &routes_path)?;
+        next.captured_boot_nanos = boot_time_nanos()?;
+        publish_runtime_snapshot(&path, &next)?;
+        let observed = observe_runtime_at(&config, &path);
+        assert!(observed.ready());
+        assert_eq!(observed.snapshot.as_ref().unwrap().sequence, next.sequence);
+        let inventory = observe_routing_inventory_at(&observed, &routes_path);
+        assert_eq!(inventory.status, "available");
+        let inventory = inventory
+            .snapshot
+            .context("missing replacement inventory")?;
+        assert_eq!(
+            inventory.routing_generation,
+            next.applied.routing_generation
+        );
+        assert_eq!(inventory.routes.sources[0].entries, vec!["198.51.100.19"]);
         Ok(())
     }
 

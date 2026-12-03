@@ -607,6 +607,14 @@ State file location (selected independently of the config path):
   runs need the same config path and readable state directory to share a live
   observation; generated service units set both paths explicitly.
 
+Persisted statistics, live runtime snapshots, and routing inventories must be
+regular files of at most 64 MiB. Symlinks to regular files remain supported.
+FIFOs, devices, directories, and oversized inputs are rejected without
+quarantining or replacing them. An unreadable previous runtime snapshot blocks
+publication so a newer owner's generation is not silently overwritten. PID
+records are limited to 64 bytes. These checks prevent FIFO and device reads
+from hanging diagnostic commands or holding a persistence transaction open.
+
 Example config (copy-paste ready):
 
 ```toml
