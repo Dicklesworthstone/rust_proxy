@@ -542,6 +542,29 @@ lookups also report their cause instead of an empty successful resolution.
 This command predicts IPv4 TCP interception; it does not establish an
 application tunnel or promise exact hostname isolation.
 
+### `rust_proxy trace`
+
+Probe an upstream connection and report each DNS, proxy selection, TCP, CONNECT,
+and optional TLS phase.
+
+```bash
+rust_proxy trace https://api.openai.com --json
+rust_proxy trace https://api.openai.com --tls --format toon
+```
+
+A completed trace returns exit code 0 only when every attempted phase succeeds.
+DNS, selection, transport, proxy rejection, and requested TLS failures return
+exit code 1 after printing the complete report. JSON and TOON include a
+`success` boolean; errors on stderr do not contaminate the machine payload.
+A failed local IPv4 lookup remains a failed diagnostic phase even if an upstream
+proxy can resolve the destination independently.
+
+TCP connection, CONNECT writes and responses, and TLS negotiation each use the
+configured health-check timeout, capped at ten seconds. TLS trust loading shares
+the asynchronous health-check loader, so stalled certificate I/O cannot bypass
+the TLS deadline. This is an explicit upstream probe, not proof that the kernel
+would intercept the destination; use `test` for routing evidence.
+
 ### `rust_proxy check --validate-health-target`
 
 Validate each proxy's effective health target through that proxy, using the

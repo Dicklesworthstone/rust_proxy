@@ -15,7 +15,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::TlsConnector;
 
 mod config;
@@ -2967,6 +2967,7 @@ struct TraceProxyInfo {
 
 #[derive(Debug, serde::Serialize)]
 struct TraceReport {
+    success: bool,
     input: String,
     target: TraceTargetInfo,
     resolved_ips: Vec<String>,
@@ -3753,6 +3754,7 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
             );
 
             let report = TraceReport {
+                success: false,
                 input: target.input.clone(),
                 target: TraceTargetInfo {
                     host: target.host.clone(),
@@ -3765,8 +3767,7 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
                 steps,
                 total_ms: overall_start.elapsed().as_millis() as u64,
             };
-            output_trace_report(&report, output);
-            return Ok(());
+            return finish_trace_report(&report, output);
         }
     };
 
@@ -3802,6 +3803,7 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
             );
 
             let report = TraceReport {
+                success: false,
                 input: target.input.clone(),
                 target: TraceTargetInfo {
                     host: target.host.clone(),
@@ -3814,8 +3816,7 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
                 steps,
                 total_ms: overall_start.elapsed().as_millis() as u64,
             };
-            output_trace_report(&report, output);
-            return Ok(());
+            return finish_trace_report(&report, output);
         }
     };
 
@@ -3827,7 +3828,7 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
         port: upstream.port,
     };
 
-    let timeout = util::format_timeout(config.settings.health_check_timeout_ms)?;
+    let timeout = util::format_timeout(config.settings.health_check_timeout_ms.min(10_000))?;
 
     // Step 3: Proxy TCP connect
     let connect_start = Instant::now();
@@ -3874,6 +3875,7 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
             );
 
             let report = TraceReport {
+                success: false,
                 input: target.input.clone(),
                 target: TraceTargetInfo {
                     host: target.host.clone(),
@@ -3886,8 +3888,7 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
                 steps,
                 total_ms: overall_start.elapsed().as_millis() as u64,
             };
-            output_trace_report(&report, output);
-            return Ok(());
+            return finish_trace_report(&report, output);
         }
         Err(_) => {
             push_trace_step(
@@ -3914,6 +3915,7 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
             );
 
             let report = TraceReport {
+                success: false,
                 input: target.input.clone(),
                 target: TraceTargetInfo {
                     host: target.host.clone(),
@@ -3926,8 +3928,7 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
                 steps,
                 total_ms: overall_start.elapsed().as_millis() as u64,
             };
-            output_trace_report(&report, output);
-            return Ok(());
+            return finish_trace_report(&report, output);
         }
     };
 
@@ -3951,11 +3952,13 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
     );
 
     let request_start = Instant::now();
-    let write_result = upstream_socket.write_all(connect_req.as_bytes()).await;
-    let request_result = match write_result {
-        Ok(()) => upstream_socket.flush().await,
-        Err(err) => Err(err),
-    };
+    let request_result = tokio::time::timeout(timeout, async {
+        upstream_socket.write_all(connect_req.as_bytes()).await?;
+        upstream_socket.flush().await
+    })
+    .await
+    .context("CONNECT request timed out")
+    .and_then(|result| result.map_err(anyhow::Error::from));
     let request_duration = request_start.elapsed();
 
     if let Err(err) = request_result {
@@ -3978,6 +3981,7 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
         );
 
         let report = TraceReport {
+            success: false,
             input: target.input.clone(),
             target: TraceTargetInfo {
                 host: target.host.clone(),
@@ -3990,8 +3994,7 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
             steps,
             total_ms: overall_start.elapsed().as_millis() as u64,
         };
-        output_trace_report(&report, output);
-        return Ok(());
+        return finish_trace_report(&report, output);
     }
 
     push_trace_step(
@@ -4018,10 +4021,12 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
     let response_duration = response_start.elapsed();
 
     let mut connect_ok = false;
+    let mut early_bytes = Vec::new();
     match response_result {
-        Ok(Ok((status, _))) => {
+        Ok(Ok((status, trailer))) => {
             if (200..300).contains(&status) {
                 connect_ok = true;
+                early_bytes = trailer;
                 push_trace_step(
                     &mut steps,
                     "Proxy response",
@@ -4076,6 +4081,14 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
             None,
             Some("Use --tls to enable".to_string()),
         );
+    } else if !early_bytes.is_empty() {
+        push_trace_step(
+            &mut steps,
+            "TLS handshake",
+            TraceStatus::Failed,
+            None,
+            Some("Unexpected tunnel bytes before TLS ClientHello".to_string()),
+        );
     } else {
         let tls_start = Instant::now();
         let tls_result = tokio::time::timeout(
@@ -4116,6 +4129,9 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
     }
 
     let report = TraceReport {
+        success: steps
+            .iter()
+            .all(|step| !matches!(step.status, TraceStatus::Failed)),
         input: target.input.clone(),
         target: TraceTargetInfo {
             host: target.host.clone(),
@@ -4129,7 +4145,21 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
         total_ms: overall_start.elapsed().as_millis() as u64,
     };
 
-    output_trace_report(&report, output);
+    finish_trace_report(&report, output)
+}
+
+/// A complete diagnostic report belongs on stdout even when a phase failed.
+/// The process status must still let callers distinguish failure from success.
+fn finish_trace_report(report: &TraceReport, output: &OutputDispatcher) -> Result<()> {
+    output_trace_report(report, output);
+    if !report.success {
+        let phase = report
+            .steps
+            .iter()
+            .find(|step| matches!(step.status, TraceStatus::Failed))
+            .map_or("unknown phase", |step| step.name.as_str());
+        bail!("Trace failed at {phase}; inspect the diagnostic report");
+    }
     Ok(())
 }
 
@@ -4179,25 +4209,26 @@ fn output_trace_report(report: &TraceReport, output: &OutputDispatcher) {
 }
 
 async fn perform_tls_handshake(stream: TcpStream, host: &str) -> Result<()> {
-    let native = rustls_native_certs::load_native_certs();
-    if native.certs.is_empty() {
-        anyhow::bail!("No native TLS certificates available");
-    }
+    perform_tls_handshake_with_config(stream, host, health::native_tls_config()).await
+}
 
-    let mut roots = RootCertStore::empty();
-    for cert in native.certs {
-        roots
-            .add(cert)
-            .context("Failed to add TLS root certificate")?;
-    }
-
-    let config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let connector = TlsConnector::from(Arc::new(config));
+async fn perform_tls_handshake_with_config(
+    stream: TcpStream,
+    host: &str,
+    config: impl std::future::Future<Output = Result<Arc<ClientConfig>>>,
+) -> Result<()> {
+    // URI authorities may bracket IPv6 literals; rustls expects the address
+    // itself. Validate before waiting for native trust initialization.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
     let server_name = ServerName::try_from(host)
         .map_err(|_| anyhow::anyhow!("Invalid server name for TLS: {host}"))?
         .to_owned();
+    // Native certificate I/O runs outside the async runtime. Await the same
+    // cached loader as health checks so the caller's timeout remains effective.
+    let connector = TlsConnector::from(config.await.context("Failed to load native TLS trust")?);
 
     connector
         .connect(server_name, stream)
@@ -6301,6 +6332,68 @@ fn commit_target_outcomes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn trace_tls_trust_wait_is_bounded_and_releases_its_socket() -> Result<()> {
+        for host in ["localhost", "::1", "[::1]"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let (socket, accepted) =
+                tokio::join!(TcpStream::connect(listener.local_addr()?), listener.accept());
+            let (mut peer, _) = accepted?;
+
+            let result = tokio::time::timeout(
+                Duration::from_millis(25),
+                perform_tls_handshake_with_config(socket?, host, std::future::pending()),
+            )
+            .await;
+            assert!(
+                result.is_err(),
+                "valid TLS name {host} must wait for trust and remain cancellable"
+            );
+            let mut byte = [0; 1];
+            let read = tokio::time::timeout(
+                Duration::from_secs(1),
+                tokio::io::AsyncReadExt::read(&mut peer, &mut byte),
+            )
+            .await??;
+            assert_eq!(
+                read, 0,
+                "timed-out trust initialization must release the upstream socket"
+            );
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let (socket, accepted) =
+            tokio::join!(TcpStream::connect(listener.local_addr()?), listener.accept());
+        let (mut peer, _) = accepted?;
+        let error = perform_tls_handshake_with_config(
+            socket?,
+            "localhost",
+            std::future::ready(Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "controlled native trust failure",
+            )
+            .into())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
+            Some(std::io::ErrorKind::PermissionDenied),
+            "native trust failures must retain their typed cause"
+        );
+        let mut byte = [0; 1];
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                tokio::io::AsyncReadExt::read(&mut peer, &mut byte),
+            )
+            .await??,
+            0,
+            "failed trust initialization must release the upstream socket"
+        );
+        Ok(())
+    }
 
     thread_local! {
         static ROUTE_RESTORES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };

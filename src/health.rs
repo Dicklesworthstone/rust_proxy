@@ -48,7 +48,7 @@ static HEALTH_TLS_CONFIG: LazyLock<HealthTlsConfig> = LazyLock::new(|| {
                 .map_err(|error| format!("Invalid native TLS root certificate: {error}"))?;
         }
         if roots.is_empty() {
-            return Err("No native TLS certificates available for health GET".to_owned());
+            return Err("No native TLS certificates available".to_owned());
         }
         Ok(Arc::new(
             tokio_rustls::rustls::ClientConfig::builder()
@@ -58,11 +58,18 @@ static HEALTH_TLS_CONFIG: LazyLock<HealthTlsConfig> = LazyLock::new(|| {
     });
     async move {
         task.await
-            .map_err(|error| format!("Native health TLS trust loader failed: {error}"))?
+            .map_err(|error| format!("Native TLS trust loader failed: {error}"))?
     }
     .boxed()
     .shared()
 });
+
+/// Share one asynchronous native-trust initialization across health probes and
+/// diagnostic TLS handshakes. Canceling a waiter does not start another loader;
+/// the caller's deadline still covers waiting for the cached result.
+pub(crate) async fn native_tls_config() -> Result<Arc<tokio_rustls::rustls::ClientConfig>> {
+    HEALTH_TLS_CONFIG.clone().await.map_err(anyhow::Error::msg)
+}
 
 /// Result of a health check
 pub struct HealthCheckResult {
@@ -249,9 +256,7 @@ async fn check_proxy_get(upstream: &UpstreamProxy, url: &str, deadline: Instant)
     // GET is an explicit, repeatable health operation. A TCP connection, a
     // CONNECT response, or partial body cannot elect this address as healthy.
     probe_upstream_addresses(upstream, deadline, |stream| {
-        check_proxy_get_on_socket(stream, upstream, &parsed_url, async {
-            HEALTH_TLS_CONFIG.clone().await.map_err(anyhow::Error::msg)
-        })
+        check_proxy_get_on_socket(stream, upstream, &parsed_url, native_tls_config())
     })
     .await
 }
