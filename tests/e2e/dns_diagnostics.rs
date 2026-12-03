@@ -58,6 +58,17 @@ fn trace_report(output: &Output, format: &str) -> Result<Value> {
     Ok(report)
 }
 
+fn trace_proxy_config(url: &str) -> Result<String> {
+    let mut config: toml::Value =
+        toml::from_str(&crate::common::fixtures::single_proxy_config(12345, url))?;
+    config["targets"] = toml::Value::Array(Vec::new());
+    config["settings"]
+        .as_table_mut()
+        .context("trace settings fixture")?
+        .insert("health_check_timeout_ms".into(), 250.into());
+    Ok(toml::to_string(&config)?)
+}
+
 #[tokio::test]
 async fn trace_reports_real_lookup_failure_instead_of_empty_success() -> Result<()> {
     // A DNS label longer than 63 bytes is rejected by the system resolver;
@@ -169,12 +180,8 @@ async fn trace_transport_results_control_exit_status_and_preserve_machine_report
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let address = listener.local_addr()?;
             let url = format!("http://trace-user:trace-password@{address}");
-            let mut config: toml::Value =
-                toml::from_str(&crate::common::fixtures::single_proxy_config(12345, &url))?;
-            config["targets"] = toml::Value::Array(Vec::new());
-            config["settings"]["health_check_timeout_ms"] = 250.into();
             let config_path = directory.path().join("config.toml");
-            std::fs::write(&config_path, toml::to_string(&config)?)?;
+            std::fs::write(&config_path, trace_proxy_config(&url)?)?;
 
             // The peer has no timeout shorter than the command watchdog. A
             // silent reply therefore exercises the production response budget.
@@ -239,6 +246,60 @@ async fn trace_transport_results_control_exit_status_and_preserve_machine_report
                     !text.contains("dHJhY2UtdXNlcjp0cmFjZS1wYXNzd29yZA=="),
                     "{text}"
                 );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn trace_reports_tcp_and_credential_failures_before_connect_exchange() -> Result<()> {
+    for format in ["json", "toon"] {
+        for invalid_credentials in [false, true] {
+            // Bind without listening: the port stays reserved while TCP
+            // connects receive a real refusal, avoiding a released-port race.
+            let reserved = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::STREAM,
+                Some(socket2::Protocol::TCP),
+            )?;
+            reserved.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())?;
+            let address = reserved
+                .local_addr()?
+                .as_socket()
+                .context("reserved port")?;
+            let password = if invalid_credentials {
+                "trace-password%0A"
+            } else {
+                "trace-password"
+            };
+            let url = format!("http://trace-user:{password}@{address}");
+            let directory = tempfile::tempdir()?;
+            let config_path = directory.path().join("config.toml");
+            std::fs::write(&config_path, trace_proxy_config(&url)?)?;
+            let output = run_trace(
+                &config_path,
+                directory.path(),
+                "http://127.0.0.1:8080/",
+                format,
+                false,
+            )
+            .await?;
+            let report = trace_report(&output, format)?;
+            assert_eq!(report["success"], false);
+            let phase = if invalid_credentials {
+                "Proxy selection"
+            } else {
+                "Proxy connect"
+            };
+            assert!(report["steps"]
+                .as_array()
+                .context("trace phases")?
+                .iter()
+                .any(|step| step["name"] == phase && step["status"] == "failed"));
+            assert_eq!(report["proxy"].is_null(), invalid_credentials);
+            for bytes in [&output.stdout, &output.stderr] {
+                assert!(!String::from_utf8_lossy(bytes).contains("trace-password"));
             }
         }
     }

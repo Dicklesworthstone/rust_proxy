@@ -862,11 +862,14 @@ async fn live_trace_uses_authenticated_failover_and_configuration_after_stop() -
         assert_eq!(selection["source"], "live_runtime");
         assert_eq!(selection["runtime_status"], "ready");
         assert_eq!(selection["effective_proxy"], "secondary");
-        assert_eq!(selection["config_generation"], applied["config_generation"]);
-        assert_eq!(
-            selection["routing_generation"],
-            applied["routing_generation"]
-        );
+        // TOON's decoder represents numeric values as floats. Require real
+        // numbers and compare their values across both machine formats.
+        for field in ["config_generation", "routing_generation"] {
+            assert_eq!(
+                selection[field].as_f64().context("trace generation")?,
+                applied[field].as_f64().context("applied generation")?
+            );
+        }
         assert_eq!(
             selection["credentials_source"],
             "current_configuration_and_environment"

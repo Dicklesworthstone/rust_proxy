@@ -86,7 +86,10 @@ async fn doctor_validates_semantics_and_preserves_setup_warnings() -> anyhow::Re
 
     let mut invalid = valid;
     invalid["settings"]["listen_port"] = 0.into();
-    invalid["settings"]["health_check_interval_secs"] = 0.into();
+    invalid["settings"]
+        .as_table_mut()
+        .context("doctor settings fixture")?
+        .insert("health_check_interval_secs".into(), 0.into());
     let duplicate = invalid["proxies"][0].clone();
     invalid["proxies"].as_array_mut().unwrap().push(duplicate);
     std::fs::write(&harness.config_path, toml::to_string(&invalid)?)?;
