@@ -379,7 +379,10 @@ def qualify_target_withdrawal(binary, daemon, env, log, ipset, expected):
     # A repeated failure must neither resurrect withdrawn routes nor reject
     # the intentionally empty generation as an unusable startup.
     before_generation = observed["report"]["routing_generation"]
-    run(binary, "reload", "--json", env=env)
+    reload_result = json.loads(run(binary, "reload", env=env))
+    require(reload_result.get("signal_sent") is True
+            and reload_result.get("pid") == daemon.pid,
+            f"reload did not acknowledge the running daemon: {reload_result}")
     wait_for(daemon, "refresh of the intentionally empty target generation",
              lambda: applied_sources({"dns:unresolved.test"}, before_generation))
     require(not any(line.startswith(f"add {ipset} ")
