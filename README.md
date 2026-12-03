@@ -382,6 +382,14 @@ or prevent normal shutdown.
 | Listen port, chain and ipset names | Require restart; keep the running resource names and port |
 | Metrics enable, bind, port and path | Require restart; keep the running endpoint settings |
 
+Removing a target withdraws its cached addresses, even when the remaining
+configured targets have never resolved to usable IPv4 addresses. Failed DNS
+refreshes retain entries only for sources that are still configured. An
+intentionally empty routing generation can refresh and recover normally;
+startup and newly introduced unresolved sources still require usable target
+coverage. Enabled provider feeds remain independent and can continue to cover
+an address after its individual domain target is removed.
+
 Live routing updates share a ten-second firewall-command budget across
 verification, NAT replacement, and target-set publication. One three-second
 recovery reserve allows read-back and rollback after a command times out.

@@ -6215,10 +6215,25 @@ fn stage_target_outcomes(
 ) -> Result<(RouteInventory, HashSet<String>)> {
     let mut candidate = inventory.clone();
     let entries = candidate.apply(outcomes);
+    // A deliberate removal may withdraw the last resolved target while an
+    // already-configured target still has no usable addresses. Do not keep
+    // routing the removed target merely to satisfy the startup coverage gate.
+    // Subsequent refreshes of that intentionally empty generation are valid
+    // too. Startup and wholly unresolved new domain/provider sources still
+    // require usable target coverage before they can be published.
+    let only_applied_sources = inventory
+        .sources
+        .keys()
+        .any(|source| matches!(source, RouteSource::Domain(_)))
+        && candidate
+            .sources
+            .keys()
+            .all(|source| inventory.sources.contains_key(source));
     if !config.targets.is_empty()
         && !candidate.sources.iter().any(|(source, routes)| {
             matches!(source, RouteSource::Domain(_)) && !routes.entries.is_empty()
         })
+        && !only_applied_sources
     {
         bail!("No configured target has usable IPv4 coverage; refusing to publish provider-only routing");
     }
@@ -7777,6 +7792,219 @@ mod tests {
         let entries = inventory.apply(vec![(b, Ok(route_set(&["198.51.100.9"])))]);
         assert_eq!(entries, route_set(&["198.51.100.9"]));
         assert!(!inventory.sources.contains_key(&a));
+    }
+
+    #[test]
+    fn explicit_target_withdrawal_can_publish_empty_coverage_and_recover() -> Result<()> {
+        let (mut config, mut targets, mut upstreams) = owner_fixture();
+        let removed = RouteSource::Domain("owner-target.invalid".into());
+        let pending = RouteSource::Domain("withdrawal-pending.invalid".into());
+        config
+            .targets
+            .push(TargetSpec::Simple("withdrawal-pending.invalid".into()));
+
+        let failed_pending = || {
+            (
+                pending.clone(),
+                Err(anyhow::anyhow!("controlled unresolved target")),
+            )
+        };
+        let commit = |config: &AppConfig,
+                      targets: &mut RouteInventory,
+                      upstreams: &mut RouteInventory,
+                      outcomes: Vec<SourceOutcome>| {
+            iptables::with_test_spawn(routing_backend, || {
+                commit_owned_routing_generation(
+                    config,
+                    targets,
+                    upstreams,
+                    outcomes,
+                    vec![(
+                        RouteSource::Upstream("old.invalid".into()),
+                        Ok(route_set(&["192.0.2.1"])),
+                    )],
+                    Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+                )
+            })
+        };
+
+        // A usable source permits a partial generation containing a second,
+        // explicitly configured source which has never resolved.
+        commit(
+            &config,
+            &mut targets,
+            &mut upstreams,
+            vec![
+                (removed.clone(), Ok(route_set(&["198.51.100.1"]))),
+                failed_pending(),
+            ],
+        )?;
+        assert!(targets.sources[&pending].entries.is_empty());
+        assert!(targets.sources[&pending].last_success_at.is_none());
+
+        // A resolver outage without any configuration removal must still
+        // preserve the previously usable target.
+        commit(
+            &config,
+            &mut targets,
+            &mut upstreams,
+            vec![
+                (
+                    removed.clone(),
+                    Err(anyhow::anyhow!("controlled outage for existing target")),
+                ),
+                failed_pending(),
+            ],
+        )?;
+        assert_eq!(targets.entries(), route_set(&["198.51.100.1"]));
+
+        config
+            .targets
+            .retain(|target| target.domain() != "owner-target.invalid");
+        let previous = serde_json::to_value(targets.snapshot_inventory(&upstreams))?;
+
+        // An intentional empty withdrawal is still transactional. A rejected
+        // swap must preserve the prior committed routes and their provenance.
+        ROUTING_BACKEND.with(|backend| backend.borrow_mut().reject_set = true);
+        let error = commit(&config, &mut targets, &mut upstreams, vec![failed_pending()])
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("controlled pre-swap refusal"),
+            "{error:#}"
+        );
+        assert_eq!(
+            serde_json::to_value(targets.snapshot_inventory(&upstreams))?,
+            previous
+        );
+        ROUTING_BACKEND.with(|backend| {
+            assert_eq!(backend.borrow().members, route_set(&["198.51.100.1"]));
+            backend.borrow_mut().reject_set = false;
+        });
+
+        // The successful removal and repeated failed refreshes must never
+        // revive the address of the withdrawn source.
+        for _ in 0..3 {
+            commit(&config, &mut targets, &mut upstreams, vec![failed_pending()])?;
+            assert!(targets.entries().is_empty());
+            assert!(!targets.sources.contains_key(&removed));
+            assert!(targets.sources[&pending].last_error.is_some());
+            assert!(targets.sources[&pending].last_success_at.is_none());
+            ROUTING_BACKEND.with(|backend| assert!(backend.borrow().members.is_empty()));
+        }
+
+        let inventory = targets.snapshot_inventory(&upstreams);
+        let report = inventory.inspect(&["198.51.100.1".parse()?]);
+        assert!(!report[0].would_proxy);
+        assert!(report[0].matches.is_empty());
+
+        // Recovery of the remaining configured target publishes its own
+        // coverage, without resurrecting the removed target.
+        commit(
+            &config,
+            &mut targets,
+            &mut upstreams,
+            vec![(pending.clone(), Ok(route_set(&["198.51.100.2"])))],
+        )?;
+        assert_eq!(targets.entries(), route_set(&["198.51.100.2"]));
+        assert!(!targets.sources.contains_key(&removed));
+        assert!(targets.sources[&pending].last_error.is_none());
+
+        // Removing every target remains a supported, explicit empty generation.
+        config.targets.clear();
+        commit(&config, &mut targets, &mut upstreams, Vec::new())?;
+        assert!(targets.sources.is_empty());
+        ROUTING_BACKEND.with(|backend| assert!(backend.borrow().members.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn target_withdrawal_preserves_enabled_feeds_but_rejects_new_unresolved_sources(
+    ) -> Result<()> {
+        let removed = RouteSource::Domain("withdrawal-resolved.invalid".into());
+        let pending = RouteSource::Domain("withdrawal-pending.invalid".into());
+        let aws = RouteSource::Provider("aws");
+        let mut previous = RouteInventory::default();
+        previous.apply(vec![
+            (removed.clone(), Ok(route_set(&["198.51.100.1"]))),
+            (
+                pending.clone(),
+                Err(anyhow::anyhow!("controlled unresolved target")),
+            ),
+            (aws.clone(), Ok(route_set(&["203.0.113.0/24"]))),
+        ]);
+
+        let mut config = AppConfig {
+            targets: vec![TargetSpec::Simple("withdrawal-pending.invalid".into())],
+            settings: Settings {
+                include_aws_ip_ranges: true,
+                include_cloudflare_ip_ranges: false,
+                include_google_ip_ranges: false,
+                ..Settings::default()
+            },
+            ..AppConfig::default()
+        };
+        let failed_pending = || {
+            (
+                pending.clone(),
+                Err(anyhow::anyhow!("controlled unresolved target")),
+            )
+        };
+        let failed_aws = || {
+            (
+                aws.clone(),
+                Err(anyhow::anyhow!("controlled provider outage")),
+            )
+        };
+
+        // Provider expansion is an independent, already-enabled source.
+        // Removing the last resolved domain must not discard retained feed
+        // coverage or keep the removed domain's provenance.
+        let (retained, entries) =
+            stage_target_outcomes(&config, &previous, vec![failed_pending(), failed_aws()])?;
+        assert_eq!(entries, route_set(&["203.0.113.0/24"]));
+        assert!(!retained.sources.contains_key(&removed));
+        assert!(retained.sources[&aws].last_error.is_some());
+        assert_eq!(
+            retained.sources[&aws].last_success_at,
+            previous.sources[&aws].last_success_at
+        );
+
+        // Disabling that known feed may narrow the same generation to empty.
+        config.settings.include_aws_ip_ranges = false;
+        let (empty, entries) = stage_target_outcomes(&config, &retained, vec![failed_pending()])?;
+        assert!(entries.is_empty());
+        assert!(!empty.sources.contains_key(&aws));
+
+        // A newly enabled provider must not turn an unresolved domain set
+        // into an accepted provider-only generation.
+        config.settings.include_cloudflare_ip_ranges = true;
+        let new_provider = stage_target_outcomes(
+            &config,
+            &empty,
+            vec![
+                failed_pending(),
+                (
+                    RouteSource::Provider("cloudflare"),
+                    Ok(route_set(&["192.0.2.0/24"])),
+                ),
+            ],
+        );
+        assert!(new_provider.is_err());
+
+        // Replacing the list with a wholly unresolved new target also remains
+        // a rejection, rather than masquerading as a known-source withdrawal.
+        config.settings.include_cloudflare_ip_ranges = false;
+        config.targets = vec![TargetSpec::Simple("withdrawal-new.invalid".into())];
+        let replacement = stage_target_outcomes(
+            &config,
+            &empty,
+            vec![(
+                RouteSource::Domain("withdrawal-new.invalid".into()),
+                Err(anyhow::anyhow!("controlled new-target outage")),
+            )],
+        );
+        assert!(replacement.is_err());
+        Ok(())
     }
 
     #[test]

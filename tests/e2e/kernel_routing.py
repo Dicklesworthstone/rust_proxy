@@ -167,7 +167,7 @@ def isolated(binary, namespace_fds):
         WORK.mkdir(mode=0o700)
         hosts = WORK / "hosts"
         hosts.write_text(f"127.0.0.1 localhost\n{TARGET} selected.test shared.test\n"
-                         f"{CONTROL} unlisted.test\n")
+                         f"{CONTROL} unlisted.test\n2001:db8::1 unresolved.test\n")
         run("mount", "--bind", str(hosts), "/etc/hosts")
         run("ip", "link", "set", "lo", "up")
         run("ip", "netns", "add", "rp-peer")
@@ -203,7 +203,8 @@ def isolated(binary, namespace_fds):
             wait_for(remote, "peer listeners", ready.exists)
             exchange("selected.test", CLIENT, "direct before startup")
             write_config(config, FIRST)
-            qualify_daemon(binary, env, log, FIRST, baseline, signal.SIGKILL)
+            qualify_daemon(binary, env, log, FIRST, baseline, signal.SIGKILL,
+                           verify_target_withdrawal=True)
             # No cleanup-stale invocation: the replacement must recover its
             # predecessor using the old receipt even though every name changed.
             write_config(config, RESTART)
@@ -338,8 +339,73 @@ def qualify_output_drift(binary, daemon, env, chain, baseline, drift):
     print(f"PASS fatal {drift} OUTPUT drift detected with foreign policies preserved", flush=True)
 
 
+def qualify_target_withdrawal(binary, daemon, env, log, ipset, expected):
+    observed = {}
+
+    def applied_sources(names, after=0):
+        report = json.loads(run(binary, "targets", "routes", "--json", env=env))
+        if not report["inventory_available"] or report["routing_generation"] <= after:
+            return False
+        sources = {source["source"]: source for source in report["sources"]
+                   if source["kind"] == "dns"}
+        if sources.keys() != names:
+            return False
+        observed.update(report=report, sources=sources)
+        return True
+
+    wait_for(daemon, "partial target generation with an IPv6-only source",
+             lambda: applied_sources({"dns:selected.test", "dns:unresolved.test"}))
+    pending = observed["sources"]["dns:unresolved.test"]
+    require(pending["entries"] == [] and pending["stale"] is True
+            and pending["last_success_at"] is None,
+            f"IPv6-only source unexpectedly had usable IPv4 coverage: {pending}")
+    before_generation = observed["report"]["routing_generation"]
+    before_requests = log.read_text().splitlines()
+
+    removed = json.loads(run(binary, "targets", "remove", "selected.test", env=env))
+    require(removed == {"removed": True, "domain": "selected.test"},
+            f"target removal was not accepted: {removed}")
+    wait_for(daemon, "withdrawal of the last resolved target",
+             lambda: applied_sources({"dns:unresolved.test"}, before_generation))
+    require(not any(line.startswith(f"add {ipset} ")
+                    for line in run("ipset", "save", ipset).splitlines()),
+            "withdrawn target remains in the live IPv4 routing set")
+    exchange("selected.test", CLIENT, "removed target stays direct while another target is unresolved")
+    exchange("shared.test", CLIENT, "shared address is withdrawn with its last resolved source")
+    require(log.read_text().splitlines() == before_requests,
+            "withdrawn address still established an upstream tunnel")
+
+    # Reconcile again while the only remaining domain is still IPv6-only.
+    # A repeated failure must neither resurrect withdrawn routes nor reject
+    # the intentionally empty generation as an unusable startup.
+    before_generation = observed["report"]["routing_generation"]
+    run(binary, "reload", "--json", env=env)
+    wait_for(daemon, "refresh of the intentionally empty target generation",
+             lambda: applied_sources({"dns:unresolved.test"}, before_generation))
+    require(not any(line.startswith(f"add {ipset} ")
+                    for line in run("ipset", "save", ipset).splitlines()),
+            "repeated refresh revived a withdrawn target")
+    exchange("selected.test", CLIENT, "withdrawal survives repeated reconciliation")
+    require(log.read_text().splitlines() == before_requests,
+            "repeated refresh unexpectedly tunneled the withdrawn target")
+
+    # Restore the original target generation before the independent crash
+    # control compares its original kernel snapshot and recovery receipt.
+    before_generation = observed["report"]["routing_generation"]
+    run(binary, "targets", "add", "selected.test", env=env)
+    run(binary, "targets", "remove", "unresolved.test", env=env)
+    wait_for(daemon, "restored target routing after withdrawal",
+             lambda: applied_sources({"dns:selected.test"}, before_generation))
+    run("ipset", "test", ipset, TARGET)
+    exchange("selected.test", UPSTREAM, "target forwarding recovers after explicit re-add")
+    require(log.read_text().splitlines() == before_requests + [expected],
+            "restored target did not establish exactly one upstream tunnel")
+    print("PASS explicit target withdrawal, empty refresh, and re-add through the production daemon",
+          flush=True)
+
+
 def qualify_daemon(binary, env, log, resources, baseline, stop_signal,
-                   scenario=None, output_drift=None):
+                   scenario=None, output_drift=None, verify_target_withdrawal=False):
     chain, ipset, listen_port = resources
     scenario = scenario or chain
     # Exercise normal custom-domain onboarding, including the canonical name
@@ -347,6 +413,8 @@ def qualify_daemon(binary, env, log, resources, baseline, stop_signal,
     added = json.loads(run(binary, "targets", "add", "Selected.Test.", env=env))
     require(added == {"added": True, "domain": "selected.test", "provider": None},
             f"unexpected custom-domain registration: {added}")
+    if verify_target_withdrawal:
+        run(binary, "targets", "add", "unresolved.test", env=env)
     previous_requests = log.read_text().splitlines()
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as manager, \
             (WORK / f"{scenario}.log").open("w+") as daemon_log:
@@ -413,6 +481,8 @@ def qualify_daemon(binary, env, log, resources, baseline, stop_signal,
                 require(log.read_text().splitlines() == previous_requests + [expected, expected],
                         f"unexpected CONNECT authorities: {log.read_text()!r}")
                 print(f"PASS original destination: peer received {expected} twice")
+                if verify_target_withdrawal:
+                    qualify_target_withdrawal(binary, daemon, env, log, ipset, expected)
                 if resources == RESTART:
                     qualify_direct_recovery(binary, daemon, env, log, chain, expected)
                 if output_drift is not None:
