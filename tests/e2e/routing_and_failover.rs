@@ -807,6 +807,170 @@ async fn repeated_health_checks_fail_over_and_back_while_silent_peers_remain_pen
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_trace_uses_authenticated_failover_and_configuration_after_stop() -> Result<()> {
+    use base64::Engine as _;
+    require_non_root();
+    let primary = MockProxy::new(
+        0,
+        MockBehavior::Failing {
+            error: MockError::AuthRequired,
+        },
+    )
+    .await?;
+    let token = base64::engine::general_purpose::STANDARD
+        .encode("runtime-user-secret:runtime-password-secret");
+    let secondary = MockProxy::new(
+        0,
+        MockBehavior::AuthenticatedTunnelEcho {
+            token: token.clone(),
+        },
+    )
+    .await?;
+    let port = free_listen_port();
+    let home = failover_config(primary.port, secondary.port, port)?;
+    let path = runtime_config_path(&home);
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
+    config["proxies"][1]["url"] = format!(
+        "http://runtime-user-secret:runtime-password-secret@127.0.0.1:{}",
+        secondary.port
+    )
+    .into();
+    std::fs::write(&path, toml::to_string(&config)?)?;
+    let mut daemon = spawn_runtime_daemon(&home)?;
+    let failed_over = wait_runtime(&home, &mut daemon, |status| {
+        status["daemon_running"] == true && status["effective_proxy"] == "secondary"
+    })
+    .await?;
+    assert_eq!(failed_over["configured_proxy"], "primary");
+    let applied = &failed_over["daemon"]["snapshot"]["applied"];
+
+    // A literal target avoids public DNS and has a request line distinct from
+    // both health probes and the transparent listener's original destination.
+    for format in ["json", "toon"] {
+        let before = (
+            diagnostic_connect_count(&primary),
+            diagnostic_connect_count(&secondary),
+        );
+        let report = runtime_cli(
+            &home,
+            &["trace", "http://127.0.0.1:8080/", "--format", format],
+        )?;
+        assert_eq!(report["success"], true);
+        assert_eq!(report["proxy"]["id"], "secondary");
+        let selection = &report["selection"];
+        assert_eq!(selection["source"], "live_runtime");
+        assert_eq!(selection["runtime_status"], "ready");
+        assert_eq!(selection["effective_proxy"], "secondary");
+        assert_eq!(selection["config_generation"], applied["config_generation"]);
+        assert_eq!(
+            selection["routing_generation"],
+            applied["routing_generation"]
+        );
+        assert_eq!(
+            selection["credentials_source"],
+            "current_configuration_and_environment"
+        );
+        assert_eq!(selection["scheduler"], "independent_diagnostic");
+        assert_eq!(diagnostic_connect_count(&primary), before.0);
+        assert_eq!(diagnostic_connect_count(&secondary), before.1 + 1);
+        assert!(
+            !serde_json::to_string(&report)?.contains(&token),
+            "trace leaked encoded proxy credentials"
+        );
+    }
+
+    assert!(graceful_shutdown(&mut daemon.0)?.success());
+    primary.set_behavior(MockBehavior::TunnelEcho);
+    let before = (
+        diagnostic_connect_count(&primary),
+        diagnostic_connect_count(&secondary),
+    );
+    let report = runtime_cli(&home, &["trace", "http://127.0.0.1:8080/", "--json"])?;
+    assert_eq!(report["success"], true);
+    assert_eq!(report["proxy"]["id"], "primary");
+    assert_eq!(report["selection"]["source"], "configuration");
+    assert_ne!(report["selection"]["runtime_status"], "ready");
+    assert!(report["selection"]["config_generation"].is_null());
+    assert!(report["selection"]["routing_generation"].is_null());
+    assert_eq!(diagnostic_connect_count(&primary), before.0 + 1);
+    assert_eq!(diagnostic_connect_count(&secondary), before.1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_trace_rejects_endpoint_changes_from_rejected_configuration() -> Result<()> {
+    require_non_root();
+    let alpha = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let beta = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let replacement = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    let home = activation_config("beta", alpha.port, beta.port, port)?;
+    let path = runtime_config_path(&home);
+    let mut daemon = spawn_runtime_daemon(&home)?;
+    let initial = wait_runtime(&home, &mut daemon, |status| {
+        status["daemon_running"] == true && status["effective_proxy"] == "beta"
+    })
+    .await?;
+    let applied = &initial["daemon"]["snapshot"]["applied"];
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
+    config["proxies"][1]["url"] = replacement.url().into();
+    // Keep TOML parseable for current credential lookup while making the
+    // entire hot change invalid. The daemon must retain its original endpoint.
+    config["settings"]["listen_port"] = 0.into();
+    std::fs::write(&path, toml::to_string(&config)?)?;
+    let rejected = wait_runtime(&home, &mut daemon, |status| {
+        status["daemon"]["snapshot"]["applied"]["last_reload_result"] == "rejected"
+    })
+    .await?;
+    assert_eq!(rejected["effective_proxy"], "beta");
+    assert_eq!(
+        rejected["daemon"]["snapshot"]["applied"]["config_generation"],
+        applied["config_generation"]
+    );
+    let before = (
+        diagnostic_connect_count(&alpha),
+        diagnostic_connect_count(&beta),
+    );
+    let output = runtime_cli_raw(&home, &["trace", "http://127.0.0.1:8080/", "--json"])?;
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["success"], false);
+    assert_eq!(report["selection"]["source"], "live_runtime");
+    assert_eq!(report["selection"]["runtime_status"], "ready");
+    assert_eq!(report["selection"]["effective_proxy"], "beta");
+    assert_eq!(
+        report["selection"]["config_generation"],
+        applied["config_generation"]
+    );
+    assert_eq!(
+        report["selection"]["routing_generation"],
+        applied["routing_generation"]
+    );
+    assert!(report["steps"]
+        .as_array()
+        .context("trace steps")?
+        .iter()
+        .any(|step| step["name"] == "Proxy selection" && step["status"] == "failed"));
+    assert_eq!(diagnostic_connect_count(&alpha), before.0);
+    assert_eq!(diagnostic_connect_count(&beta), before.1);
+    assert_eq!(
+        replacement.request_count(),
+        0,
+        "trace contacted the unapplied endpoint"
+    );
+    assert_runtime_tunnels(SocketAddr::from(([127, 0, 0, 1], port)), &beta, &alpha).await?;
+    assert!(graceful_shutdown(&mut daemon.0)?.success());
+    Ok(())
+}
+
+fn diagnostic_connect_count(mock: &MockProxy) -> usize {
+    mock.get_requests()
+        .iter()
+        .filter(|request| request.request_line == "CONNECT 127.0.0.1:8080 HTTP/1.1")
+        .count()
+}
+
 #[tokio::test]
 async fn runtime_observation_failover_recovery_matches_byte_exact_recipients() -> Result<()> {
     use base64::Engine as _;

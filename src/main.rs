@@ -2219,7 +2219,8 @@ async fn check_config_file() -> DoctorCheck {
 }
 
 async fn check_config_validity(checks: &mut Vec<DoctorCheck>) -> Option<AppConfig> {
-    // Inspect the selected file, never defaults substituted for a missing one.
+    // Diagnostics must inspect the selected file, never a default snapshot
+    // silently substituted for a missing configuration.
     let loaded = config::config_path()
         .and_then(|path| load_config_for_reload(&path).map(|config| (config, path)));
     match loaded {
@@ -2264,12 +2265,14 @@ async fn check_config_validity(checks: &mut Vec<DoctorCheck>) -> Option<AppConfi
                     ),
                 ));
             }
+
             if let Some(ref active) = config.active_proxy {
                 checks.push(DoctorCheck::ok(
                     "Active Proxy",
                     format!("'{}' is configured", active),
                 ));
             }
+
             Some(config)
         }
         Err(error) => {
@@ -2353,7 +2356,10 @@ async fn check_system_dependencies() -> Vec<DoctorCheck> {
 
     if nft_required {
         checks.push(match doctor_tool_version("nft").await {
-            Ok(_) => DoctorCheck::ok("nft", "Available for exclusive, atomic nf_tables acquisition"),
+            Ok(_) => DoctorCheck::ok(
+                "nft",
+                "Available for exclusive, atomic nf_tables acquisition",
+            ),
             Err(error) => DoctorCheck::error(
                 "nft",
                 format!("Required nf_tables version probe failed: {error:#}"),
@@ -2956,9 +2962,21 @@ struct TraceReport {
     target: TraceTargetInfo,
     resolved_ips: Vec<String>,
     dns_error: Option<String>,
+    selection: TraceSelectionInfo,
     proxy: Option<TraceProxyInfo>,
     steps: Vec<TraceStep>,
     total_ms: u64,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct TraceSelectionInfo {
+    source: &'static str,
+    runtime_status: String,
+    config_generation: Option<u64>,
+    routing_generation: Option<u64>,
+    effective_proxy: Option<String>,
+    credentials_source: &'static str,
+    scheduler: &'static str,
 }
 
 #[derive(Debug, serde::Serialize, Clone, Copy)]
@@ -3627,8 +3645,69 @@ fn push_trace_skip(steps: &mut Vec<TraceStep>, name: &str, reason: &str) {
     );
 }
 
+/// Native observation includes filesystem and /proc work. Keep it off the
+/// async runtime and discard all live evidence if it misses this deadline.
+async fn observe_trace_runtime(config_path: PathBuf) -> state::RuntimeObservation {
+    let probe = tokio::task::spawn_blocking(move || state::observe_runtime(&config_path));
+    let mut observation = match tokio::time::timeout(Duration::from_secs(2), probe).await {
+        Ok(Ok(observation)) => observation,
+        result => state::RuntimeObservation {
+            status: if result.is_err() {
+                "observation_timeout"
+            } else {
+                "unavailable"
+            }
+            .into(),
+            age_ms: None,
+            snapshot: None,
+        },
+    };
+    if observation.ready() {
+        // Listener ownership verification can itself take time. Recheck
+        // freshness after the worker completes, not before its /proc scans.
+        let age = observation.snapshot.as_ref().and_then(|snapshot| {
+            state::boot_time_nanos()
+                .ok()?
+                .checked_sub(snapshot.captured_boot_nanos)
+        });
+        observation.age_ms = age.map(|age| age / 1_000_000);
+        if age.is_none_or(|age| age > 5_000_000_000) {
+            observation.status = "stale".into();
+        }
+    }
+    observation
+}
+
+/// Runtime snapshots deliberately omit credentials. Use this invocation's
+/// configuration/environment only after proving that its endpoint still
+/// matches the applied endpoint selected from the live routing generation.
+fn trace_upstream(configured: &AppConfig, applied: &ProxyConfig) -> Result<proxy::UpstreamProxy> {
+    let requested = configured
+        .proxies
+        .iter()
+        .find(|proxy| proxy.id == applied.id)
+        .with_context(|| {
+            format!(
+                "Proxy '{}' is absent from the current configuration; credentials are unavailable",
+                applied.id
+            )
+        })?;
+    let actual = util::parse_proxy_url(&requested.url)
+        .with_context(|| format!("Invalid current endpoint for proxy '{}'", applied.id))?;
+    let expected = util::parse_proxy_url(&applied.url)
+        .with_context(|| format!("Invalid applied endpoint for proxy '{}'", applied.id))?;
+    anyhow::ensure!(
+        actual.host == expected.host && actual.port == expected.port,
+        "Current endpoint for proxy '{}' differs from the daemon's applied endpoint; apply or correct the configuration before tracing",
+        applied.id
+    );
+    proxy::UpstreamProxy::from_config(requested)
+        .with_context(|| format!("Cannot load current credentials for proxy '{}'", applied.id))
+}
+
 async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result<()> {
-    let config = AppConfig::load()?;
+    let config_path = config::config_path()?;
+    let configured = load_config_for_reload(&config_path)?;
     let target = parse_trace_target(target)?;
 
     let mut steps = Vec::new();
@@ -3676,38 +3755,61 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
         }
     };
 
-    // Step 2: Proxy selection
+    // Step 2: Proxy selection. Observe after DNS so a slow lookup cannot
+    // silently age the daemon's failover and health inputs before selection.
     let selection_start = Instant::now();
-    let state = StateStore::load().await?;
+    let observation = observe_trace_runtime(config_path).await;
+    let live = observation
+        .snapshot
+        .as_ref()
+        .filter(|_| observation.ready());
+    let config = live
+        .map(|snapshot| &snapshot.applied.config)
+        .unwrap_or(&configured);
+    let preferred = live
+        .map(|snapshot| snapshot.runtime.effective_proxy.clone())
+        .unwrap_or_else(|| config.active_proxy.clone());
+    let selection = TraceSelectionInfo {
+        source: if live.is_some() {
+            "live_runtime"
+        } else {
+            "configuration"
+        },
+        runtime_status: observation.status.clone(),
+        config_generation: live.map(|snapshot| snapshot.applied.config_generation),
+        routing_generation: live.map(|snapshot| snapshot.applied.routing_generation),
+        effective_proxy: preferred.clone(),
+        credentials_source: "current_configuration_and_environment",
+        // The daemon does not publish round-robin position or weighted
+        // credits. This probe chooses independently from observed candidates.
+        scheduler: "independent_diagnostic",
+    };
+    let state = StateStore::from_live_observation(live);
     let load_balancer = LoadBalancer::new();
-    // trace runs outside the daemon, so there is no live RuntimeState with
-    // health-loop failover history; seed one from config so the configured
-    // active proxy steers Single-strategy selection like daemon startup does.
-    let runtime = RuntimeState::new(config.active_proxy.clone());
-    let selected_proxy = load_balancer
-        .select_proxy(
-            config.settings.load_balance_strategy,
-            &config.proxies,
-            &state,
-            runtime.get_effective_proxy().await.as_deref(),
-        )
-        .await;
+    // Match the daemon's strict Single policy when failover is disabled.
+    let strict_unhealthy = config.settings.load_balance_strategy
+        == config::LoadBalanceStrategy::Single
+        && !config.settings.auto_failover
+        && match preferred.as_deref() {
+            Some(id) => state.get_health_status(id).await == HealthStatus::Unhealthy,
+            None => false,
+        };
+    let selected_proxy = if strict_unhealthy {
+        None
+    } else {
+        load_balancer
+            .select_proxy(
+                config.settings.load_balance_strategy,
+                &config.proxies,
+                &state,
+                preferred.as_deref(),
+            )
+            .await
+    };
     let selection_duration = selection_start.elapsed();
 
     let proxy_id = match selected_proxy {
-        Some(id) => {
-            push_trace_step(
-                &mut steps,
-                "Proxy selection",
-                TraceStatus::Ok,
-                Some(selection_duration),
-                Some(format!(
-                    "Selected {id} (strategy: {:?})",
-                    config.settings.load_balance_strategy
-                )),
-            );
-            id
-        }
+        Some(id) => id,
         None => {
             push_trace_step(
                 &mut steps,
@@ -3747,6 +3849,7 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
                 },
                 resolved_ips,
                 dns_error,
+                selection,
                 proxy: None,
                 steps,
                 total_ms: overall_start.elapsed().as_millis() as u64,
@@ -3755,15 +3858,38 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
         }
     };
 
-    let proxy_cfg = match config.proxies.iter().find(|p| p.id == proxy_id) {
-        Some(proxy) => proxy,
-        None => {
+    let resolved_proxy = config
+        .proxies
+        .iter()
+        .find(|proxy| proxy.id == proxy_id)
+        .with_context(|| format!("Proxy '{proxy_id}' not found in the selected configuration"))
+        .and_then(|applied| {
+            let upstream = trace_upstream(&configured, applied)?;
+            let timeout =
+                util::format_timeout(config.settings.health_check_timeout_ms.min(10_000))?;
+            Ok((upstream, util::redact_proxy_url(&applied.url), timeout))
+        });
+    let (upstream, proxy_url, timeout) = match resolved_proxy {
+        Ok(resolved) => {
+            push_trace_step(
+                &mut steps,
+                "Proxy selection",
+                TraceStatus::Ok,
+                Some(selection_start.elapsed()),
+                Some(format!(
+                    "Selected {proxy_id} (strategy: {:?}; source: {})",
+                    config.settings.load_balance_strategy, selection.source
+                )),
+            );
+            resolved
+        }
+        Err(error) => {
             push_trace_step(
                 &mut steps,
                 "Proxy selection",
                 TraceStatus::Failed,
-                Some(Duration::from_millis(0)),
-                Some(format!("Proxy '{proxy_id}' not found in config")),
+                Some(selection_start.elapsed()),
+                Some(format!("{error:#}")),
             );
             push_trace_skip(
                 &mut steps,
@@ -3796,6 +3922,7 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
                 },
                 resolved_ips,
                 dns_error,
+                selection,
                 proxy: None,
                 steps,
                 total_ms: overall_start.elapsed().as_millis() as u64,
@@ -3804,15 +3931,12 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
         }
     };
 
-    let upstream = proxy::UpstreamProxy::from_config(proxy_cfg)?;
     let proxy_info = TraceProxyInfo {
         id: upstream.id.clone(),
-        url: util::redact_proxy_url(&proxy_cfg.url),
+        url: proxy_url,
         host: upstream.host.clone(),
         port: upstream.port,
     };
-
-    let timeout = util::format_timeout(config.settings.health_check_timeout_ms.min(10_000))?;
 
     // Step 3: Proxy TCP connect
     let connect_start = Instant::now();
@@ -3868,6 +3992,7 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
                 },
                 resolved_ips,
                 dns_error,
+                selection,
                 proxy: Some(proxy_info),
                 steps,
                 total_ms: overall_start.elapsed().as_millis() as u64,
@@ -3908,6 +4033,7 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
                 },
                 resolved_ips,
                 dns_error,
+                selection,
                 proxy: Some(proxy_info),
                 steps,
                 total_ms: overall_start.elapsed().as_millis() as u64,
@@ -3974,6 +4100,7 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
             },
             resolved_ips,
             dns_error,
+            selection,
             proxy: Some(proxy_info),
             steps,
             total_ms: overall_start.elapsed().as_millis() as u64,
@@ -4124,6 +4251,7 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
         },
         resolved_ips,
         dns_error,
+        selection,
         proxy: Some(proxy_info),
         steps,
         total_ms: overall_start.elapsed().as_millis() as u64,
@@ -4162,6 +4290,17 @@ fn output_trace_report(report: &TraceReport, output: &OutputDispatcher) {
     } else {
         println!("Proxy: -");
     }
+    println!(
+        "Selection: {} (runtime: {}; independent diagnostic)",
+        report.selection.source, report.selection.runtime_status
+    );
+    if let (Some(config), Some(routing)) = (
+        report.selection.config_generation,
+        report.selection.routing_generation,
+    ) {
+        println!("Applied generations: config {config}, routing {routing}");
+    }
+    println!("Credentials: current command configuration and environment");
     println!();
 
     let total_steps = report.steps.len();
@@ -6316,6 +6455,50 @@ fn commit_target_outcomes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_credentials_require_the_same_applied_endpoint() -> Result<()> {
+        let mut configured = AppConfig {
+            proxies: vec![ProxyConfig {
+                id: "authenticated".into(),
+                url: "http://trace-user:trace-password@[2001:0db8::1]:8080".into(),
+                auth: ProxyAuth::default(),
+                health_check_url: None,
+                priority: None,
+                weight: 100,
+            }],
+            ..AppConfig::default()
+        };
+        let mut applied = configured.proxies[0].clone();
+        applied.url = "http://[2001:db8::1]:8080".into();
+        let upstream = trace_upstream(&configured, &applied)?;
+        assert_eq!(upstream.host, "2001:db8::1");
+        assert_eq!(upstream.username.as_deref(), Some("trace-user"));
+        assert_eq!(upstream.password.as_deref(), Some("trace-password"));
+
+        configured.proxies[0].url = "http://trace-user:trace-password@[2001:db8::2]:8080".into();
+        let error = trace_upstream(&configured, &applied).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("differs from the daemon's applied endpoint"));
+        assert!(!format!("{error:#}").contains("trace-password"));
+
+        configured.proxies[0].url = applied.url.clone();
+        configured.proxies[0].auth.username = Some("invalid\r\nusername".into());
+        configured.proxies[0].auth.password = Some("trace-password".into());
+        let error = trace_upstream(&configured, &applied).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Cannot load current credentials"));
+        assert!(!format!("{error:#}").contains("trace-password"));
+
+        configured.proxies.clear();
+        let error = trace_upstream(&configured, &applied).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("absent from the current configuration"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn trace_tls_trust_wait_is_bounded_and_releases_its_socket() -> Result<()> {

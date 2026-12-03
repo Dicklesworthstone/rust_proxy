@@ -24,7 +24,11 @@ fn doctor_test_tools(harness: &TestHarness) -> anyhow::Result<std::path::PathBuf
         ("iptables-restore", "iptables-restore v1.8.11 (legacy)"),
         ("ipset", "ipset v7.22"),
     ] {
-        doctor_test_tool(&directory, program, &format!("printf '%s\\n' '{version}'\n"))?;
+        doctor_test_tool(
+            &directory,
+            program,
+            &format!("printf '%s\\n' '{version}'\n"),
+        )?;
     }
     Ok(directory)
 }
@@ -154,7 +158,9 @@ async fn doctor_write_probe_preserves_existing_paths_and_symlink_targets() -> an
             .iter()
             .any(|check| { check["name"] == "State Directory" && check["status"] == "ok" }));
         assert_eq!(std::fs::read(&protected)?, contents);
-        assert!(std::fs::symlink_metadata(&existing)?.file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&existing)?
+            .file_type()
+            .is_symlink());
         assert_eq!(entries()?, before);
     }
     Ok(())

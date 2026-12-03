@@ -838,7 +838,7 @@ pub struct StateStore {
     live: Arc<RwLock<Arc<HashMap<String, LiveProxyStats>>>>,
     persisted: Arc<tokio::sync::Mutex<State>>,
     flush_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<Result<()>>>>>,
-    path: PathBuf,
+    path: Option<PathBuf>,
 }
 
 impl StateStore {
@@ -852,8 +852,42 @@ impl StateStore {
             persisted: Arc::new(tokio::sync::Mutex::new(state.clone())),
             flush_task: Arc::new(tokio::sync::Mutex::new(None)),
             inner: Arc::new(RwLock::new(state)),
-            path,
+            path: Some(path),
         })
+    }
+
+    /// Build routing inputs from one identity-checked live observation. This
+    /// projection has no persistence destination and never restores historical
+    /// health or cumulative ping averages as current routing evidence.
+    pub fn from_live_observation(snapshot: Option<&LiveRuntimeSnapshot>) -> Self {
+        let mut observations = HashMap::new();
+        if let Some(snapshot) = snapshot {
+            for proxy in &snapshot.applied.config.proxies {
+                observations.insert(
+                    proxy.id.clone(),
+                    LiveProxyStats {
+                        stats: snapshot
+                            .proxy_health
+                            .get(&proxy.id)
+                            .cloned()
+                            .unwrap_or_default(),
+                        latency_ewma_ms: snapshot
+                            .routing_latency_ms
+                            .get(&proxy.id)
+                            .copied()
+                            .filter(|latency| latency.is_finite() && *latency >= 0.0),
+                    },
+                );
+            }
+        }
+        Self {
+            traffic: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            live: Arc::new(RwLock::new(Arc::new(observations))),
+            inner: Arc::new(RwLock::new(State::default())),
+            persisted: Arc::new(tokio::sync::Mutex::new(State::default())),
+            flush_task: Arc::new(tokio::sync::Mutex::new(None)),
+            path: None,
+        }
     }
 
     /// Create an in-memory StateStore for testing (no file persistence)
@@ -865,7 +899,7 @@ impl StateStore {
             inner: Arc::new(RwLock::new(State::default())),
             persisted: Arc::new(tokio::sync::Mutex::new(State::default())),
             flush_task: Arc::new(tokio::sync::Mutex::new(None)),
-            path: PathBuf::from("/tmp/test-state.json"),
+            path: Some(PathBuf::from("/tmp/test-state.json")),
         }
     }
 
@@ -1055,6 +1089,10 @@ impl StateStore {
     }
 
     pub async fn flush(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.path.is_some(),
+            "Live observation state has no persistence path"
+        );
         let mut task = self.flush_task.lock().await;
         if let Some(pending) = task.as_mut() {
             // A cancelled caller leaves the owned worker intact. Adopt its
@@ -1071,6 +1109,10 @@ impl StateStore {
     }
 
     async fn flush_snapshot(&self) -> Result<()> {
+        let path = self
+            .path
+            .clone()
+            .context("Live observation state has no persistence path")?;
         // Serialize this store's commits; traffic/health can keep updating inner
         // while filesystem work runs on the blocking pool.
         let mut persisted = self.persisted.lock().await;
@@ -1078,7 +1120,6 @@ impl StateStore {
         self.collect_traffic().await;
         let snapshot = self.inner.read().await.clone();
         let published_snapshot = snapshot.clone();
-        let path = self.path.clone();
         let published = tokio::task::spawn_blocking(move || {
             State::update(&path, |latest| {
                 merge_state_delta(latest, &snapshot, &before)
@@ -2190,7 +2231,7 @@ mod tests {
             inner: Arc::new(RwLock::new(initial.clone())),
             persisted: Arc::new(tokio::sync::Mutex::new(initial)),
             flush_task: Arc::new(tokio::sync::Mutex::new(None)),
-            path,
+            path: Some(path),
         })
     }
 
@@ -2342,6 +2383,171 @@ mod tests {
         let persisted = &reopened.get_all_stats().await["changing"];
         assert_eq!(persisted.ping_samples, 1016);
         assert!((persisted.ping_avg_ms.unwrap() - 18_080.0 / 1016.0).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_observation_projection_preserves_health_and_recent_routing_inputs() -> Result<()>
+    {
+        let work = tempfile::tempdir()?.keep();
+        let source = StateStore::new_for_testing();
+        source
+            .record_health_check("unhealthy", true, Some(1.0), None, 1)
+            .await;
+        source
+            .record_health_check(
+                "unhealthy",
+                false,
+                None,
+                Some("controlled failure".into()),
+                1,
+            )
+            .await;
+        source
+            .record_health_check("degraded", true, Some(2.0), None, 1)
+            .await;
+        source.record_ping("history-only", 0.25).await;
+        let config = crate::config::AppConfig {
+            active_proxy: Some("degraded".into()),
+            proxies: [
+                "unhealthy",
+                "degraded",
+                "history-only",
+                "unknown",
+                "zero",
+                "negative",
+                "nan",
+                "infinite",
+            ]
+            .into_iter()
+            .map(|id| crate::config::ProxyConfig {
+                id: id.into(),
+                url: "http://127.0.0.1:12345".into(),
+                auth: crate::config::ProxyAuth::default(),
+                health_check_url: None,
+                priority: None,
+                weight: 100,
+            })
+            .collect(),
+            ..crate::config::AppConfig::default()
+        };
+        let runtime = RuntimeState::new(config.active_proxy.clone());
+        runtime
+            .record_applied_config(&config, Vec::new(), Vec::new(), 0, false, None)
+            .await;
+        runtime.set_ready(true).await;
+        let mut snapshot = runtime
+            .capture_live_snapshot(
+                ProcessIdentity::current()?,
+                work.join("config.toml"),
+                &source,
+                crate::load_balancer::LoadBalancer::new().get_stats(),
+                true,
+            )
+            .await?;
+        let recent = Utc::now();
+        let unhealthy = snapshot.proxy_health.get_mut("unhealthy").unwrap();
+        unhealthy.ping_avg_ms = Some(0.5);
+        unhealthy.last_healthy = Some(recent - chrono::Duration::seconds(20));
+        let degraded = snapshot.proxy_health.get_mut("degraded").unwrap();
+        degraded.health_status = HealthStatus::Degraded;
+        degraded.ping_avg_ms = Some(9000.0);
+        degraded.last_healthy = Some(recent);
+        // The published estimate, not historical averages or reconstructed
+        // success/failure events, must determine the projected routing input.
+        snapshot.routing_latency_ms.insert("unhealthy".into(), 88.0);
+        snapshot.routing_latency_ms.insert("degraded".into(), 9.0);
+        snapshot.routing_latency_ms.remove("history-only");
+        for (id, latency) in [
+            ("zero", 0.0),
+            ("negative", -1.0),
+            ("nan", f64::NAN),
+            ("infinite", f64::INFINITY),
+        ] {
+            snapshot.routing_latency_ms.insert(id.into(), latency);
+        }
+        // Stale map entries outside the applied proxy set must not affect
+        // eligibility, latency, or UseLast's most-recently-healthy choice.
+        snapshot.proxy_health.insert(
+            "removed".into(),
+            ProxyStats {
+                health_status: HealthStatus::Healthy,
+                last_healthy: Some(recent + chrono::Duration::seconds(20)),
+                ..ProxyStats::default()
+            },
+        );
+        snapshot.routing_latency_ms.insert("removed".into(), 0.01);
+
+        let projected = StateStore::from_live_observation(Some(&snapshot));
+        assert_eq!(
+            projected.get_health_status("unhealthy").await,
+            HealthStatus::Unhealthy
+        );
+        assert_eq!(
+            projected.get_health_status("degraded").await,
+            HealthStatus::Degraded
+        );
+        assert_eq!(
+            projected.get_health_status("unknown").await,
+            HealthStatus::Unknown
+        );
+        assert_eq!(
+            projected.get_health_status("removed").await,
+            HealthStatus::Unknown
+        );
+        assert_eq!(projected.get_latency("unhealthy").await, Some(88.0));
+        assert_eq!(projected.get_latency("degraded").await, Some(9.0));
+        assert_eq!(projected.get_latency("zero").await, Some(0.0));
+        for id in [
+            "history-only",
+            "unknown",
+            "negative",
+            "nan",
+            "infinite",
+            "removed",
+        ] {
+            assert_eq!(projected.get_latency(id).await, None, "{id}");
+        }
+        assert_eq!(
+            projected.get_last_healthy_proxy().await.as_deref(),
+            Some("degraded")
+        );
+        assert!(projected.get_healthy_proxies().await.is_empty());
+        let observations = projected.live.read().await;
+        assert_eq!(observations.len(), config.proxies.len());
+        for id in ["unhealthy", "degraded", "history-only"] {
+            assert_eq!(observations[id].stats, snapshot.proxy_health[id]);
+        }
+        assert_eq!(observations["unknown"].stats, ProxyStats::default());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn absent_live_observation_is_unknown_and_cannot_start_persistence() -> Result<()> {
+        let projected = StateStore::from_live_observation(None);
+        assert!(projected.path.is_none());
+        assert!(projected.live.read().await.is_empty());
+        assert!(projected.get_all_stats().await.is_empty());
+        assert_eq!(
+            projected.get_health_status("previously-healthy").await,
+            HealthStatus::Unknown
+        );
+        assert_eq!(projected.get_latency("previously-healthy").await, None);
+        assert_eq!(projected.get_last_healthy_proxy().await, None);
+
+        // Holding every persistence gate proves refusal happens before any
+        // worker is spawned or lock is awaited; a dummy filename is not safe.
+        let pending = projected.flush_task.lock().await;
+        let persisted = projected.persisted.lock().await;
+        let inner = projected.inner.write().await;
+        let error = tokio::time::timeout(Duration::from_secs(1), projected.flush())
+            .await
+            .context("Live projection waited for a persistence lock")?
+            .unwrap_err();
+        assert!(error.to_string().contains("no persistence path"));
+        assert!(pending.is_none());
+        assert!(persisted.proxies.is_empty());
+        assert!(inner.proxies.is_empty());
         Ok(())
     }
 

@@ -188,8 +188,9 @@ async fn trace_transport_results_control_exit_status_and_preserve_machine_report
                 }
                 let request = String::from_utf8(request)?;
                 assert!(request.starts_with("CONNECT 127.0.0.1:8080 HTTP/1.1\r\n"));
-                assert!(request
-                    .contains("Proxy-Authorization: Basic dHJhY2UtdXNlcjp0cmFjZS1wYXNzd29yZA==\r\n"));
+                assert!(request.contains(
+                    "Proxy-Authorization: Basic dHJhY2UtdXNlcjp0cmFjZS1wYXNzd29yZA==\r\n"
+                ));
                 if let Some(response) = response {
                     socket.write_all(response.as_bytes()).await?;
                 }
@@ -234,7 +235,10 @@ async fn trace_transport_results_control_exit_status_and_preserve_machine_report
             for bytes in [&output.stdout, &output.stderr] {
                 let text = String::from_utf8_lossy(bytes);
                 assert!(!text.contains("trace-password"), "{text}");
-                assert!(!text.contains("dHJhY2UtdXNlcjp0cmFjZS1wYXNzd29yZA=="), "{text}");
+                assert!(
+                    !text.contains("dHJhY2UtdXNlcjp0cmFjZS1wYXNzd29yZA=="),
+                    "{text}"
+                );
             }
         }
     }

@@ -559,6 +559,23 @@ exit code 1 after printing the complete report. JSON and TOON include a
 A failed local IPv4 lookup remains a failed diagnostic phase even if an upstream
 proxy can resolve the destination independently.
 
+When an identity-verified, fresh daemon snapshot is available, selection uses
+its applied proxy configuration, effective failover preference, live health,
+and recent routing latency. Otherwise it probes the current configuration with
+unknown health; persisted historical statistics do not determine eligibility.
+The report's `selection` object identifies the source, runtime status, applied
+configuration/routing generations, and effective preference. Runtime observation
+has a two-second deadline and falls back explicitly if unavailable or stale.
+
+Credentials come from the current command's configuration and environment,
+because public runtime snapshots omit secrets. The selected proxy ID and
+canonical host/port must still match the daemon's applied endpoint; a removed
+or changed endpoint fails selection before any proxy connection. Credentials
+may differ from a daemon started with another environment or before a credential
+rotation. Round-robin and weighted probes make an independent diagnostic choice
+from observed eligible proxies; they do not predict the daemon's next scheduler
+turn or alter its scheduling state.
+
 TCP connection, CONNECT writes and responses, and TLS negotiation each use the
 configured health-check timeout, capped at ten seconds. TLS trust loading shares
 the asynchronous health-check loader, so stalled certificate I/O cannot bypass
