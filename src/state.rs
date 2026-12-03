@@ -1717,7 +1717,7 @@ impl FirewallReceipt {
             Self::load(path)?.is_none(),
             "Unrecovered firewall ownership record exists"
         );
-        crate::util::atomic_write(path, &serde_json::to_vec_pretty(self)?)
+        crate::util::atomic_create_durable(path, &serde_json::to_vec_pretty(self)?)
     }
 
     /// Preserve the exact set-creation acknowledgement across a crash. Publish
@@ -1745,7 +1745,10 @@ impl FirewallReceipt {
         );
         let mut next = self.clone();
         next.acquisition = Some(acquisition);
-        crate::util::atomic_write(path, &serde_json::to_vec_pretty(&next)?)?;
+        // A failed directory sync can leave `next` visible on disk. Keep our
+        // acknowledged checkpoint unchanged and abort acquisition; recovery
+        // must inspect the retained record instead of retrying a stale write.
+        crate::util::atomic_write_durable(path, &serde_json::to_vec_pretty(&next)?)?;
         *self = next;
         Ok(())
     }
@@ -3580,6 +3583,177 @@ mod tests {
         assert_eq!(fs::read(&receipt_path)?, original);
         receipt.remove(&receipt_path, &ownership)?;
         assert!(FirewallReceipt::load(&receipt_path)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn firewall_receipt_sync_failures_preserve_visible_ownership_evidence() -> Result<()> {
+        use crate::util::{with_publication_sync_hook, PublicationSyncPoint};
+        use std::os::unix::fs::MetadataExt;
+
+        for failed_point in [PublicationSyncPoint::File, PublicationSyncPoint::Directory] {
+            let work = tempfile::tempdir()?.keep();
+            let config_path = work.join("config.toml");
+            let receipt_path = work.join("firewall.json");
+            fs::write(&config_path, "targets = []")?;
+            let ownership = DaemonOwnership::acquire(&work.join("daemon.lock"))?;
+            let receipt = FirewallReceipt::new(&config_path, &crate::config::Settings::default())?;
+            let target = receipt_path.clone();
+            let error = with_publication_sync_hook(
+                move |path, point| {
+                    if path == target.as_path() && point == failed_point {
+                        Err(std::io::Error::from_raw_os_error(libc::EIO))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || receipt.publish(&receipt_path, &ownership),
+            )
+            .unwrap_err();
+
+            if failed_point == PublicationSyncPoint::File {
+                assert!(FirewallReceipt::load(&receipt_path)?.is_none());
+                assert_eq!(fs::read_dir(&work)?.count(), 2);
+                // Before commit, retrying creates the first receipt normally.
+                receipt.publish(&receipt_path, &ownership)?;
+            } else {
+                assert!(format!("{error:#}").contains("committed but directory durability"));
+                assert_eq!(FirewallReceipt::load(&receipt_path)?, Some(receipt.clone()));
+                let committed = fs::read(&receipt_path)?;
+                assert!(receipt.publish(&receipt_path, &ownership).is_err());
+                let mut foreign = receipt.clone();
+                foreign.identity.start_ticks += 1;
+                assert!(foreign.remove(&receipt_path, &ownership).is_err());
+                assert_eq!(fs::read(&receipt_path)?, committed);
+            }
+            let metadata = fs::metadata(&receipt_path)?;
+            // SAFETY: this reads the test process's effective credentials.
+            assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+            assert_eq!(metadata.mode() & 0o777, 0o600);
+            assert_eq!(metadata.nlink(), 1, "ownership staging link was retained");
+            assert_eq!(fs::read_dir(&work)?.count(), 3);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn firewall_checkpoint_sync_failure_does_not_acknowledge_or_overwrite_a_new_generation(
+    ) -> Result<()> {
+        use crate::iptables::RoutingAcquisition::{BothSets, PrimarySet, Reserved};
+        use crate::util::{with_publication_sync_hook, PublicationSyncPoint};
+        use std::os::unix::fs::MetadataExt;
+
+        for failed_point in [PublicationSyncPoint::File, PublicationSyncPoint::Directory] {
+            let work = tempfile::tempdir()?.keep();
+            let config_path = work.join("config.toml");
+            let receipt_path = work.join("firewall.json");
+            fs::write(&config_path, "targets = []")?;
+            let ownership = DaemonOwnership::acquire(&work.join("daemon.lock"))?;
+            let mut receipt =
+                FirewallReceipt::new(&config_path, &crate::config::Settings::default())?;
+            receipt.publish(&receipt_path, &ownership)?;
+            let original = fs::read(&receipt_path)?;
+            let original_metadata = fs::metadata(&receipt_path)?;
+            let original_identity = receipt.identity.clone();
+            let target = receipt_path.clone();
+            let error = with_publication_sync_hook(
+                move |path, point| {
+                    if path == target.as_path() && point == failed_point {
+                        Err(std::io::Error::from_raw_os_error(libc::EIO))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || receipt.record_acquisition(&receipt_path, PrimarySet, &ownership),
+            )
+            .unwrap_err();
+            assert_eq!(receipt.acquisition, Some(Reserved));
+            assert_eq!(receipt.identity, original_identity);
+
+            if failed_point == PublicationSyncPoint::File {
+                assert_eq!(fs::read(&receipt_path)?, original);
+                assert_eq!(FirewallReceipt::load(&receipt_path)?, Some(receipt.clone()));
+                receipt.record_acquisition(&receipt_path, PrimarySet, &ownership)?;
+            } else {
+                assert!(format!("{error:#}").contains("committed but directory durability"));
+                let committed = fs::read(&receipt_path)?;
+                let mut recorded = FirewallReceipt::load(&receipt_path)?.unwrap();
+                assert_eq!(recorded.acquisition, Some(PrimarySet));
+                assert_eq!(recorded.identity, original_identity);
+                assert!(receipt
+                    .record_acquisition(&receipt_path, BothSets, &ownership)
+                    .is_err());
+                assert!(receipt.remove(&receipt_path, &ownership).is_err());
+                assert_eq!(fs::read(&receipt_path)?, committed);
+                // An explicit reread reconciles the visible checkpoint. The
+                // stale in-memory owner could not silently replace it above.
+                recorded.record_acquisition(&receipt_path, BothSets, &ownership)?;
+            }
+            let metadata = fs::metadata(&receipt_path)?;
+            assert_eq!(
+                (metadata.uid(), metadata.gid(), metadata.mode()),
+                (
+                    original_metadata.uid(),
+                    original_metadata.gid(),
+                    original_metadata.mode()
+                )
+            );
+            assert_eq!(metadata.nlink(), 1);
+            assert_eq!(fs::read_dir(&work)?.count(), 3);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn firewall_receipt_creation_preserves_a_record_raced_after_admission() -> Result<()> {
+        use crate::util::{with_publication_sync_hook, PublicationSyncPoint};
+        use std::io::Write;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let work = tempfile::tempdir()?.keep();
+        let config_path = work.join("config.toml");
+        let receipt_path = work.join("firewall.json");
+        fs::write(&config_path, "targets = []")?;
+        let ownership = DaemonOwnership::acquire(&work.join("daemon.lock"))?;
+        let receipt = FirewallReceipt::new(&config_path, &crate::config::Settings::default())?;
+        let mut foreign = receipt.clone();
+        foreign.identity.start_ticks += 1;
+        foreign.ipset_name = "foreign_routes".into();
+        let foreign_bytes = serde_json::to_vec_pretty(&foreign)?;
+        let injected = foreign_bytes.clone();
+        let target = receipt_path.clone();
+        let error = with_publication_sync_hook(
+            move |path, point| {
+                if path == target.as_path() && point == PublicationSyncPoint::File {
+                    // The initial receipt admission and metadata probe already
+                    // found no file. Claim its name before the actual commit.
+                    let mut file = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(path)?;
+                    file.write_all(&injected)?;
+                    file.sync_all()?;
+                }
+                Ok(())
+            },
+            || receipt.publish(&receipt_path, &ownership),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(FirewallReceipt::load(&receipt_path)?, Some(foreign));
+        assert!(receipt.publish(&receipt_path, &ownership).is_err());
+        assert!(receipt.remove(&receipt_path, &ownership).is_err());
+        assert_eq!(fs::read(&receipt_path)?, foreign_bytes);
+        let metadata = fs::metadata(&receipt_path)?;
+        // SAFETY: this reads the test process's effective credentials.
+        assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        assert_eq!(metadata.nlink(), 1);
+        assert_eq!(fs::read_dir(&work)?.count(), 3);
         Ok(())
     }
 

@@ -808,25 +808,128 @@ pub(crate) fn unique_sibling(path: &Path, kind: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Publish a file protected by a separate process-lifetime ownership lock.
-/// Persistence transactions use PersistenceLock::write to retain their target.
-pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
-    atomic_write_resolved(&publication_path(path)?, content)
+/// Create private ownership evidence without replacing a raced publication.
+/// Success requires both file data and the committed directory entry to sync.
+/// An error after linking may leave the complete receipt visible; callers must
+/// stop acquisition and retain that evidence for recovery.
+pub(crate) fn atomic_create_durable(path: &Path, content: &[u8]) -> Result<()> {
+    atomic_publish(path, content, PublicationMode::CreateDurable)
+}
+
+/// Replace an already validated private receipt under the lifetime owner lock.
+/// Unlike ordinary delta persistence, an unconfirmed directory sync is fatal.
+/// The final path is literal: ownership records never follow file symlinks.
+pub(crate) fn atomic_write_durable(path: &Path, content: &[u8]) -> Result<()> {
+    atomic_publish(path, content, PublicationMode::ReplaceDurable)
 }
 
 /// Rename is the commit point; an error before it leaves the old file intact.
 /// The caller has already resolved and locked the publication target.
 pub(crate) fn atomic_write_resolved(path: &Path, content: &[u8]) -> Result<()> {
+    atomic_publish(path, content, PublicationMode::Replace)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublicationMode {
+    Replace,
+    CreateDurable,
+    ReplaceDurable,
+}
+
+struct StagedOwnershipPublication(PathBuf);
+
+impl Drop for StagedOwnershipPublication {
+    fn drop(&mut self) {
+        // Only this attempt's create_new staging name is disposable. Never
+        // remove a visible ownership record after an ambiguous commit.
+        if let Err(error) = std::fs::remove_file(&self.0) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(path = %self.0.display(), %error, "Could not remove ownership staging file");
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PublicationSyncPoint {
+    File,
+    Directory,
+}
+
+#[cfg(test)]
+type PublicationSyncHook = Box<dyn FnMut(&Path, PublicationSyncPoint) -> std::io::Result<()>>;
+
+#[cfg(test)]
+thread_local! {
+    static PUBLICATION_SYNC_HOOK: std::cell::RefCell<Option<PublicationSyncHook>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Interpose only a durability barrier, keeping real staging, publication and
+/// reads in the test. Thread-local scope and Drop restore nested hooks on panic.
+#[cfg(test)]
+pub(crate) fn with_publication_sync_hook<T>(
+    hook: impl FnMut(&Path, PublicationSyncPoint) -> std::io::Result<()> + 'static,
+    operation: impl FnOnce() -> T,
+) -> T {
+    struct RestoreHook(Option<PublicationSyncHook>);
+    impl Drop for RestoreHook {
+        fn drop(&mut self) {
+            PUBLICATION_SYNC_HOOK.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let previous = PUBLICATION_SYNC_HOOK.with(|slot| slot.replace(Some(Box::new(hook))));
+    let _restore = RestoreHook(previous);
+    operation()
+}
+
+fn sync_publication(
+    file: &std::fs::File,
+    _path: &Path,
+    _point: PublicationSyncPoint,
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    PUBLICATION_SYNC_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(_path, _point)?;
+        }
+        Ok::<_, std::io::Error>(())
+    })?;
+    file.sync_all()
+}
+
+fn atomic_publish(path: &Path, content: &[u8], mode: PublicationMode) -> Result<()> {
     use std::io::Write;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let durable = mode != PublicationMode::Replace;
     let parent = nonempty_parent(path);
     std::fs::create_dir_all(parent)?;
-    let previous = match std::fs::metadata(path) {
+    let metadata = if durable {
+        std::fs::symlink_metadata(path)
+    } else {
+        std::fs::metadata(path)
+    };
+    let previous = match metadata {
         Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).context("Failed inspecting previous persisted file"),
     };
+    if mode == PublicationMode::CreateDurable && previous.is_some() {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)).context(
+            "Ownership publication already exists; refusing to replace recovery evidence",
+        );
+    }
+    if mode == PublicationMode::ReplaceDurable {
+        let previous = previous
+            .as_ref()
+            .context("Ownership publication disappeared before its checkpoint")?;
+        // SAFETY: geteuid only reads this process's credentials.
+        let owner = unsafe { libc::geteuid() };
+        anyhow::ensure!(
+            previous.is_file() && previous.uid() == owner && previous.mode() & 0o022 == 0,
+            "Ownership publication must remain a private regular file owned by the daemon user"
+        );
+    }
     let mut staging = None;
     for _ in 0..128 {
         let temp = unique_sibling(path, "tmp");
@@ -845,6 +948,7 @@ pub(crate) fn atomic_write_resolved(path: &Path, content: &[u8]) -> Result<()> {
         }
     }
     let (temp, mut file) = staging.context("No unused persistence staging filename available")?;
+    let _staging_cleanup = durable.then(|| StagedOwnershipPublication(temp.clone()));
     // Populate and chmod while the staging file still belongs to this process.
     // A root daemon may subsequently transfer it back to an ordinary operator;
     // chmod after that transfer would require CAP_FOWNER in the service sandbox.
@@ -857,7 +961,7 @@ pub(crate) fn atomic_write_resolved(path: &Path, content: &[u8]) -> Result<()> {
     // inherits its containing directory's owner. Ordinary writers retain their
     // own ownership, with the previous file's access mode kept when present.
     // SAFETY: geteuid only reads the process's kernel credential state.
-    if unsafe { libc::geteuid() } == 0 {
+    if unsafe { libc::geteuid() } == 0 && mode != PublicationMode::CreateDurable {
         let owner = match &previous {
             Some(metadata) => metadata.clone(),
             None => std::fs::metadata(parent)?,
@@ -876,12 +980,30 @@ pub(crate) fn atomic_write_resolved(path: &Path, content: &[u8]) -> Result<()> {
             }
         }
     }
-    file.sync_all()
+    sync_publication(&file, path, PublicationSyncPoint::File)
         .context("Failed syncing staged persistence data")?;
-    std::fs::rename(&temp, path).context("Failed committing persistence publication")?;
-    // Returning an error after the rename would make a delta writer apply its
-    // already committed counters twice on retry. Report durability separately.
-    if let Err(error) = std::fs::File::open(parent).and_then(|directory| directory.sync_all()) {
+    if mode == PublicationMode::CreateDurable {
+        // Unlike rename, link refuses any name claimed after the initial
+        // inspection, including a symlink. The complete inode was synced above.
+        std::fs::hard_link(&temp, path)
+            .context("Failed exclusively committing ownership publication")?;
+        std::fs::remove_file(&temp).context(
+            "Ownership publication committed but staging cleanup failed; durability is unconfirmed",
+        )?;
+    } else {
+        std::fs::rename(&temp, path).context("Failed committing persistence publication")?;
+    }
+    // Delta writers must not apply already committed counters twice on retry.
+    // Ownership writers instead require confirmed durability before the next
+    // kernel mutation and retain the visible receipt on any sync error.
+    let directory_sync = std::fs::File::open(parent)
+        .and_then(|directory| sync_publication(&directory, path, PublicationSyncPoint::Directory));
+    if let Err(error) = directory_sync {
+        if durable {
+            return Err(error).context(
+                "Ownership publication committed but directory durability is unconfirmed; retain the receipt and stop acquisition",
+            );
+        }
         tracing::warn!(path = %path.display(), %error, "Persistence committed but directory durability sync failed");
     }
     Ok(())
@@ -1538,6 +1660,76 @@ mod tests {
         // than requiring every caller to pre-create a writable file.
         assert_eq!(metadata.uid(), directory.path().metadata()?.uid());
         assert_eq!(std::fs::read(path)?, b"private persisted state");
+        Ok(())
+    }
+
+    #[test]
+    fn durable_publication_refuses_a_symlink_created_after_inspection() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let work = tempfile::tempdir()?.keep();
+        let path = work.join("ownership.json");
+        let foreign = work.join("foreign.json");
+        std::fs::write(&foreign, b"foreign recovery evidence")?;
+        let target = foreign.clone();
+        let error = with_publication_sync_hook(
+            move |path, point| {
+                if point == PublicationSyncPoint::File {
+                    symlink(&target, path)?;
+                }
+                Ok(())
+            },
+            || atomic_create_durable(&path, b"new ownership"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert!(path.symlink_metadata()?.file_type().is_symlink());
+        assert!(atomic_write_durable(&path, b"replacement ownership").is_err());
+        assert_eq!(std::fs::read(&foreign)?, b"foreign recovery evidence");
+        assert_eq!(std::fs::read_dir(&work)?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn delta_publication_keeps_its_committed_result_after_directory_sync_failure() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let path = work.join("state.json");
+        std::fs::write(&path, b"previous counters")?;
+        let result = with_publication_sync_hook(
+            |_, point| {
+                if point == PublicationSyncPoint::Directory {
+                    Err(std::io::Error::from_raw_os_error(libc::EIO))
+                } else {
+                    Ok(())
+                }
+            },
+            || atomic_write_resolved(&path, b"already committed counters"),
+        );
+        result?;
+        assert_eq!(std::fs::read(&path)?, b"already committed counters");
+        assert_eq!(std::fs::read_dir(&work)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn ownership_staging_and_sync_hook_are_released_during_unwind() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let path = work.join("ownership.json");
+        let unwind = std::panic::catch_unwind(|| {
+            with_publication_sync_hook(
+                |_, _| panic!("controlled interruption before ownership publication"),
+                || atomic_create_durable(&path, b"interrupted ownership"),
+            )
+        });
+        assert!(unwind.is_err());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(&work)?.count(), 0);
+        atomic_create_durable(&path, b"subsequent ownership")?;
+        assert_eq!(std::fs::read(&path)?, b"subsequent ownership");
+        assert_eq!(std::fs::read_dir(&work)?.count(), 1);
         Ok(())
     }
 
