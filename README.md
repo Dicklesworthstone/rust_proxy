@@ -434,6 +434,9 @@ package to create the chain exclusively without adopting a competing chain.
 inconsistent backends stop startup before recording a new acquisition.
 Startup also rejects dormant or unsupported native NAT table flags before
 claiming ownership, preserving the existing table's state.
+Reload, rollback, and cleanup recheck the backend pair before firewall mutations.
+A mismatch prevents cleanup from flushing a same-name chain in the other
+backend and retains the receipt for a retry with matching tools.
 
 Startup also checkpoints each successful, exclusive set creation in this record.
 If startup stops before publishing the final chain marker, recovery can remove

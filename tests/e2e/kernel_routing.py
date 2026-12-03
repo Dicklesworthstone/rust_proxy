@@ -410,6 +410,58 @@ def qualify_dormant_table(binary, env, config, baseline):
           flush=True)
 
 
+def qualify_mismatched_cleanup(binary, env):
+    if "(nf_tables)" not in run("iptables", "--version"):
+        print("UNAVAILABLE mismatched cleanup: requires the native nf_tables primary backend",
+              flush=True)
+        return
+    legacy = shutil.which("iptables-legacy")
+    legacy_restore = shutil.which("iptables-legacy-restore")
+    if not legacy or not legacy_restore:
+        print("UNAVAILABLE mismatched cleanup: missing legacy firewall tools", flush=True)
+        return
+    if any("(legacy)" not in run(tool, "--version") for tool in (legacy, legacy_restore)):
+        print("UNAVAILABLE mismatched cleanup: legacy aliases do not select the legacy backend",
+              flush=True)
+        return
+    probe = subprocess.run([legacy, "-t", "nat", "-S"], text=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8)
+    if probe.returncode:
+        print(f"UNAVAILABLE mismatched cleanup: legacy NAT inspection failed: {probe.stderr}",
+              flush=True)
+        return
+    chain = FIRST[0]
+    require(f"-N {chain}" not in probe.stdout.splitlines(),
+            "mismatched-backend fixture found an existing legacy chain")
+    native_before = firewall()
+    receipt_before, pid_before = RECEIPT.read_bytes(), PID_FILE.read_bytes()
+    run("iptables", "-t", "nat", "-C", "OUTPUT", "-j", chain)
+    run(legacy, "-t", "nat", "-N", chain)
+    run(legacy, "-t", "nat", "-A", chain, "-m", "comment",
+        "--comment", "rp-backend-mismatch-foreign", "-j", "RETURN")
+    legacy_foreign = run(legacy, "-t", "nat", "-S")
+    commands = WORK / "mismatched-restore-tools"
+    commands.mkdir(mode=0o700)
+    (commands / "iptables-restore").symlink_to(legacy_restore)
+    mismatched_env = dict(env, PATH=str(commands) + os.pathsep + env.get("PATH", ""))
+    result = rejected_command(binary, mismatched_env, "cleanup-stale", "mismatched-backend cleanup")
+    require("iptables and iptables-restore use different backends" in result.stdout,
+            f"cleanup did not identify the backend mismatch: {result.stdout}")
+    require(firewall() == native_before and run(legacy, "-t", "nat", "-S") == legacy_foreign
+            and RECEIPT.read_bytes() == receipt_before and PID_FILE.read_bytes() == pid_before,
+            "mismatched cleanup changed a backend, ipset, live OUTPUT jump, receipt or PID")
+
+    # This foreign chain belongs to the fixture. Leave the crashed daemon's
+    # native objects and ownership evidence intact for the ordinary restart.
+    run(legacy, "-t", "nat", "-D", chain, "-m", "comment",
+        "--comment", "rp-backend-mismatch-foreign", "-j", "RETURN")
+    run(legacy, "-t", "nat", "-X", chain)
+    require(run(legacy, "-t", "nat", "-S") == probe.stdout,
+            "mismatched-backend fixture changed unrelated legacy state")
+    print("PASS mismatched cleanup preserved both firewall backends, ipsets and ownership evidence",
+          flush=True)
+
+
 def isolated(binary, namespace_fds):
     # Verify separation from the launching process using inherited namespace
     # descriptors, before mount, address, firewall or daemon operations.
@@ -464,7 +516,8 @@ def isolated(binary, namespace_fds):
             write_config(config, FIRST)
             qualify_daemon(binary, env, log, FIRST, baseline, signal.SIGKILL,
                            verify_target_withdrawal=True)
-            # No cleanup-stale invocation: the replacement must recover its
+            qualify_mismatched_cleanup(binary, env)
+            # No successful cleanup-stale invocation: the replacement must recover its
             # predecessor using the old receipt even though every name changed.
             write_config(config, RESTART)
             qualify_daemon(binary, env, log, RESTART, baseline, signal.SIGTERM)

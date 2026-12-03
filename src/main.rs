@@ -6307,6 +6307,9 @@ mod tests {
     }
 
     fn capture_route_commands(program: &str, args: &[&str], stdin: Option<&str>) -> Result<String> {
+        if matches!(program, "iptables" | "iptables-restore") && args == ["--version"] {
+            return Ok(format!("{program} v1.8.11 (legacy)"));
+        }
         if program == "iptables" && args == ["-t", "nat", "-S", "RUST_PROXY"] {
             return Ok("-N RUST_PROXY\n-A RUST_PROXY -m comment --comment \"rust_proxy:v1:controlled_routes\" -d 127.0.0.0/8 -j RETURN\n".into());
         }
@@ -6400,6 +6403,9 @@ mod tests {
     }
 
     fn routing_backend(program: &str, args: &[&str], stdin: Option<&str>) -> Result<String> {
+        if matches!(program, "iptables" | "iptables-restore") && args == ["--version"] {
+            return Ok(format!("{program} v1.8.11 (legacy)"));
+        }
         ROUTING_BACKEND.with(|backend| {
             let mut backend = backend.borrow_mut();
             match (program, args[0]) {
@@ -6821,10 +6827,12 @@ mod tests {
                 }
                 RoutingPause::AfterNat => {
                     program == "iptables-restore"
+                        && args == ["--noflush", "--wait", "2"]
                         && ROUTING_BACKEND.with(|backend| backend.borrow().chains.is_empty())
                 }
                 RoutingPause::Rollback => {
                     program == "iptables-restore"
+                        && args == ["--noflush", "--wait", "2"]
                         && ROUTING_BACKEND.with(|backend| backend.borrow().chains.len() == 1)
                 }
                 RoutingPause::FinalReadback => {
@@ -9060,6 +9068,9 @@ mod tests {
                 args.iter().map(|value| (*value).into()).collect(),
             ));
         });
+        if matches!(program, "iptables" | "iptables-restore") && args == ["--version"] {
+            return Ok(format!("{program} v1.8.11 (legacy)"));
+        }
         if args.contains(&"-D") {
             bail!("controlled OUTPUT removal failure");
         }
@@ -9085,6 +9096,9 @@ mod tests {
             ));
         });
         match (program, args) {
+            ("iptables" | "iptables-restore", ["--version"]) => {
+                Ok(format!("{program} v1.8.11 (legacy)"))
+            }
             ("iptables", ["-t", "nat", "-S", "RUST_PROXY"]) => {
                 Ok("-N RUST_PROXY\n-A RUST_PROXY -d 192.0.2.1/32 -j RETURN\n".into())
             }
@@ -9101,6 +9115,8 @@ mod tests {
                 commands.iter().all(|(program, args)| {
                     (program == "iptables" && args == &["-t", "nat", "-S", "RUST_PROXY"])
                         || (program == "ipset" && args.first().is_some_and(|arg| arg == "list"))
+                        || (matches!(program.as_str(), "iptables" | "iptables-restore")
+                            && args == &["--version"])
                 }),
                 "foreign objects were mutated: {commands:?}"
             );
@@ -9528,6 +9544,9 @@ mod tests {
             ));
         });
         match (program, args) {
+            ("iptables" | "iptables-restore", ["--version"]) => {
+                Ok(format!("{program} v1.8.11 (legacy)"))
+            }
             ("iptables", ["-t", "nat", "-S", chain]) => Ok(format!(
                 "-N {chain}\n-A {chain} -m comment --comment rust_proxy:v1:recorded_targets -d 127.0.0.0/8 -j RETURN\n"
             )),

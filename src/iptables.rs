@@ -510,6 +510,23 @@ fn parse_firewall_backend(program: &str, version: &str) -> Result<FirewallBacken
     }
 }
 
+/// Ownership reads and restore writes must address the same kernel firewall.
+/// Keep this check scoped to each mutation; alternatives can change while a
+/// daemon is running, so an acquisition-time check cannot authorize cleanup or
+/// a later reload through a different backend.
+fn require_matching_backends() -> Result<FirewallBackend> {
+    let backend = parse_firewall_backend("iptables", &run("iptables", &["--version"])?)?;
+    let restore_backend = parse_firewall_backend(
+        "iptables-restore",
+        &run("iptables-restore", &["--version"])?,
+    )?;
+    anyhow::ensure!(
+        backend == restore_backend,
+        "iptables and iptables-restore use different backends; configure matching legacy or nf_tables alternatives before changing routing"
+    );
+    Ok(backend)
+}
+
 fn require_active_nft_table(table: &serde_json::Value) -> Result<()> {
     let Some(flags) = table.get("flags") else {
         return Ok(());
@@ -550,15 +567,7 @@ impl ChainAcquisition {
     /// a generation conflict, then append to a chain another writer created.
     /// Native nft `create` retains the kernel's exclusive-create requirement.
     fn preflight() -> Result<Self> {
-        let backend = parse_firewall_backend("iptables", &run("iptables", &["--version"])?)?;
-        let restore_backend = parse_firewall_backend(
-            "iptables-restore",
-            &run("iptables-restore", &["--version"])?,
-        )?;
-        anyhow::ensure!(
-            backend == restore_backend,
-            "iptables and iptables-restore use different backends; configure matching legacy or nf_tables alternatives before starting"
-        );
+        let backend = require_matching_backends()?;
         if backend == FirewallBackend::Legacy {
             return Ok(Self::Legacy);
         }
@@ -596,6 +605,14 @@ impl ChainAcquisition {
     }
 
     fn create(self, chain_name: &str, ipset_name: &str) -> Result<()> {
+        let expected_backend = match self {
+            Self::Legacy => FirewallBackend::Legacy,
+            Self::NfTables { .. } => FirewallBackend::NfTables,
+        };
+        anyhow::ensure!(
+            require_matching_backends()? == expected_backend,
+            "Firewall backend changed after routing acquisition preflight; preserving recovery evidence without creating resources"
+        );
         let marker = acquisition_marker(ipset_name);
         match self {
             Self::Legacy => {
@@ -825,6 +842,7 @@ pub fn prepare_owned_routing(
             primary.is_some() && temporary.is_some(),
             "Owned routing set '{ipset_name}' or '{temporary_name}' is missing. Run `rust_proxy cleanup-stale` to finish interrupted teardown before restarting; refusing to acquire a new set under an existing ownership marker"
         );
+        require_matching_backends()?;
         record_acquisition(RoutingAcquisition::Reserved)?;
         record_acquisition(RoutingAcquisition::BothSets)?;
         return Ok(());
@@ -882,6 +900,7 @@ pub fn prepare_owned_routing(
         "*nat\n-F {chain_name}\n{}\nCOMMIT\n",
         ownership_rule(chain_name, ipset_name)
     );
+    require_matching_backends()?;
     if let Err(error) = run_with_stdin("iptables-restore", &["--noflush", "--wait", "2"], &payload)
     {
         // Both sets were successfully acquired by this call. An ambiguous
@@ -902,6 +921,7 @@ fn rollback_acquired_routing(
     ipset_name: &str,
     acquired_sets: &[&str],
 ) -> Result<()> {
+    require_matching_backends()?;
     let mut errors = Vec::new();
     for name in acquired_sets {
         if let Err(error) = run("ipset", &["destroy", name]) {
@@ -936,6 +956,7 @@ fn delete_chain_transaction(chain_name: &str) -> Result<()> {
     // A transaction keeps the marker intact if an unexpected reference makes
     // deletion fail. A separate -F followed by a failed -X would lose it.
     let payload = format!("*nat\n-F {chain_name}\n-X {chain_name}\nCOMMIT\n");
+    require_matching_backends()?;
     run_with_stdin("iptables-restore", &["--noflush", "--wait", "2"], &payload)?;
     Ok(())
 }
@@ -976,6 +997,9 @@ pub fn sync_ipset(chain_name: &str, ipset_name: &str, ips: &HashSet<String>) -> 
 
     // A single `ipset restore` batch replaces the previous one-process-per-
     // entry population while preserving atomic live-set publication.
+    // A reload may replace both membership and NAT rules. Refuse a mismatched
+    // restore backend before changing the first part of that generation.
+    require_matching_backends()?;
     run_with_stdin(
         "ipset",
         &["restore"],
@@ -1171,6 +1195,7 @@ fn restore_chain(
         payload.push_str(&format!("-I OUTPUT 1 -j {chain_name}\n"));
     }
     payload.push_str("COMMIT\n");
+    require_matching_backends()?;
     run_with_stdin("iptables-restore", &["--noflush", "--wait", "2"], &payload)?;
     Ok(())
 }
@@ -1268,6 +1293,10 @@ pub fn clear_recorded_rules(
     let Some(removal) = inspect_rule_removal(chain_name, ipset_name, acquisition)? else {
         return Ok(());
     };
+    // Fail before removing OUTPUT jumps or sets, not only before the first
+    // restore: a mismatched helper must leave both firewalls and the receipt
+    // available for a matching-backend retry.
+    require_matching_backends()?;
     let temporary_name = format!("{ipset_name}_tmp");
     if removal.acquiring {
         let mut errors = Vec::new();
@@ -1302,6 +1331,7 @@ pub fn clear_recorded_rules(
         "*nat\n-F {chain_name}\n{}\nCOMMIT\n",
         ownership_rule(chain_name, ipset_name)
     );
+    require_matching_backends()?;
     if let Err(error) = run_with_stdin("iptables-restore", &["--noflush", "--wait", "2"], &payload)
     {
         errors.push(format!("Failed detaching owned routing sets: {error:#}"));
@@ -1609,6 +1639,9 @@ mod tests {
     ) -> Result<String> {
         // Ownership reads are synchronous controls, leaving the two delayed
         // real helpers to exercise the aggregate mutation budget below.
+        if matches!(program, "iptables" | "iptables-restore") && args == ["--version"] {
+            return Ok(format!("{program} v1.8.11 (legacy)"));
+        }
         if program == "iptables" && args == ["-t", "nat", "-S", "deadline_chain"] {
             return Ok(ownership_rule("deadline_chain", "deadline_set"));
         }
@@ -2598,6 +2631,9 @@ wait
                 stdin_payload.map(str::to_string),
             ));
         });
+        if matches!(program, "iptables" | "iptables-restore") && args == ["--version"] {
+            return Ok(format!("{program} v1.8.11 (legacy)"));
+        }
         if program == "iptables" && args.contains(&"-D") {
             return Err(CommandFailure {
                 program: program.to_string(),
@@ -2668,8 +2704,8 @@ wait
         let calls = calls();
         assert_eq!(
             calls.len(),
-            4,
-            "expected ownership and set probes plus ONE `ipset restore` batch carrying all adds"
+            6,
+            "expected ownership, set and backend probes plus ONE `ipset restore` batch carrying all adds"
         );
         assert_eq!(calls[0].0, "iptables");
         assert_eq!(calls[0].1, vec!["-t", "nat", "-S", "SYNC_CHAIN"]);
@@ -2678,9 +2714,13 @@ wait
         assert_eq!(calls[1].1, vec!["list", "t"]);
         assert_eq!(calls[2].1, vec!["list", "t_tmp"]);
 
-        assert_eq!(calls[3].0, "ipset");
-        assert_eq!(calls[3].1, vec!["restore"]);
-        let stdin: &str = calls[3]
+        assert_eq!(calls[3].0, "iptables");
+        assert_eq!(calls[3].1, ["--version"]);
+        assert_eq!(calls[4].0, "iptables-restore");
+        assert_eq!(calls[4].1, ["--version"]);
+        assert_eq!(calls[5].0, "ipset");
+        assert_eq!(calls[5].1, vec!["restore"]);
+        let stdin: &str = calls[5]
             .2
             .as_deref()
             .expect("restore must carry stdin payload");
@@ -2703,10 +2743,10 @@ wait
         sync_ipset("SYNC_CHAIN", "t", &HashSet::new()).unwrap();
 
         let calls = calls();
-        assert_eq!(calls.len(), 4);
-        assert_eq!(calls[3].0, "ipset");
-        assert_eq!(calls[3].1, vec!["restore"]);
-        let stdin: &str = calls[3].2.as_deref().unwrap();
+        assert_eq!(calls.len(), 6);
+        assert_eq!(calls[5].0, "ipset");
+        assert_eq!(calls[5].1, vec!["restore"]);
+        let stdin: &str = calls[5].2.as_deref().unwrap();
         assert_eq!(
             stdin,
             "flush t_tmp\n\
@@ -2746,14 +2786,18 @@ wait
         .unwrap();
 
         let calls = calls();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), 5);
         assert_eq!(calls[0].0, "iptables");
         assert_eq!(calls[0].1, ["-t", "nat", "-S", "RUST_PROXY_CHAIN"]);
         assert_eq!(calls[1].1, ["-t", "nat", "-S", "OUTPUT"]);
-        assert_eq!(calls[2].0, "iptables-restore");
-        assert_eq!(calls[2].1, ["--noflush", "--wait", "2"]);
+        assert_eq!(calls[2].0, "iptables");
+        assert_eq!(calls[2].1, ["--version"]);
+        assert_eq!(calls[3].0, "iptables-restore");
+        assert_eq!(calls[3].1, ["--version"]);
+        assert_eq!(calls[4].0, "iptables-restore");
+        assert_eq!(calls[4].1, ["--noflush", "--wait", "2"]);
         assert_eq!(
-            calls[2].2.as_deref().unwrap(),
+            calls[4].2.as_deref().unwrap(),
             format!(
                 "*nat\n:RUST_PROXY_CHAIN - [0:0]\n-F RUST_PROXY_CHAIN\n\
              -A RUST_PROXY_CHAIN -m comment --comment rust_proxy:v1:rust_proxy_set -d 127.0.0.0/8 -j RETURN\n\
@@ -2772,7 +2816,7 @@ wait
         apply_rules("C", "S", 80, None, &dests).unwrap();
 
         let calls = calls();
-        let rules = calls[2].2.as_deref().unwrap();
+        let rules = calls[4].2.as_deref().unwrap();
         assert!(!rules.contains("owner"));
         assert!(!rules.contains("mark"));
     }
@@ -2830,10 +2874,14 @@ wait
                 ),
                 ("ipset".into(), v(&["list", "rust_proxy_set"])),
                 ("ipset".into(), v(&["list", "rust_proxy_set_tmp"])),
+                ("iptables".into(), v(&["--version"])),
+                ("iptables-restore".into(), v(&["--version"])),
                 (
                     "iptables".into(),
                     v(&["-t", "nat", "-D", "OUTPUT", "-j", "RUST_PROXY_CHAIN"]),
                 ),
+                ("iptables".into(), v(&["--version"])),
+                ("iptables-restore".into(), v(&["--version"])),
                 ("iptables-restore".into(), v(&["--noflush", "--wait", "2"]),),
                 ("ipset".into(), v(&["destroy", "rust_proxy_set"])),
                 ("ipset".into(), v(&["destroy", "rust_proxy_set_tmp"])),
@@ -2841,16 +2889,18 @@ wait
                     "iptables".into(),
                     v(&["-t", "nat", "-S", "RUST_PROXY_CHAIN"]),
                 ),
+                ("iptables".into(), v(&["--version"])),
+                ("iptables-restore".into(), v(&["--version"])),
                 ("iptables-restore".into(), v(&["--noflush", "--wait", "2"]),),
             ]
         );
         let recorded = calls();
         assert_eq!(
-            recorded[4].2.as_deref(),
+            recorded[8].2.as_deref(),
             Some("*nat\n-F RUST_PROXY_CHAIN\n-A RUST_PROXY_CHAIN -m comment --comment rust_proxy:v1:rust_proxy_set -d 127.0.0.0/8 -j RETURN\nCOMMIT\n")
         );
         assert_eq!(
-            recorded[8].2.as_deref(),
+            recorded[14].2.as_deref(),
             Some("*nat\n-F RUST_PROXY_CHAIN\n-X RUST_PROXY_CHAIN\nCOMMIT\n")
         );
     }
@@ -2938,7 +2988,7 @@ wait
         assert_eq!(format!("{maximum}_tmp").len(), 31);
         install_owned_capture("SYNC_CHAIN", &maximum);
         sync_ipset("SYNC_CHAIN", &maximum, &set_of(&["198.51.100.1"])).unwrap();
-        assert_eq!(calls().len(), 4);
+        assert_eq!(calls().len(), 6);
         assert!(
             validate_ipset_name(&"x".repeat(31)).is_ok(),
             "existing maximum-length sets remain cleanable"
@@ -3000,6 +3050,9 @@ wait
         );
         with_test_spawn(
             |program, args, payload| match program {
+                "iptables" | "iptables-restore" if args == ["--version"] => {
+                    Ok(format!("{program} v1.8.11 (legacy)"))
+                }
                 "iptables" if args == ["-t", "nat", "-S", "RP"] => {
                     Ok(ownership_rule("RP", "targets"))
                 }
@@ -3296,6 +3349,217 @@ wait
             "unrecognized (nf_tables)",
         ] {
             assert!(parse_firewall_backend("iptables", version).is_err());
+        }
+    }
+
+    #[test]
+    fn later_routing_operations_refuse_mismatched_or_unverified_backends_without_mutation() {
+        for nft_backend in [false, true] {
+            for fault in ["mismatched-backends", "unknown-backend", "version-failure"] {
+                for operation in [
+                    "reuse", "install", "replace", "sync", "cleanup", "partial", "rollback",
+                ] {
+                    let mut fixture = model_fixture();
+                    fixture.nft_backend = nft_backend;
+                    fixture.fault = Some(fault);
+                    fixture.chains.insert("OUTPUT".into(), Vec::new());
+                    fixture.chains.insert(
+                        "OWNED".into(),
+                        vec![if operation == "partial" {
+                            marker_rule("OWNED", &acquisition_marker("owned_targets"))
+                        } else {
+                            ownership_rule("OWNED", "owned_targets")
+                        }],
+                    );
+                    fixture
+                        .sets
+                        .insert("owned_targets".into(), set_of(&["192.0.2.9"]));
+                    fixture
+                        .sets
+                        .insert("owned_targets_tmp".into(), set_of(&["198.51.100.8"]));
+                    FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
+                    let error = with_test_spawn(model_spawn, || match operation {
+                        "reuse" => prepare_owned_routing("OWNED", "owned_targets", |_| {
+                            panic!("must not publish ownership after backend verification fails")
+                        }),
+                        "install" => {
+                            apply_rules("OWNED", "owned_targets", 12345, None, &HashSet::new())
+                        }
+                        "replace" => replace_owned_chain(
+                            "OWNED",
+                            "owned_targets",
+                            12345,
+                            None,
+                            &HashSet::new(),
+                        ),
+                        "sync" => sync_ipset("OWNED", "owned_targets", &set_of(&["203.0.113.2"])),
+                        "cleanup" => clear_rules("OWNED", "owned_targets"),
+                        "partial" => clear_recorded_rules(
+                            "OWNED",
+                            "owned_targets",
+                            Some(RoutingAcquisition::BothSets),
+                        ),
+                        "rollback" => rollback_acquired_routing(
+                            "OWNED",
+                            "owned_targets",
+                            &["owned_targets", "owned_targets_tmp"],
+                        ),
+                        _ => unreachable!(),
+                    })
+                    .unwrap_err();
+                    let expected = match fault {
+                        "mismatched-backends" => "use different backends",
+                        "unknown-backend" => "Unsupported iptables backend",
+                        "version-failure" => "injected version failure",
+                        _ => unreachable!(),
+                    };
+                    assert!(
+                        format!("{error:#}").contains(expected),
+                        "{operation}: {error:#}"
+                    );
+                    FIREWALL_MODEL.with(|model| {
+                        assert_eq!(
+                            *model.borrow(),
+                            fixture,
+                            "{operation} mutated resources after {fault}"
+                        );
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn acquisition_rechecks_backend_after_receipt_publication() {
+        for nft_backend in [false, true] {
+            for matched_switch in [false, true] {
+                let mut fixture = model_fixture();
+                fixture.nft_backend = nft_backend;
+                FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
+                let recorded = Cell::new(None);
+                let error = with_test_spawn(model_spawn, || {
+                    prepare_owned_routing("OWNED", "owned_targets", |checkpoint| {
+                        assert_eq!(checkpoint, RoutingAcquisition::Reserved);
+                        recorded.set(Some(checkpoint));
+                        FIREWALL_MODEL.with(|model| {
+                            let mut model = model.borrow_mut();
+                            if matched_switch {
+                                model.nft_backend = !nft_backend;
+                            } else {
+                                model.fault = Some("mismatched-backends");
+                            }
+                        });
+                        Ok(())
+                    })
+                })
+                .unwrap_err();
+                assert!(
+                    format!("{error:#}").contains(if matched_switch {
+                        "backend changed after routing acquisition preflight"
+                    } else {
+                        "use different backends"
+                    }),
+                    "{error:#}"
+                );
+                assert_eq!(recorded.get(), Some(RoutingAcquisition::Reserved));
+                if matched_switch {
+                    fixture.nft_backend = !nft_backend;
+                } else {
+                    fixture.fault = Some("mismatched-backends");
+                }
+                FIREWALL_MODEL.with(|model| assert_eq!(*model.borrow(), fixture));
+            }
+        }
+    }
+
+    #[test]
+    fn final_marker_publication_retains_checkpoint_when_backends_diverge() -> Result<()> {
+        for nft_backend in [false, true] {
+            let mut fixture = model_fixture();
+            fixture.nft_backend = nft_backend;
+            FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
+            let confirmed = RefCell::new(None);
+            with_test_spawn(model_spawn, || -> Result<()> {
+                let error = prepare_owned_routing("OWNED", "owned_targets", |checkpoint| {
+                    if checkpoint == RoutingAcquisition::BothSets {
+                        FIREWALL_MODEL.with(|model| {
+                            let mut model = model.borrow_mut();
+                            model.fault = Some("mismatched-backends");
+                            *confirmed.borrow_mut() = Some(model.clone());
+                        });
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("use different backends"),
+                    "{error:#}"
+                );
+                FIREWALL_MODEL.with(|model| {
+                    let mut model = model.borrow_mut();
+                    assert_eq!(
+                        &*model,
+                        confirmed.borrow().as_ref().unwrap(),
+                        "must not flush either firewall or destroy confirmed sets"
+                    );
+                    assert!(has_unique_marker(
+                        "OWNED",
+                        &acquisition_marker("owned_targets"),
+                        &model.chains["OWNED"].join("\n")
+                    ));
+                    model.fault = None;
+                });
+                clear_recorded_rules("OWNED", "owned_targets", Some(RoutingAcquisition::BothSets))?;
+                FIREWALL_MODEL.with(|model| {
+                    assert_eq!(model.borrow().chains, fixture.chains);
+                    assert_eq!(model.borrow().sets, fixture.sets);
+                });
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_rechecks_backends_before_detaching_sets() {
+        fn changed_after_output(
+            program: &str,
+            args: &[&str],
+            payload: Option<&str>,
+        ) -> Result<String> {
+            let result = model_spawn(program, args, payload);
+            if program == "iptables" && args == ["-t", "nat", "-D", "OUTPUT", "-j", "OWNED"] {
+                FIREWALL_MODEL.with(|model| model.borrow_mut().fault = Some("mismatched-backends"));
+            }
+            result
+        }
+        for nft_backend in [false, true] {
+            let mut fixture = model_fixture();
+            fixture.nft_backend = nft_backend;
+            fixture.chains.insert(
+                "OWNED".into(),
+                vec![ownership_rule("OWNED", "owned_targets")],
+            );
+            fixture
+                .sets
+                .insert("owned_targets".into(), set_of(&["192.0.2.9"]));
+            fixture
+                .sets
+                .insert("owned_targets_tmp".into(), HashSet::new());
+            FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
+            let error = with_test_spawn(changed_after_output, || {
+                clear_rules("OWNED", "owned_targets")
+            })
+            .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("use different backends"),
+                "{error:#}"
+            );
+            fixture.fault = Some("mismatched-backends");
+            fixture
+                .mutations
+                .push("iptables -t nat -D OUTPUT -j OWNED".into());
+            FIREWALL_MODEL.with(|model| assert_eq!(*model.borrow(), fixture));
         }
     }
 
