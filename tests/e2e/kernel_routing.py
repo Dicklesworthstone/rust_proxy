@@ -158,15 +158,28 @@ def acquisition_wrapper():
     program = Path(sys.argv[0]).name
     executable = settings["executables"][program]
     args = sys.argv[1:]
-    if args == ["--version"] or (program == "nft" and args != ["-f", "-"]):
+    if args == ["--version"] or (program == "nft" and args != ["-j", "-f", "-"]):
         os.execv(executable, [executable, *args])
     payload = sys.stdin.buffer.read()
     chain = settings["chain"]
-    marker = f"rust_proxy:acquiring:v1:{settings['ipset']}".encode()
-    acquiring = marker in payload and (
-        f'create chain ip nat "{chain}"'.encode() in payload
-        or f"-N {chain}\n".encode() in payload
-    )
+    marker = f"rust_proxy:acquiring:v1:{settings['ipset']}"
+    if program == "nft":
+        try:
+            commands = json.loads(payload)["nftables"]
+            creates_chain = any(command.get("create", {}).get("chain")
+                                == {"family": "ip", "table": "nat", "name": chain}
+                                for command in commands)
+            rules = [command.get("add", {}).get("rule", {}) for command in commands]
+            acquiring = creates_chain and any(
+                (rule.get("family"), rule.get("table"), rule.get("chain"), rule.get("comment"))
+                == ("ip", "nat", chain, marker) for rule in rules
+            )
+        except (ValueError, TypeError, KeyError, AttributeError):
+            # Unrecognized/malformed input still reaches the real command;
+            # the fixture must never manufacture its validation result.
+            acquiring = False
+    else:
+        acquiring = marker.encode() in payload and f"-N {chain}\n".encode() in payload
     if not acquiring:
         return subprocess.run([executable, *args], input=payload, timeout=8).returncode
 

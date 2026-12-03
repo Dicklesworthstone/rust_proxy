@@ -628,15 +628,39 @@ impl ChainAcquisition {
                 // Bare `add table` can reactivate an existing dormant table.
                 // Create it only if absent, and fail the entire transaction if
                 // another writer creates it after our read-only inventory.
-                let table = if create_table {
-                    "create table ip nat\n"
-                } else {
-                    ""
-                };
-                let payload = format!(
-                    "{table}create chain ip nat \"{chain_name}\"\nadd rule ip nat \"{chain_name}\" ip daddr {LOOPBACK_EXCLUSION} counter return comment \"{marker}\"\n"
-                );
-                run_with_stdin("nft", &["-f", "-"], &payload)?;
+                // JSON names are literal strings, including numeric names or
+                // nft keywords accepted by our identifier validation. The
+                // native CLI grammar does not accept quoted chain names.
+                // JSON `create` retains NLM_F_EXCL, and the whole command array
+                // commits in one kernel batch just like native file input.
+                let mut commands = Vec::new();
+                if create_table {
+                    commands.push(serde_json::json!({
+                        "create": {"table": {"family": "ip", "name": "nat"}}
+                    }));
+                }
+                commands.push(serde_json::json!({
+                    "create": {"chain": {
+                        "family": "ip", "table": "nat", "name": chain_name
+                    }}
+                }));
+                commands.push(serde_json::json!({
+                    "add": {"rule": {
+                        "family": "ip", "table": "nat", "chain": chain_name,
+                        "comment": marker,
+                        "expr": [
+                            {"match": {
+                                "op": "==",
+                                "left": {"payload": {"protocol": "ip", "field": "daddr"}},
+                                "right": {"prefix": {"addr": "127.0.0.0", "len": 8}}
+                            }},
+                            {"counter": null},
+                            {"return": null}
+                        ]
+                    }}
+                }));
+                let payload = serde_json::json!({"nftables": commands}).to_string();
+                run_with_stdin("nft", &["-j", "-f", "-"], &payload)?;
             }
         }
 
@@ -3232,9 +3256,11 @@ wait
                     anyhow::ensure!(!publishing || model.fault != Some("final-after-commit"), "injected ambiguous committed marker");
                 }
                 "nft" => {
-                    assert_eq!(args, ["-f", "-"]);
+                    assert_eq!(args, ["-j", "-f", "-"]);
                     assert!(model.nft_backend);
-                    let payload = payload.context("missing nft acquisition transaction")?;
+                    let payload: serde_json::Value = serde_json::from_str(payload.context("missing nft acquisition transaction")?)?;
+                    let commands = payload.get("nftables").and_then(serde_json::Value::as_array).context("missing nft command array")?;
+                    assert!(matches!(commands.len(), 2 | 3));
                     if model.fault == Some("table-collision") {
                         model.nat_table = true;
                         model.chains.insert("RACED_TABLE".into(), vec!["-A RACED_TABLE -j RETURN".into()]);
@@ -3249,24 +3275,35 @@ wait
                     }
                     let mut next = model.chains.clone();
                     let mut next_table = model.nat_table;
-                    for line in payload.lines() {
-                        let words: Vec<_> = line.split_whitespace().map(|word| word.trim_matches('"')).collect();
-                        match words.as_slice() {
-                            ["create", "table", "ip", "nat"] => {
-                                anyhow::ensure!(!next_table, "table already exists");
-                                next_table = true;
-                            }
-                            ["create", "chain", "ip", "nat", name] => {
-                                anyhow::ensure!(model.fault != Some("new-chain"), "injected chain acquisition failure");
-                                anyhow::ensure!(next_table, "missing nat table");
-                                anyhow::ensure!(!next.contains_key(*name), "chain already exists");
-                                next.insert((*name).into(), Vec::new());
-                            }
-                            ["add", "rule", "ip", "nat", name, "ip", "daddr", "127.0.0.0/8", "counter", "return", "comment", marker] => {
-                                anyhow::ensure!(model.fault != Some("pending"), "injected pending-marker failure");
-                                next.get_mut(*name).context("missing chain")?.push(format!("-A {name} -d 127.0.0.0/8 -m comment --comment \"{marker}\" -j RETURN"));
-                            }
-                            _ => bail!("unexpected nft acquisition transaction: {line}"),
+                    for (index, command) in commands.iter().enumerate() {
+                        if command.pointer("/create/table").is_some() {
+                            assert_eq!(index, 0);
+                            assert_eq!(command, &serde_json::json!({"create": {"table": {"family": "ip", "name": "nat"}}}));
+                            anyhow::ensure!(!next_table, "table already exists");
+                            next_table = true;
+                        } else if let Some(chain) = command.pointer("/create/chain") {
+                            assert_eq!(index, commands.len() - 2);
+                            let name = chain.get("name").and_then(serde_json::Value::as_str).context("missing literal chain name")?;
+                            assert_eq!(command, &serde_json::json!({"create": {"chain": {"family": "ip", "table": "nat", "name": name}}}));
+                            anyhow::ensure!(model.fault != Some("new-chain"), "injected chain acquisition failure");
+                            anyhow::ensure!(next_table, "missing nat table");
+                            anyhow::ensure!(!next.contains_key(name), "chain already exists");
+                            next.insert(name.into(), Vec::new());
+                        } else if let Some(rule) = command.pointer("/add/rule") {
+                            assert_eq!(index, commands.len() - 1);
+                            let name = rule.get("chain").and_then(serde_json::Value::as_str).context("missing literal rule chain")?;
+                            let marker = rule.get("comment").and_then(serde_json::Value::as_str).context("missing rule comment")?;
+                            assert_eq!(command, &serde_json::json!({"add": {"rule": {
+                                "family": "ip", "table": "nat", "chain": name, "comment": marker,
+                                "expr": [
+                                    {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "daddr"}}, "right": {"prefix": {"addr": "127.0.0.0", "len": 8}}}},
+                                    {"counter": null}, {"return": null}
+                                ]
+                            }}}));
+                            anyhow::ensure!(model.fault != Some("pending"), "injected pending-marker failure");
+                            next.get_mut(name).context("missing chain")?.push(format!("-A {name} -d 127.0.0.0/8 -m comment --comment \"{marker}\" -j RETURN"));
+                        } else {
+                            bail!("unexpected nft acquisition transaction: {command}");
                         }
                     }
                     model.chains = next;
@@ -3592,7 +3629,7 @@ wait
                         assert_eq!(
                             model.mutations[0],
                             if nft_backend {
-                                "nft -f -"
+                                "nft -j -f -"
                             } else {
                                 "iptables-restore --noflush --wait 2"
                             }
@@ -3611,6 +3648,58 @@ wait
                     Ok(())
                 })?;
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_json_acquisition_preserves_numeric_keyword_and_maximum_chain_names() -> Result<()> {
+        for chain in [
+            "RP_QUALIFY",
+            "1234",
+            "counter",
+            "return",
+            "ip",
+            "table",
+            "last",
+            "_",
+            "abcdefghijklmnopqrstuvwxyz01",
+        ] {
+            validate_chain_name(chain)?;
+            let mut fixture = model_fixture();
+            fixture.nft_backend = true;
+            FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
+            with_test_spawn(model_spawn, || -> Result<()> {
+                let mut checkpoints = Vec::new();
+                prepare_owned_routing(chain, "owned_targets", |checkpoint| {
+                    checkpoints.push(checkpoint);
+                    Ok(())
+                })?;
+                assert_eq!(
+                    checkpoints,
+                    [
+                        RoutingAcquisition::Reserved,
+                        RoutingAcquisition::PrimarySet,
+                        RoutingAcquisition::BothSets
+                    ]
+                );
+                FIREWALL_MODEL.with(|model| {
+                    let model = model.borrow();
+                    assert_eq!(model.mutations[0], "nft -j -f -");
+                    assert!(has_unique_marker(
+                        chain,
+                        &ownership_marker("owned_targets"),
+                        &model.chains[chain].join("\n")
+                    ));
+                    assert_eq!(model.chains["FOREIGN"], fixture.chains["FOREIGN"]);
+                });
+                clear_rules(chain, "owned_targets")?;
+                FIREWALL_MODEL.with(|model| {
+                    assert_eq!(model.borrow().chains, fixture.chains);
+                    assert_eq!(model.borrow().sets, fixture.sets);
+                });
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -3722,7 +3811,7 @@ wait
                 assert!(!model.chains.contains_key("OWNED"));
                 assert_eq!(model.chains.len(), 1);
                 assert_eq!(model.sets, fixture.sets);
-                assert_eq!(model.mutations, ["nft -f -"]);
+                assert_eq!(model.mutations, ["nft -j -f -"]);
                 model.mutations.clear();
             });
             let raced = FIREWALL_MODEL.with(|model| model.borrow().clone());
