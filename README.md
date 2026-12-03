@@ -678,10 +678,14 @@ weights alternate fairly even at the maximum `u32` value; requests are not
 grouped into weight-sized bursts. Eligible membership or weight changes start
 a new primary scheduling cycle.
 
-Zero-weight proxies are excluded when an eligible positive-weight proxy exists.
-If all eligible weights are zero, the first eligible proxy remains the fallback.
-Unhealthy proxies are excluded from normal selection; `least_latency` uses the
-first eligible proxy until usable latency samples exist.
+Zero-weight proxies are excluded from normal weighted routing whenever the
+configuration contains a positive weight. This remains true when every
+positive-weight proxy is unhealthy: the configured degradation policy applies,
+and a healthy zero-weight endpoint does not prevent degradation. If every
+configured weight is zero, the first eligible proxy remains the fallback.
+Explicit `try_all` and `use_last` degradation policies can still try configured
+zero-weight endpoints. Unhealthy proxies are excluded from normal selection;
+`least_latency` uses the first eligible proxy until usable latency samples exist.
 
 Least-latency routing compares recent measurements using an exponentially
 weighted average: each successful ping or health measurement contributes 25%

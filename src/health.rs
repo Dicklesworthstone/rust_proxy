@@ -1,4 +1,5 @@
 use crate::config::{AppConfig, HealthCheckTarget, ProxyConfig};
+use crate::load_balancer::excludes_zero_weight;
 use crate::metrics;
 use crate::proxy::{
     connect_proxy_on_socket, probe_upstream_addresses, read_response_head_with_headers,
@@ -648,9 +649,17 @@ pub async fn check_and_perform_failover(
     // Get the currently effective proxy
     let effective = runtime.get_effective_proxy().await?;
 
-    // Check if the effective proxy is unhealthy
+    // A weight reload can disable the old effective preference without
+    // invalidating its health. Move that preference only to a fresh eligible
+    // alternative, under the same generation gate as health-driven failover.
+    let excluded_by_weight =
+        excludes_zero_weight(config.settings.load_balance_strategy, &config.proxies)
+            && config
+                .proxies
+                .iter()
+                .any(|proxy| proxy.id == effective && proxy.weight == 0);
     let health = state.get_health_status(&effective).await;
-    if health != HealthStatus::Unhealthy {
+    if health != HealthStatus::Unhealthy && !excluded_by_weight {
         return None; // Current proxy is still okay
     }
 
@@ -661,7 +670,11 @@ pub async fn check_and_perform_failover(
     Some(FailoverEvent {
         from_proxy: effective,
         to_proxy: alternative,
-        reason: "health check failure".to_string(),
+        reason: if excluded_by_weight {
+            "proxy excluded from weighted routing".to_string()
+        } else {
+            "health check failure".to_string()
+        },
     })
 }
 
@@ -682,13 +695,19 @@ fn preferred_alternative_index(
     observations: &[Option<bool>],
     exclude: &str,
 ) -> Option<usize> {
+    let exclude_zero_weight =
+        excludes_zero_weight(config.settings.load_balance_strategy, &config.proxies);
     // Keep pending candidates in this comparison. min_by_key preserves
     // configuration order on equal priority without sorting or allocating.
     config
         .proxies
         .iter()
         .enumerate()
-        .filter(|(index, proxy)| proxy.id != exclude && observations[*index] != Some(false))
+        .filter(|(index, proxy)| {
+            proxy.id != exclude
+                && (!exclude_zero_weight || proxy.weight > 0)
+                && observations[*index] != Some(false)
+        })
         .min_by_key(|(_, proxy)| proxy.priority.unwrap_or(100))
         .map(|(index, _)| index)
 }
@@ -713,6 +732,16 @@ pub async fn check_and_perform_failback(
         Some(p) => p,
         None => return false,
     };
+
+    if excludes_zero_weight(config.settings.load_balance_strategy, &config.proxies)
+        && config
+            .proxies
+            .iter()
+            .any(|proxy| proxy.id == original && proxy.weight == 0)
+    {
+        runtime.clear_recovery_detected().await;
+        return false;
+    }
 
     // A failed probe below the exclusion threshold leaves HealthStatus::Healthy
     // so an active proxy can tolerate a transient error. Failback is stricter:
@@ -739,8 +768,12 @@ pub async fn check_and_perform_failback(
 /// Health check loop that runs as a background task in the daemon
 pub async fn available_proxy_ids(config: &AppConfig, state: &StateStore) -> Vec<String> {
     let mut available = Vec::new();
+    let exclude_zero_weight =
+        excludes_zero_weight(config.settings.load_balance_strategy, &config.proxies);
     for proxy in &config.proxies {
-        if state.get_health_status(&proxy.id).await != HealthStatus::Unhealthy {
+        if (!exclude_zero_weight || proxy.weight > 0)
+            && state.get_health_status(&proxy.id).await != HealthStatus::Unhealthy
+        {
             available.push(proxy.id.clone());
         }
     }
@@ -875,6 +908,7 @@ struct HealthScheduler<'a> {
     original_index: Option<usize>,
     available: HashSet<String>,
     availability_published: bool,
+    exclude_zero_weight: bool,
 }
 
 impl<'a> HealthScheduler<'a> {
@@ -919,6 +953,10 @@ impl<'a> HealthScheduler<'a> {
                 .into_iter()
                 .collect(),
             availability_published: false,
+            exclude_zero_weight: excludes_zero_weight(
+                config.settings.load_balance_strategy,
+                &config.proxies,
+            ),
         }
     }
 
@@ -957,7 +995,10 @@ impl<'a> HealthScheduler<'a> {
                                 .proxies
                                 .iter()
                                 .enumerate()
-                                .filter(|(index, _)| !reserved.contains(index))
+                                .filter(|(index, proxy)| {
+                                    !reserved.contains(index)
+                                        && (!self.exclude_zero_weight || proxy.weight > 0)
+                                })
                                 .min_by_key(|(_, proxy)| proxy.priority.unwrap_or(100))
                                 .map(|(index, _)| index)
                         });
@@ -1179,7 +1220,9 @@ impl<'a> HealthScheduler<'a> {
             );
         }
         let previously_available = !self.available.is_empty();
-        if state.get_health_status(&proxy.id).await == HealthStatus::Unhealthy {
+        if (self.exclude_zero_weight && proxy.weight == 0)
+            || state.get_health_status(&proxy.id).await == HealthStatus::Unhealthy
+        {
             self.available.remove(&proxy.id);
         } else {
             self.available.insert(proxy.id.clone());
@@ -1230,6 +1273,119 @@ mod tests {
             checked[index] = true;
         }
         true
+    }
+
+    #[tokio::test]
+    async fn weighted_outage_and_recovery_only_count_routing_eligible_proxies() {
+        let mut config = concurrent_probe_config("http://127.0.0.1:9", 3);
+        config.settings.load_balance_strategy = crate::config::LoadBalanceStrategy::Weighted;
+        config.settings.degradation_delay_secs = 0;
+        config.settings.failback_delay_secs = 0;
+        config.proxies[0].id = "weighted-health-primary".into();
+        config.proxies[1].id = "weighted-health-disabled".into();
+        config.proxies[1].weight = 0;
+        config.proxies[1].priority = Some(0);
+        config.proxies[2].id = "weighted-health-backup".into();
+        config.active_proxy = Some(config.proxies[0].id.clone());
+        let config = Arc::new(config);
+        let (_config_tx, config_rx) = watch::channel(config.clone());
+        let state = StateStore::new_for_testing();
+        let runtime = RuntimeState::new(config.active_proxy.clone());
+        let primary = config.proxies[0].id.as_str();
+        let disabled = config.proxies[1].id.as_str();
+        let backup = config.proxies[2].id.as_str();
+
+        assert_eq!(
+            available_proxy_ids(&config, &state).await,
+            vec![primary, backup]
+        );
+        for disabled_observation in [None, Some(true)] {
+            assert_eq!(
+                preferred_alternative_index(
+                    &config,
+                    &[Some(false), disabled_observation, Some(true)],
+                    primary,
+                ),
+                Some(2),
+                "a disabled peer must not win or hold up a usable backup"
+            );
+        }
+
+        let observation = |success| HealthCheckResult {
+            success,
+            deferred: false,
+            latency_ms: 1.0,
+            failure_reason: (!success).then(|| "fixture outage".into()),
+        };
+        let mut scheduler = HealthScheduler::new(&config, &config_rx, &state, &runtime).await;
+        assert!(scheduler.publish(0, observation(false)).await);
+        assert!(scheduler.publish(1, observation(true)).await);
+        assert!(scheduler.publish(2, observation(false)).await);
+        assert!(available_proxy_ids(&config, &state).await.is_empty());
+        assert_eq!(
+            state.get_health_status(disabled).await,
+            HealthStatus::Healthy
+        );
+        assert!(runtime.is_degraded().await);
+        assert_eq!(
+            runtime.get_effective_proxy().await.as_deref(),
+            Some(primary)
+        );
+        assert!(
+            !scheduler
+                .reserved_proxies(Instant::now())
+                .await
+                .contains(&1),
+            "recovery reservations belong to eligible replacement candidates"
+        );
+
+        assert!(scheduler.publish(1, observation(true)).await);
+        assert!(runtime.is_degraded().await);
+        assert!(scheduler.publish(2, observation(true)).await);
+        assert_eq!(available_proxy_ids(&config, &state).await, vec![backup]);
+        assert!(!runtime.is_degraded().await);
+        assert_eq!(runtime.get_effective_proxy().await.as_deref(), Some(backup));
+
+        let disabled_preference = RuntimeState::new(Some(disabled.into()));
+        let failover = check_and_perform_failover(
+            &config,
+            &state,
+            &disabled_preference,
+            &[Some(false), Some(true), Some(true)],
+        )
+        .await
+        .expect("an eligible recovery must replace a disabled preference");
+        assert_eq!(failover.from_proxy, disabled);
+        assert_eq!(failover.to_proxy, backup);
+        assert_eq!(failover.reason, "proxy excluded from weighted routing");
+
+        let disabled_original = RuntimeState::new(Some(disabled.into()));
+        disabled_original.failover_to(backup).await;
+        disabled_original.record_recovery_detected().await;
+        assert!(!check_and_perform_failback(&config, &state, &disabled_original).await);
+        assert!(!disabled_original.failback_delay_passed(0).await);
+
+        let mut all_zero = (*config).clone();
+        for proxy in &mut all_zero.proxies {
+            proxy.weight = 0;
+        }
+        assert_eq!(
+            available_proxy_ids(&all_zero, &state).await,
+            vec![disabled, backup]
+        );
+        assert_eq!(
+            preferred_alternative_index(&all_zero, &[Some(false), Some(true), Some(true)], primary,),
+            Some(1)
+        );
+        assert!(check_and_perform_failback(&all_zero, &state, &disabled_original).await);
+        assert!(check_and_perform_failover(
+            &all_zero,
+            &state,
+            &disabled_preference,
+            &[Some(false), Some(true), Some(true)],
+        )
+        .await
+        .is_none());
     }
 
     #[tokio::test]

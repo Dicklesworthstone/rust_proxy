@@ -2030,6 +2030,122 @@ async fn daemon_load_balancing_routes_without_samples_and_with_boundary_weights(
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn weighted_outage_never_revives_zero_weight_and_reloads_preserve_eligibility() -> Result<()>
+{
+    require_non_root();
+    let primary = MockProxy::new(
+        0,
+        MockBehavior::Failing {
+            error: MockError::AuthRequired,
+        },
+    )
+    .await?;
+    let disabled = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    let home = failover_config(primary.port, disabled.port, port)?;
+    let path = runtime_config_path(&home);
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
+    let settings = config["settings"]
+        .as_table_mut()
+        .context("settings fixture")?;
+    settings.insert("load_balance_strategy".into(), "weighted".into());
+    settings.insert("consecutive_failures_threshold".into(), 1.into());
+    settings.insert("degradation_policy".into(), "fail_closed".into());
+    settings.insert("degradation_delay_secs".into(), 0.into());
+    for (index, weight) in [100, 0].into_iter().enumerate() {
+        config["proxies"][index]
+            .as_table_mut()
+            .context("proxy fixture")?
+            .insert("weight".into(), weight.into());
+    }
+    std::fs::write(&path, toml::to_string(&config)?)?;
+    let mut daemon = spawn_runtime_daemon(&home)?;
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let outage = wait_runtime(&home, &mut daemon, |status| {
+        let snapshot = &status["daemon"]["snapshot"];
+        status["daemon_running"] == true
+            && snapshot["proxy_health"]["primary"]["health_status"] == "unhealthy"
+            && snapshot["proxy_health"]["secondary"]["health_status"] == "healthy"
+    })
+    .await?;
+    assert_eq!(
+        outage["daemon"]["snapshot"]["runtime"]["degradation_active"], true,
+        "a healthy zero-weight endpoint must not conceal loss of every eligible proxy"
+    );
+    assert_ne!(outage["effective_proxy"], "secondary");
+    let before = (
+        client_connect_count(&primary),
+        client_connect_count(&disabled),
+    );
+    for _ in 0..3 {
+        let mut client = TcpStream::connect(address).await?;
+        let mut rejection = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut rejection)).await??;
+        assert!(rejection.starts_with(b"HTTP/1.1 503 Service Unavailable\r\n"));
+    }
+    assert_eq!(
+        (
+            client_connect_count(&primary),
+            client_connect_count(&disabled)
+        ),
+        before,
+        "fail_closed must not issue a client CONNECT to either excluded peer"
+    );
+
+    primary.set_behavior(MockBehavior::TunnelEcho);
+    wait_runtime(&home, &mut daemon, |status| {
+        let snapshot = &status["daemon"]["snapshot"];
+        snapshot["proxy_health"]["primary"]["health_status"] == "healthy"
+            && snapshot["runtime"]["degradation_active"] == false
+    })
+    .await?;
+    assert_runtime_tunnels(address, &primary, &disabled).await?;
+
+    primary.set_behavior(MockBehavior::Failing {
+        error: MockError::AuthRequired,
+    });
+    wait_runtime(&home, &mut daemon, |status| {
+        let snapshot = &status["daemon"]["snapshot"];
+        snapshot["proxy_health"]["primary"]["health_status"] == "unhealthy"
+            && snapshot["runtime"]["degradation_active"] == true
+    })
+    .await?;
+
+    // Explicitly configuring every weight as zero retains the existing
+    // first-eligible fallback, even after the daemon already observed health.
+    config["proxies"][0]["weight"] = 0.into();
+    std::fs::write(&path, toml::to_string(&config)?)?;
+    runtime_signal(&daemon, "-HUP")?;
+    wait_runtime(&home, &mut daemon, |status| {
+        let snapshot = &status["daemon"]["snapshot"];
+        snapshot["applied"]["config"]["proxies"][0]["weight"] == 0
+            && snapshot["runtime"]["degradation_active"] == false
+    })
+    .await?;
+    assert_runtime_tunnels(address, &disabled, &primary).await?;
+
+    // Reintroducing a positive weight must exclude the healthy zero peer
+    // immediately; old observations cannot leave the all-zero fallback active.
+    config["proxies"][0]["weight"] = 100.into();
+    std::fs::write(&path, toml::to_string(&config)?)?;
+    runtime_signal(&daemon, "-HUP")?;
+    wait_runtime(&home, &mut daemon, |status| {
+        let snapshot = &status["daemon"]["snapshot"];
+        snapshot["applied"]["config"]["proxies"][0]["weight"] == 100
+            && snapshot["runtime"]["degradation_active"] == true
+    })
+    .await?;
+    let before = client_connect_count(&disabled);
+    let mut client = TcpStream::connect(address).await?;
+    let mut rejection = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut rejection)).await??;
+    assert!(rejection.starts_with(b"HTTP/1.1 503 Service Unavailable\r\n"));
+    assert_eq!(client_connect_count(&disabled), before);
+    assert!(graceful_shutdown(&mut daemon.0)?.success());
+    Ok(())
+}
+
 /// Recent health measurements must steer actual tunnels after an upstream
 /// slows down, even while its cumulative latency average remains the lowest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

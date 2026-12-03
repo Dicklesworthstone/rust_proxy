@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -518,8 +518,8 @@ async fn targets_routes_explains_shared_provider_upstream_and_loopback_addresses
 }
 
 #[tokio::test]
-async fn test_uses_published_shared_ip_and_exclusion_evidence_when_kernel_is_unavailable()
--> Result<()> {
+async fn test_uses_published_shared_ip_and_exclusion_evidence_when_kernel_is_unavailable(
+) -> Result<()> {
     let mut fixture = InventoryFixture::new()?;
     for format in ["json", "toon"] {
         for (input, expected) in [
@@ -660,8 +660,8 @@ async fn test_and_status_refuse_extended_ipsets_instead_of_certifying_direct_tra
 }
 
 #[tokio::test]
-async fn routing_inventory_rejects_mismatched_foreign_missing_invalid_and_stale_evidence()
--> Result<()> {
+async fn routing_inventory_rejects_mismatched_foreign_missing_invalid_and_stale_evidence(
+) -> Result<()> {
     for (case, expected) in [
         ("config_generation", "generation_mismatch"),
         ("routing_generation", "generation_mismatch"),

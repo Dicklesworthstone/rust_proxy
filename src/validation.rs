@@ -693,7 +693,8 @@ pub fn validate_settings(settings: &Settings) -> Vec<ValidationResult> {
 /// Validate load balance strategy configuration against proxy weights.
 ///
 /// This function checks for strategy-specific issues:
-/// - If strategy is "weighted", warn if any proxy has weight = 0 (will never be selected)
+/// - In mixed weighted configurations, zero weights exclude normal routing
+/// - All-zero weighted configurations retain the first-eligible fallback
 /// - Strategy is already validated by serde deserialization (only valid enum variants allowed)
 pub fn validate_load_balance_config(
     strategy: LoadBalanceStrategy,
@@ -720,17 +721,25 @@ pub fn validate_load_balance_config(
                 .map(|p| p.id.as_str())
                 .collect();
 
-            if !zero_weight_proxies.is_empty() {
+            if zero_weight_proxies.len() == proxies.len() {
+                results.push(
+                    ValidationResult::warning(
+                        "proxy",
+                        "All proxy weights are zero; weighted routing falls back to the first eligible proxy",
+                    )
+                    .with_suggestion("Set positive weights to distribute traffic across proxies"),
+                );
+            } else if !zero_weight_proxies.is_empty() {
                 results.push(
                     ValidationResult::warning(
                         "proxy",
                         format!(
-                            "Proxies with weight=0 will never be selected in weighted mode: {}",
+                            "Zero-weight proxies are excluded from normal weighted routing: {}",
                             zero_weight_proxies.join(", ")
                         ),
                     )
                     .with_suggestion(
-                        "Set weight > 0 for proxies you want included in load balancing",
+                        "Set weight > 0 to include these proxies. Explicit try_all/use_last degradation can still retry them",
                     ),
                 );
             }
@@ -812,6 +821,46 @@ pub fn validate_active_proxy(
 mod tests {
     use super::*;
     use crate::config::ProxyAuth;
+
+    #[test]
+    fn weighted_zero_warnings_distinguish_exclusion_from_all_zero_fallback() {
+        let mut proxies = [
+            ProxyConfig {
+                id: "enabled".into(),
+                url: "http://127.0.0.1:8080".into(),
+                auth: ProxyAuth::default(),
+                priority: None,
+                health_check_url: None,
+                weight: 100,
+            },
+            ProxyConfig {
+                id: "disabled".into(),
+                url: "http://127.0.0.1:8081".into(),
+                auth: ProxyAuth::default(),
+                priority: None,
+                health_check_url: None,
+                weight: 0,
+            },
+        ];
+        let mixed = validate_load_balance_config(LoadBalanceStrategy::Weighted, &proxies);
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed[0].severity, ValidationSeverity::Warning);
+        assert!(mixed[0]
+            .message
+            .contains("normal weighted routing: disabled"));
+        assert!(mixed[0]
+            .suggestion
+            .as_deref()
+            .is_some_and(|suggestion| suggestion.contains("try_all/use_last")));
+
+        proxies[0].weight = 0;
+        let all_zero = validate_load_balance_config(LoadBalanceStrategy::Weighted, &proxies);
+        assert_eq!(all_zero.len(), 1);
+        assert_eq!(all_zero[0].severity, ValidationSeverity::Warning);
+        assert!(all_zero[0].message.contains("first eligible proxy"));
+        assert!(!all_zero[0].message.contains("excluded"));
+        assert!(validate_load_balance_config(LoadBalanceStrategy::RoundRobin, &proxies).is_empty());
+    }
 
     #[test]
     fn test_valid_hostname() {

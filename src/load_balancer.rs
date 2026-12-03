@@ -19,6 +19,14 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 
+/// A zero weight disables normal weighted routing when the configuration has
+/// any positive weight. Decide this before health filtering: an outage must
+/// not turn a mixed configuration into the all-zero fallback configuration.
+/// Explicit degradation policies have their own candidate contract.
+pub(crate) fn excludes_zero_weight(strategy: LoadBalanceStrategy, proxies: &[ProxyConfig]) -> bool {
+    strategy == LoadBalanceStrategy::Weighted && proxies.iter().any(|proxy| proxy.weight > 0)
+}
+
 /// Scheduling credits are kept only for the current eligible weighted set.
 /// Resetting on membership or weight changes prevents recovered/new endpoints
 /// from inheriting stale debt, without accumulating entries for removed proxies.
@@ -179,9 +187,13 @@ impl LoadBalancer {
         state: &StateStore,
         preferred: Option<&str>,
     ) -> Option<String> {
-        // Collect healthy proxies with their data
+        // Preserve configured weight eligibility through health filtering.
+        let exclude_zero_weight = excludes_zero_weight(strategy, proxies);
         let mut healthy = Vec::with_capacity(proxies.len());
         for proxy in proxies {
+            if exclude_zero_weight && proxy.weight == 0 {
+                continue;
+            }
             let status = state.get_health_status(&proxy.id).await;
             if status == HealthStatus::Healthy || status == HealthStatus::Unknown {
                 healthy.push(proxy);
@@ -898,6 +910,77 @@ mod tests {
         // Should fall back to first proxy when all weights are zero
         let selected = balancer.select_weighted(&refs);
         assert_eq!(selected, Some("zero1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn weighted_health_filtering_cannot_revive_disabled_proxies() {
+        let balancer = LoadBalancer::new();
+        let state = StateStore::new_for_testing();
+        let mut proxies = [
+            make_proxy("weighted-outage-primary", None, 100),
+            make_proxy("weighted-outage-backup", None, 1),
+            make_proxy("weighted-outage-disabled", None, 0),
+        ];
+        for proxy in &proxies[..2] {
+            state
+                .record_health_check(&proxy.id, false, None, Some("outage".into()), 1)
+                .await;
+        }
+        // Neither an unknown nor a freshly healthy disabled peer can turn an
+        // outage of the positive-weight set into the all-zero fallback.
+        for healthy_disabled in [false, true] {
+            if healthy_disabled {
+                state
+                    .record_health_check(&proxies[2].id, true, Some(1.0), None, 1)
+                    .await;
+            }
+            assert_eq!(
+                balancer
+                    .select_proxy(LoadBalanceStrategy::Weighted, &proxies, &state, None)
+                    .await,
+                None
+            );
+            assert_eq!(
+                balancer
+                    .select_fallback_proxy(LoadBalanceStrategy::Weighted, &proxies, &state)
+                    .await,
+                None
+            );
+        }
+        assert_eq!(balancer.get_stats().total, 0);
+
+        state
+            .record_health_check(&proxies[1].id, true, Some(10.0), None, 1)
+            .await;
+        assert_eq!(
+            balancer
+                .select_proxy(LoadBalanceStrategy::Weighted, &proxies, &state, None)
+                .await
+                .as_deref(),
+            Some("weighted-outage-backup")
+        );
+
+        // Zero weights do not disable other strategies. Preserve the explicit
+        // all-zero configuration contract as well: first healthy/unknown wins.
+        state
+            .record_health_check(&proxies[1].id, false, None, Some("outage".into()), 1)
+            .await;
+        assert_eq!(
+            balancer
+                .select_proxy(LoadBalanceStrategy::RoundRobin, &proxies, &state, None)
+                .await
+                .as_deref(),
+            Some("weighted-outage-disabled")
+        );
+        proxies[0].weight = 0;
+        proxies[1].weight = 0;
+        assert_eq!(
+            balancer
+                .select_proxy(LoadBalanceStrategy::Weighted, &proxies, &state, None)
+                .await
+                .as_deref(),
+            Some("weighted-outage-disabled")
+        );
     }
 
     #[test]
