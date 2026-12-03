@@ -128,6 +128,177 @@ fn read_stderr(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
+// A regular file can still stall inside a filesystem read after validation.
+// This preload fixture affects only the spawned daemon: the test arms one
+// exact inode, waits for its actual read entry, and never releases that call.
+// The daemon's own startup/shutdown budgets must therefore end the process.
+const STALLED_REGULAR_READ_SHIM: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+typedef ssize_t (*read_function)(int, void *, size_t);
+static read_function next_read;
+
+__attribute__((constructor))
+static void resolve_read(void) {
+    int saved_errno = errno;
+    next_read = (read_function)dlsym(RTLD_NEXT, "read");
+    errno = saved_errno;
+}
+
+ssize_t read(int fd, void *buffer, size_t count) {
+    int saved_errno = errno;
+    const char *target = getenv("RUST_PROXY_STALLED_READ_TARGET");
+    const char *armed = getenv("RUST_PROXY_STALLED_READ_ARMED");
+    const char *entered = getenv("RUST_PROXY_STALLED_READ_ENTERED");
+    struct stat actual;
+    struct stat expected;
+    if (count > 0 && target && armed && entered && access(armed, F_OK) == 0 &&
+        fstat(fd, &actual) == 0 && S_ISREG(actual.st_mode) &&
+        stat(target, &expected) == 0 && S_ISREG(expected.st_mode) &&
+        actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino) {
+        int marker = open(entered, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (marker < 0 && errno != EEXIST) {
+            return -1;
+        }
+        if (marker >= 0) {
+            if (write(marker, "1", 1) != 1) {
+                close(marker);
+                errno = EIO;
+                return -1;
+            }
+            close(marker);
+        }
+        errno = saved_errno;
+        // Handled SIGTERM/SIGINT may interrupt pause, but cannot complete
+        // this native read or supply a fixture deadline/EOF.
+        for (;;) {
+            pause();
+        }
+    }
+    errno = saved_errno;
+    // Preserve libc's ordinary read/cancellation behavior. The fallback is
+    // needed only if a read occurs before this library's constructor runs.
+    if (next_read) {
+        return next_read(fd, buffer, count);
+    }
+    return syscall(SYS_read, fd, buffer, count);
+}
+"#;
+
+fn stalled_regular_read_library() -> Result<&'static Path> {
+    use std::io::Write as _;
+    use std::sync::OnceLock;
+
+    static LIBRARY: OnceLock<std::result::Result<PathBuf, String>> = OnceLock::new();
+    let library = LIBRARY.get_or_init(|| {
+        let compile = || -> Result<PathBuf> {
+            let work = TempDir::new()?.keep();
+            let library = work.join("stalled-regular-read.so");
+            let mut compiler = Command::new("cc")
+                .args([
+                    "-std=c11", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror", "-x",
+                    "c", "-", "-o",
+                ])
+                .arg(&library)
+                .arg("-ldl")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .context("native-read fault fixture requires a working C compiler (cc)")?;
+            compiler
+                .stdin
+                .take()
+                .context("C compiler has no input pipe")?
+                .write_all(STALLED_REGULAR_READ_SHIM.as_bytes())?;
+            let output = compiler.wait_with_output()?;
+            anyhow::ensure!(
+                output.status.success(),
+                "native-read fault fixture compilation failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(library)
+        };
+        compile().map_err(|error| format!("{error:#}"))
+    });
+    match library {
+        Ok(path) => Ok(path.as_path()),
+        Err(error) => anyhow::bail!("cannot prepare native-read fault fixture: {error}"),
+    }
+}
+
+struct StalledRegularRead {
+    target: PathBuf,
+    armed: PathBuf,
+    entered: PathBuf,
+}
+
+impl StalledRegularRead {
+    fn new(target: &Path) -> Self {
+        Self {
+            target: target.to_path_buf(),
+            armed: target.with_extension("read-stall.armed"),
+            entered: target.with_extension("read-stall.entered"),
+        }
+    }
+
+    fn configure(&self, command: &mut Command) -> Result<()> {
+        anyhow::ensure!(
+            !self.entered.try_exists()?,
+            "native-read entry marker already exists before daemon spawn"
+        );
+        command
+            .env("LD_PRELOAD", stalled_regular_read_library()?)
+            .env("RUST_PROXY_STALLED_READ_TARGET", &self.target)
+            .env("RUST_PROXY_STALLED_READ_ARMED", &self.armed)
+            .env("RUST_PROXY_STALLED_READ_ENTERED", &self.entered);
+        Ok(())
+    }
+
+    fn arm(&self) -> Result<()> {
+        anyhow::ensure!(
+            std::fs::metadata(&self.target)?.is_file(),
+            "native-read fault target must be a regular file"
+        );
+        std::fs::write(&self.armed, b"armed")?;
+        Ok(())
+    }
+
+    async fn wait_until_entered(&self, child: &mut Child, budget: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            anyhow::ensure!(
+                child.try_wait()?.is_none(),
+                "daemon exited before entering the native read of {}",
+                self.target.display()
+            );
+            match std::fs::read(&self.entered) {
+                Ok(bytes) if bytes == b"1" => return Ok(()),
+                // The marker is visible between creation and its one-byte
+                // write. Neither this empty state nor absence proves entry.
+                Ok(bytes) if bytes.is_empty() => {}
+                Ok(bytes) => anyhow::bail!("invalid native-read entry marker: {bytes:?}"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("read native-read entry marker"),
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "native-read fixture never entered {}; preload must be active",
+                self.target.display()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
 /// Wait until the daemon's transparent-proxy listener accepts connections.
 async fn wait_for_listener(
     addr: std::net::SocketAddr,
@@ -428,8 +599,6 @@ async fn sigint_and_sigterm_drain_an_open_tunnel_and_exit_normally() -> Result<(
 #[tokio::test]
 async fn sigterm_bounds_final_flush_with_a_stalled_native_state_reader() -> Result<()> {
     use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 
     require_non_root();
     let mock = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
@@ -447,13 +616,16 @@ async fn sigterm_bounds_final_flush_with_a_stalled_native_state_reader() -> Resu
         home._temp.path().display(),
         stderr_path.display()
     );
-    let mut child = spawn_daemon(&home, true, &stderr_path)?;
+    let stalled_read = StalledRegularRead::new(&state_path);
+    let mut command = daemon_command(&home, true, &stderr_path)?;
+    stalled_read.configure(&mut command)?;
+    let mut child = command.spawn()?;
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], listen_port));
     let result: Result<()> = async {
         wait_for_listener(address, &home, &mut child).await?;
 
-        // Serialize fixture replacement with the real directory-scoped state
-        // writer. Preserve the existing file; only the new FIFO is stalled.
+        // Arm the native-read fault under the real directory-scoped writer
+        // lock. The existing regular file and its bytes remain in place.
         let directory = std::fs::File::open(&state_dir)?;
         let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
@@ -474,40 +646,15 @@ async fn sigterm_bounds_final_flush_with_a_stalled_native_state_reader() -> Resu
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let preserved = std::fs::read(&state_path)?;
-        std::fs::rename(&state_path, &preserved_path)?;
-        let fifo_path = std::ffi::CString::new(state_path.as_os_str().as_bytes())?;
-        // SAFETY: fifo_path is a live NUL-terminated path inside this fixture.
-        anyhow::ensure!(
-            unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) } == 0,
-            "cannot create stalled state FIFO: {}",
-            std::io::Error::last_os_error()
-        );
+        std::fs::write(&preserved_path, &preserved)?;
+        stalled_read.arm()?;
         drop(directory);
 
-        // A nonblocking write-only open succeeds only once the daemon has
-        // entered the FIFO as a reader. Keep this writer open without bytes
-        // through process exit, so the native read can neither finish nor EOF.
-        let reader_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-        let _fifo_writer = loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&state_path)
-            {
-                Ok(writer) => break writer,
-                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {}
-                Err(error) => return Err(error).context("open stalled-state fixture writer"),
-            }
-            anyhow::ensure!(
-                child.try_wait()?.is_none(),
-                "daemon exited before stalled read"
-            );
-            anyhow::ensure!(
-                tokio::time::Instant::now() < reader_deadline,
-                "periodic state worker never entered the real FIFO read"
-            );
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        };
+        // The preload marks only a nonempty read of this exact regular inode.
+        // It supplies neither bytes nor EOF, even after a handled signal.
+        stalled_read
+            .wait_until_entered(&mut child, Duration::from_secs(8))
+            .await?;
 
         let signal = Command::new("kill")
             .args(["-TERM", &child.id().to_string()])
@@ -545,10 +692,9 @@ async fn sigterm_bounds_final_flush_with_a_stalled_native_state_reader() -> Resu
         );
         anyhow::ensure!(
             std::fs::read(&preserved_path)? == preserved
-                && std::fs::symlink_metadata(&state_path)?
-                    .file_type()
-                    .is_fifo(),
-            "fault fixture did not preserve the original state and blocked FIFO"
+                && std::fs::read(&state_path)? == preserved
+                && std::fs::symlink_metadata(&state_path)?.is_file(),
+            "fault fixture did not preserve the original regular state file"
         );
         Ok(())
     }
@@ -562,9 +708,6 @@ async fn sigterm_bounds_final_flush_with_a_stalled_native_state_reader() -> Resu
 
 #[tokio::test]
 async fn startup_persistence_waits_are_interruptible_and_bounded() -> Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-
     require_non_root();
     let mock = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
     // Interrupt both native startup readers, and independently exercise the
@@ -582,45 +725,28 @@ async fn startup_persistence_waits_are_interruptible_and_bounded() -> Result<()>
             std::fs::write(state_dir.join("state.json"), b"{\"proxies\":{}}\n")?;
         }
         let stalled_path = state_dir.join(filename);
-        let fifo_path = std::ffi::CString::new(stalled_path.as_os_str().as_bytes())?;
-        // SAFETY: this live NUL-terminated path names a new fixture FIFO.
-        anyhow::ensure!(
-            unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) } == 0,
-            "cannot create startup FIFO: {}",
-            std::io::Error::last_os_error()
-        );
+        let preserved: &[u8] = if filename == "state.json" {
+            b"{\"proxies\":{}}\n"
+        } else {
+            b"{}\n"
+        };
+        std::fs::write(&stalled_path, preserved)?;
+        let stalled_read = StalledRegularRead::new(&stalled_path);
+        stalled_read.arm()?;
         let notify_path = home._temp.path().join("startup-notify");
         let receiver = std::os::unix::net::UnixDatagram::bind(&notify_path)?;
         receiver.set_nonblocking(true)?;
         let stderr_path = home._temp.path().join("startup-persistence.stderr.log");
-        let mut child = daemon_command(&home, true, &stderr_path)?
-            .env("NOTIFY_SOCKET", &notify_path)
-            .spawn()?;
+        let mut command = daemon_command(&home, true, &stderr_path)?;
+        command.env("NOTIFY_SOCKET", &notify_path);
+        stalled_read.configure(&mut command)?;
+        let mut child = command.spawn()?;
         let result: Result<()> = async {
-            // A successful nonblocking writer open proves the actual daemon
-            // worker reached the FIFO. Retain it without supplying bytes or
-            // EOF until after the process exits; no mock timeout releases it.
-            let entered_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            let _writer = loop {
-                match std::fs::OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(&stalled_path)
-                {
-                    Ok(writer) => break writer,
-                    Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {}
-                    Err(error) => return Err(error).context("open startup FIFO writer"),
-                }
-                anyhow::ensure!(
-                    child.try_wait()?.is_none(),
-                    "daemon exited before entering {filename}"
-                );
-                anyhow::ensure!(
-                    tokio::time::Instant::now() < entered_deadline,
-                    "startup worker never entered {filename}"
-                );
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            };
+            // Only entry into the selected regular file's native read can
+            // create this marker. No fixture timeout or EOF releases it.
+            stalled_read
+                .wait_until_entered(&mut child, Duration::from_secs(5))
+                .await?;
 
             if let Some(signal) = signal {
                 shutdown_with_signal(&mut child, signal)?;
@@ -658,10 +784,9 @@ async fn startup_persistence_waits_are_interruptible_and_bounded() -> Result<()>
                 "startup cancellation left the listener open"
             );
             anyhow::ensure!(
-                std::fs::symlink_metadata(&stalled_path)?
-                    .file_type()
-                    .is_fifo(),
-                "startup replaced the stalled fixture instead of bounding its wait"
+                std::fs::symlink_metadata(&stalled_path)?.is_file()
+                    && std::fs::read(&stalled_path)? == preserved,
+                "startup changed the stalled regular file instead of bounding its wait"
             );
             Ok(())
         }
