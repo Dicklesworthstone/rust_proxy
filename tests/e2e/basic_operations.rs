@@ -8,6 +8,199 @@ use crate::common::mock_proxy::{MockBehavior, MockProxy};
 use crate::common::TestHarness;
 use anyhow::Context as _;
 
+fn doctor_test_tool(directory: &std::path::Path, program: &str, body: &str) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = directory.join(program);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}"))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+fn doctor_test_tools(harness: &TestHarness) -> anyhow::Result<std::path::PathBuf> {
+    let directory = harness.temp_dir.path().join("doctor-tools");
+    std::fs::create_dir_all(&directory)?;
+    for (program, version) in [
+        ("iptables", "iptables v1.8.11 (legacy)"),
+        ("iptables-restore", "iptables-restore v1.8.11 (legacy)"),
+        ("ipset", "ipset v7.22"),
+    ] {
+        doctor_test_tool(&directory, program, &format!("printf '%s\\n' '{version}'\n"))?;
+    }
+    Ok(directory)
+}
+
+async fn doctor_test_run(
+    harness: &TestHarness,
+    tools: &std::path::Path,
+    config_path: &std::path::Path,
+) -> anyhow::Result<(std::process::Output, serde_json::Value)> {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rust_proxy"));
+    command
+        .args(["doctor", "--offline", "--json"])
+        .env("RUST_PROXY_CONFIG", config_path)
+        .env("RUST_PROXY_STATE_DIR", &harness.state_dir)
+        .env("PATH", tools)
+        .env_remove("RUST_PROXY_OUTPUT_FORMAT")
+        .env_remove("TOON_DEFAULT_FORMAT")
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+        .await
+        .context("doctor exceeded its independent process watchdog")??;
+    cli_8bnf_clean_output(&output);
+    let report = serde_json::from_slice(&output.stdout).with_context(|| {
+        format!(
+            "doctor did not return a JSON report: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })?;
+    Ok((output, report))
+}
+
+#[tokio::test]
+async fn doctor_validates_semantics_and_preserves_setup_warnings() -> anyhow::Result<()> {
+    let harness = TestHarness::new().await?;
+    let tools = doctor_test_tools(&harness)?;
+    let valid = cli_8bnf_config(&harness)?;
+    std::fs::write(&harness.config_path, toml::to_string(&valid)?)?;
+    let (output, report) = doctor_test_run(&harness, &tools, &harness.config_path).await?;
+    assert!(output.status.success(), "{report}");
+    assert_eq!(report["healthy"], true);
+
+    let mut warning = valid.clone();
+    warning.as_table_mut().unwrap().remove("active_proxy");
+    std::fs::write(&harness.config_path, toml::to_string(&warning)?)?;
+    let (output, report) = doctor_test_run(&harness, &tools, &harness.config_path).await?;
+    assert!(output.status.success(), "{report}");
+    assert_eq!(report["healthy"], true);
+    assert!(report["checks"].as_array().unwrap().iter().any(|check| {
+        check["status"] == "warning"
+            && check["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("No active proxy")
+    }));
+
+    let mut invalid = valid;
+    invalid["settings"]["listen_port"] = 0.into();
+    invalid["settings"]["health_check_interval_secs"] = 0.into();
+    let duplicate = invalid["proxies"][0].clone();
+    invalid["proxies"].as_array_mut().unwrap().push(duplicate);
+    std::fs::write(&harness.config_path, toml::to_string(&invalid)?)?;
+    let (output, report) = doctor_test_run(&harness, &tools, &harness.config_path).await?;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(report["healthy"], false);
+    let checks = report["checks"].as_array().unwrap();
+    let validation = checks
+        .iter()
+        .find(|check| check["name"] == "Config Validation")
+        .context("missing configuration validation check")?;
+    assert_eq!(validation["status"], "error");
+    let message = validation["message"].as_str().unwrap();
+    for expected in [
+        "listen_port cannot be 0",
+        "health_check_interval_secs cannot be 0",
+        "Duplicate proxy ID",
+    ] {
+        assert!(message.contains(expected), "{message}");
+    }
+    assert!(checks.iter().all(|check| check["name"] != "Listen Port"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn doctor_missing_config_is_not_validated_as_defaults() -> anyhow::Result<()> {
+    let harness = TestHarness::new().await?;
+    let tools = doctor_test_tools(&harness)?;
+    let missing = harness.temp_dir.path().join("missing-doctor-config.toml");
+    let (output, report) = doctor_test_run(&harness, &tools, &missing).await?;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(report["healthy"], false);
+    let checks = report["checks"].as_array().unwrap();
+    assert!(checks
+        .iter()
+        .any(|check| { check["name"] == "Config Validation" && check["status"] == "error" }));
+    assert!(checks.iter().all(|check| check["name"] != "Listen Port"));
+    assert!(!missing.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn doctor_write_probe_preserves_existing_paths_and_symlink_targets() -> anyhow::Result<()> {
+    let harness = TestHarness::new().await?;
+    let tools = doctor_test_tools(&harness)?;
+    std::fs::write(
+        &harness.config_path,
+        toml::to_string(&cli_8bnf_config(&harness)?)?,
+    )?;
+    let protected = harness.temp_dir.path().join("operator-data");
+    let contents = b"operator data must survive a diagnostic probe";
+    std::fs::write(&protected, contents)?;
+    let existing = harness.state_dir.join(".doctor_test");
+    std::os::unix::fs::symlink(&protected, &existing)?;
+    let entries = || -> std::io::Result<Vec<std::ffi::OsString>> {
+        let mut names = std::fs::read_dir(&harness.state_dir)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    };
+    let before = entries()?;
+    for _ in 0..2 {
+        let (output, report) = doctor_test_run(&harness, &tools, &harness.config_path).await?;
+        assert!(output.status.success(), "{report}");
+        assert!(report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| { check["name"] == "State Directory" && check["status"] == "ok" }));
+        assert_eq!(std::fs::read(&protected)?, contents);
+        assert!(std::fs::symlink_metadata(&existing)?.file_type().is_symlink());
+        assert_eq!(entries()?, before);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn doctor_bounds_stalled_and_noisy_dependency_processes() -> anyhow::Result<()> {
+    for (script, expected) in [
+        ("exec /bin/sleep 6\n", "timed out"),
+        (
+            "while :; do printf '%s' '0123456789abcdef0123456789abcdef'; done\n",
+            "capture limit",
+        ),
+        (
+            "while :; do printf '%s' '0123456789abcdef0123456789abcdef' >&2; done\n",
+            "capture limit",
+        ),
+    ] {
+        let harness = TestHarness::new().await?;
+        let tools = doctor_test_tools(&harness)?;
+        std::fs::write(
+            &harness.config_path,
+            toml::to_string(&cli_8bnf_config(&harness)?)?,
+        )?;
+        doctor_test_tool(&tools, "ipset", script)?;
+        let started = std::time::Instant::now();
+        let (output, report) = doctor_test_run(&harness, &tools, &harness.config_path).await?;
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(report["healthy"], false);
+        let check = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "ipset")
+            .context("missing ipset dependency result")?;
+        assert_eq!(check["status"], "error");
+        assert!(
+            check["message"].as_str().unwrap().contains(expected),
+            "{check}"
+        );
+        assert!(output.stdout.len() < 64 * 1024);
+    }
+    Ok(())
+}
+
 fn cli_8bnf_config(harness: &TestHarness) -> anyhow::Result<toml::Value> {
     let mut config: toml::Value = toml::from_str(&fixtures::single_proxy_config(
         harness.listen_port(),

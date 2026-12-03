@@ -127,6 +127,25 @@ fn real_spawn(program: &str, args: &[&str], stdin_payload: Option<&str>) -> Resu
     spawn_with_limits(program, args, stdin_payload, CommandLimits::default())
 }
 
+/// Read-only dependency probes share the production command owner, with a
+/// short deadline and small output limits appropriate to version strings.
+pub(crate) fn diagnostic_tool_version(program: &str) -> Result<String> {
+    anyhow::ensure!(
+        matches!(program, "iptables" | "iptables-restore" | "ipset" | "nft"),
+        "Unsupported firewall diagnostic tool"
+    );
+    spawn_with_limits(
+        program,
+        &["--version"],
+        None,
+        CommandLimits {
+            timeout: Duration::from_secs(2),
+            stdout_bytes: 16 * 1024,
+            stderr_bytes: 16 * 1024,
+        },
+    )
+}
+
 /// Let routing transaction tests substitute an actual stalled child process
 /// without replacing the production deadline, kill, pipe-drain or reap logic.
 #[cfg(test)]

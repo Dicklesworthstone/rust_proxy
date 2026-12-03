@@ -2219,14 +2219,40 @@ async fn check_config_file() -> DoctorCheck {
 }
 
 async fn check_config_validity(checks: &mut Vec<DoctorCheck>) -> Option<AppConfig> {
-    match AppConfig::load() {
-        Ok(config) => {
-            // Basic validation
-            if config.proxies.is_empty() {
+    // Inspect the selected file, never defaults substituted for a missing one.
+    let loaded = config::config_path()
+        .and_then(|path| load_config_for_reload(&path).map(|config| (config, path)));
+    match loaded {
+        Ok((config, path)) => {
+            let report = validation::validate_config(&config, &path);
+            let details = report
+                .results
+                .iter()
+                .filter(|result| result.severity != validation::ValidationSeverity::Info)
+                .map(|result| {
+                    format!(
+                        "{}: {}",
+                        result.id.as_deref().unwrap_or(result.category),
+                        result.message
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            if report.has_errors() {
+                checks.push(DoctorCheck::error(
+                    "Config Validation",
+                    details,
+                    "Run 'rust_proxy check' and correct the reported configuration errors",
+                ));
+                // Invalid timeouts, ports, targets, or credentials must not
+                // become inputs to later connection and bind probes.
+                return None;
+            }
+            if report.has_warnings() {
                 checks.push(DoctorCheck::warning(
                     "Config Validation",
-                    "No proxies configured",
-                    "Add a proxy with 'rp proxy add <id> <url>'",
+                    details,
+                    "Run 'rust_proxy check' for configuration suggestions",
                 ));
             } else {
                 checks.push(DoctorCheck::ok(
@@ -2238,36 +2264,19 @@ async fn check_config_validity(checks: &mut Vec<DoctorCheck>) -> Option<AppConfi
                     ),
                 ));
             }
-
-            if config.active_proxy.is_none() && !config.proxies.is_empty() {
-                checks.push(DoctorCheck::warning(
+            if let Some(ref active) = config.active_proxy {
+                checks.push(DoctorCheck::ok(
                     "Active Proxy",
-                    "No proxy is currently active",
-                    "Run 'rp activate <proxy-id>' to activate a proxy",
+                    format!("'{}' is configured", active),
                 ));
-            } else if let Some(ref active) = config.active_proxy {
-                let exists = config.proxies.iter().any(|p| &p.id == active);
-                if exists {
-                    checks.push(DoctorCheck::ok(
-                        "Active Proxy",
-                        format!("'{}' is active", active),
-                    ));
-                } else {
-                    checks.push(DoctorCheck::error(
-                        "Active Proxy",
-                        format!("'{}' is set but not found in proxies", active),
-                        "Update active_proxy in config or run 'rp activate <valid-id>'",
-                    ));
-                }
             }
-
             Some(config)
         }
-        Err(e) => {
+        Err(error) => {
             checks.push(DoctorCheck::error(
                 "Config Validation",
-                format!("Failed to load: {}", e),
-                "Check config syntax with 'rp check'",
+                format!("Failed to load: {error:#}"),
+                "Check the selected path and config syntax with 'rust_proxy check'",
             ));
             None
         }
@@ -2275,122 +2284,92 @@ async fn check_config_validity(checks: &mut Vec<DoctorCheck>) -> Option<AppConfi
 }
 
 async fn check_state_directory() -> DoctorCheck {
-    match config::state_dir() {
-        Ok(dir) => {
-            // Check if directory exists
-            if !dir.exists() {
-                // Try to create it
-                if std::fs::create_dir_all(&dir).is_ok() {
-                    return DoctorCheck::ok(
-                        "State Directory",
-                        format!("Created at {}", dir.display()),
-                    );
-                } else {
-                    return DoctorCheck::error(
-                        "State Directory",
-                        format!("Cannot create {}", dir.display()),
-                        "Check parent directory permissions",
-                    );
-                }
-            }
-
-            // Check if writable by creating a temp file
-            let test_file = dir.join(".doctor_test");
-            match std::fs::write(&test_file, "test") {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&test_file);
-                    DoctorCheck::ok("State Directory", format!("Writable at {}", dir.display()))
-                }
-                Err(e) => DoctorCheck::error(
-                    "State Directory",
-                    format!("Not writable: {}", e),
-                    "Check directory permissions",
-                ),
-            }
+    let probe = tokio::task::spawn_blocking(|| -> Result<PathBuf> {
+        let dir = config::state_dir()?;
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("Cannot create state directory {}", dir.display()))?;
+        // An anonymous, exclusively created file cannot overwrite or follow
+        // an operator's .doctor_test entry. Probe actual writes and durability,
+        // including a newly created directory and a full filesystem.
+        let mut file = tempfile::tempfile_in(&dir)
+            .with_context(|| format!("Cannot create a private probe in {}", dir.display()))?;
+        std::io::Write::write_all(&mut file, b"rust_proxy doctor\n")
+            .context("Cannot write state-directory probe")?;
+        file.sync_all()
+            .context("Cannot sync state-directory probe")?;
+        Ok(dir)
+    });
+    match tokio::time::timeout(Duration::from_secs(5), probe).await {
+        Ok(Ok(Ok(dir))) => {
+            DoctorCheck::ok("State Directory", format!("Writable at {}", dir.display()))
         }
-        Err(e) => DoctorCheck::error(
+        Ok(Ok(Err(error))) => DoctorCheck::error(
             "State Directory",
-            format!("Cannot determine path: {}", e),
-            "Check your home directory permissions",
+            format!("Write probe failed: {error:#}"),
+            "Check state-directory permissions, free disk space, and filesystem health",
+        ),
+        Ok(Err(error)) => DoctorCheck::error(
+            "State Directory",
+            format!("Write probe worker failed: {error}"),
+            "Retry doctor and inspect the filesystem if the problem persists",
+        ),
+        Err(_) => DoctorCheck::error(
+            "State Directory",
+            "Write probe timed out after 5 seconds",
+            "Check for a stalled or unavailable state filesystem",
         ),
     }
 }
 
+async fn doctor_tool_version(program: &'static str) -> Result<String> {
+    tokio::task::spawn_blocking(move || iptables::diagnostic_tool_version(program))
+        .await
+        .with_context(|| format!("Failed running {program} version probe"))?
+}
+
 async fn check_system_dependencies() -> Vec<DoctorCheck> {
     let mut checks = Vec::new();
-
-    // Check iptables
-    let iptables_version = std::process::Command::new("iptables")
-        .arg("-V")
-        .output()
-        .ok()
-        .filter(|output| output.status.success());
-    let iptables_ok = iptables_version.is_some();
+    let iptables_version = doctor_tool_version("iptables").await;
     let nft_required = iptables_version
         .as_ref()
-        .is_some_and(|output| String::from_utf8_lossy(&output.stdout).contains("(nf_tables)"));
-
-    if iptables_ok {
-        checks.push(DoctorCheck::ok("iptables", "Available"));
-    } else {
-        checks.push(DoctorCheck::error(
+        .is_ok_and(|version| version.contains("(nf_tables)"));
+    checks.push(match iptables_version {
+        Ok(_) => DoctorCheck::ok("iptables", "Available"),
+        Err(error) => DoctorCheck::error(
             "iptables",
-            "Not found or not executable",
-            "Install iptables (apt install iptables / dnf install iptables)",
-        ));
-    }
+            format!("Version probe failed: {error:#}"),
+            "Install iptables and verify that 'iptables --version' completes successfully",
+        ),
+    });
 
-    // Check ipset
-    let restore_ok = std::process::Command::new("iptables-restore")
-        .arg("--version")
-        .output()
-        .is_ok_and(|output| output.status.success());
-    checks.push(if restore_ok {
-        DoctorCheck::ok("iptables-restore", "Available for atomic routing reload")
-    } else {
-        DoctorCheck::error(
+    checks.push(match doctor_tool_version("iptables-restore").await {
+        Ok(_) => DoctorCheck::ok("iptables-restore", "Available for atomic routing reload"),
+        Err(error) => DoctorCheck::error(
             "iptables-restore",
-            "Not found or not executable",
-            "Install the iptables package; routing reload requires iptables-restore",
-        )
+            format!("Version probe failed: {error:#}"),
+            "Install the iptables package and verify 'iptables-restore --version'",
+        ),
     });
 
     if nft_required {
-        let nft_ok = std::process::Command::new("nft")
-            .arg("--version")
-            .output()
-            .is_ok_and(|output| output.status.success());
-        checks.push(if nft_ok {
-            DoctorCheck::ok(
+        checks.push(match doctor_tool_version("nft").await {
+            Ok(_) => DoctorCheck::ok("nft", "Available for exclusive, atomic nf_tables acquisition"),
+            Err(error) => DoctorCheck::error(
                 "nft",
-                "Available for exclusive, atomic nf_tables acquisition",
-            )
-        } else {
-            DoctorCheck::error(
-                "nft",
-                "Required by the active nf_tables backend but not available",
-                "Install nftables (apt install nftables / dnf install nftables)",
-            )
+                format!("Required nf_tables version probe failed: {error:#}"),
+                "Install nftables and verify that 'nft --version' completes successfully",
+            ),
         });
     }
 
-    // Check ipset
-    let ipset_ok = std::process::Command::new("ipset")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-
-    if ipset_ok {
-        checks.push(DoctorCheck::ok("ipset", "Available"));
-    } else {
-        checks.push(DoctorCheck::error(
+    checks.push(match doctor_tool_version("ipset").await {
+        Ok(_) => DoctorCheck::ok("ipset", "Available"),
+        Err(error) => DoctorCheck::error(
             "ipset",
-            "Not found or not executable",
-            "Install ipset (apt install ipset / dnf install ipset)",
-        ));
-    }
-
+            format!("Version probe failed: {error:#}"),
+            "Install ipset and verify that 'ipset --version' completes successfully",
+        ),
+    });
     checks
 }
 
@@ -2478,7 +2457,7 @@ async fn check_dns_resolution() -> DoctorCheck {
 
     match tokio::time::timeout(
         Duration::from_secs(5),
-        dns::lookup_socket_addrs(test_domain, 80),
+        dns::lookup_probe_socket_addrs(test_domain, 80),
     )
     .await
     {
@@ -2497,6 +2476,11 @@ async fn check_dns_resolution() -> DoctorCheck {
                 )
             }
         }
+        Ok(Err(error)) if error.is::<dns::ProbeDnsCapacityUnavailable>() => DoctorCheck::warning(
+            "DNS Resolution",
+            "Local DNS capacity is occupied; resolution probe deferred",
+            "Retry after existing resolver work completes",
+        ),
         Ok(Err(e)) => DoctorCheck::error(
             "DNS Resolution",
             format!("Failed to resolve {}: {}", test_domain, e),
@@ -6337,8 +6321,10 @@ mod tests {
     async fn trace_tls_trust_wait_is_bounded_and_releases_its_socket() -> Result<()> {
         for host in ["localhost", "::1", "[::1]"] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-            let (socket, accepted) =
-                tokio::join!(TcpStream::connect(listener.local_addr()?), listener.accept());
+            let (socket, accepted) = tokio::join!(
+                TcpStream::connect(listener.local_addr()?),
+                listener.accept()
+            );
             let (mut peer, _) = accepted?;
 
             let result = tokio::time::timeout(
@@ -6363,8 +6349,10 @@ mod tests {
         }
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let (socket, accepted) =
-            tokio::join!(TcpStream::connect(listener.local_addr()?), listener.accept());
+        let (socket, accepted) = tokio::join!(
+            TcpStream::connect(listener.local_addr()?),
+            listener.accept()
+        );
         let (mut peer, _) = accepted?;
         let error = perform_tls_handshake_with_config(
             socket?,
@@ -6378,7 +6366,9 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(
-            error.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
             Some(std::io::ErrorKind::PermissionDenied),
             "native trust failures must retain their typed cause"
         );
