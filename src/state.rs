@@ -1740,6 +1740,10 @@ impl FirewallReceipt {
     }
 
     pub fn load(path: &Path) -> Result<Option<Self>> {
+        Self::load_for_owner(path, crate::iptables::firewall_receipt_owner()?)
+    }
+
+    fn load_for_owner(path: &Path, owner: u32) -> Result<Option<Self>> {
         use std::io::Read;
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let file = match fs::OpenOptions::new()
@@ -1752,12 +1756,11 @@ impl FirewallReceipt {
             Err(error) => return Err(error).context("Failed reading firewall ownership record"),
         };
         let metadata = file.metadata()?;
-        // SAFETY: geteuid only reads the caller's kernel credentials. The
-        // production caller is root; tests use an equally private local path.
-        let owner = unsafe { libc::geteuid() };
+        // Root and capability-based services share root-owned recovery records.
+        // A plain rootless fixture expects only its own private local receipt.
         anyhow::ensure!(
             metadata.is_file() && metadata.uid() == owner && metadata.mode() & 0o022 == 0,
-            "Firewall ownership record must be a private regular file owned by the daemon user"
+            "Firewall ownership record must be a private regular file owned by UID {owner}"
         );
         let mut bytes = Vec::new();
         file.take(16 * 1024 + 1).read_to_end(&mut bytes)?;
@@ -3788,7 +3791,7 @@ mod tests {
 
     #[test]
     fn firewall_receipt_preserves_identity_until_matching_cleanup() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         let work = tempfile::tempdir()?.keep();
         let config_path = work.join("config.toml");
@@ -3800,6 +3803,10 @@ mod tests {
         assert!(receipt.is_current_boot()?);
         receipt.publish(&receipt_path, &ownership)?;
         assert_eq!(FirewallReceipt::load(&receipt_path)?, Some(receipt.clone()));
+        assert_eq!(
+            receipt_path.metadata()?.uid(),
+            crate::iptables::firewall_receipt_owner()?
+        );
         assert_eq!(receipt_path.metadata()?.permissions().mode() & 0o777, 0o600);
         let original = fs::read(&receipt_path)?;
 
@@ -3810,6 +3817,43 @@ mod tests {
         assert_eq!(fs::read(&receipt_path)?, original);
         receipt.remove(&receipt_path, &ownership)?;
         assert!(FirewallReceipt::load(&receipt_path)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn firewall_receipt_rejects_a_different_required_owner_without_mutating_evidence() -> Result<()>
+    {
+        use crate::iptables::RoutingAcquisition::PrimarySet;
+        use std::os::unix::fs::MetadataExt;
+
+        let work = tempfile::tempdir()?;
+        let config_path = work.path().join("config.toml");
+        let receipt_path = work.path().join("firewall.json");
+        fs::write(&config_path, "targets = []")?;
+        let ownership = DaemonOwnership::acquire(&work.path().join("daemon.lock"))?;
+        let mut receipt = FirewallReceipt::new(&config_path, &crate::config::Settings::default())?;
+        receipt.publish(&receipt_path, &ownership)?;
+        let expected_owner = crate::iptables::firewall_receipt_owner()?;
+        let foreign_owner = if expected_owner == 0 { 1 } else { 0 };
+        let original = fs::read(&receipt_path)?;
+        let metadata = fs::metadata(&receipt_path)?;
+        let error = FirewallReceipt::load_for_owner(&receipt_path, foreign_owner).unwrap_err();
+        assert!(format!("{error:#}").contains("owned by UID"));
+        assert_eq!(fs::read(&receipt_path)?, original);
+        assert_eq!(fs::metadata(&receipt_path)?.ino(), metadata.ino());
+        assert_eq!(metadata.uid(), expected_owner);
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        assert_eq!(FirewallReceipt::load(&receipt_path)?, Some(receipt.clone()));
+
+        receipt.record_acquisition(&receipt_path, PrimarySet, &ownership)?;
+        let checkpoint = fs::metadata(&receipt_path)?;
+        assert_ne!(checkpoint.ino(), metadata.ino());
+        assert_eq!(checkpoint.uid(), expected_owner);
+        assert_eq!(checkpoint.gid(), metadata.gid());
+        assert_eq!(checkpoint.mode() & 0o777, 0o600);
+        assert_eq!(checkpoint.nlink(), 1);
+        assert!(FirewallReceipt::load_for_owner(&receipt_path, foreign_owner).is_err());
+        assert_eq!(FirewallReceipt::load(&receipt_path)?, Some(receipt));
         Ok(())
     }
 
@@ -3854,8 +3898,7 @@ mod tests {
                 assert_eq!(fs::read(&receipt_path)?, committed);
             }
             let metadata = fs::metadata(&receipt_path)?;
-            // SAFETY: this reads the test process's effective credentials.
-            assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+            assert_eq!(metadata.uid(), crate::iptables::firewall_receipt_owner()?);
             assert_eq!(metadata.mode() & 0o777, 0o600);
             assert_eq!(metadata.nlink(), 1, "ownership staging link was retained");
             assert_eq!(fs::read_dir(&work)?.count(), 3);

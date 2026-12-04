@@ -94,7 +94,7 @@ enum Commands {
         #[arg(long)]
         run: bool,
     },
-    /// Deactivate proxy routing (clears iptables/ipset if root)
+    /// Deactivate proxy routing (requires firewall privileges to clear rules)
     Deactivate {
         #[arg(long)]
         keep_rules: bool,
@@ -1457,12 +1457,12 @@ async fn activate_cmd(
 fn deactivate_cmd(keep_rules: bool, dry_run: bool, output: &OutputDispatcher) -> Result<()> {
     let config_path = config::config_path()?;
     let receipt_path = std::path::Path::new(state::DEFAULT_FIREWALL_RECEIPT_PATH);
-    let is_root = iptables::require_root().is_ok();
+    let firewall_authorized = iptables::require_firewall_privileges().is_ok();
     if dry_run {
         // Taking the writer lock can create directories and a lock file.
         // A preview is a read-only observation; execution inspects again.
         let config = AppConfig::load()?;
-        let plan = inspect_deactivation(&config, &config_path, receipt_path, keep_rules, is_root)
+        let plan = inspect_deactivation(&config, &config_path, receipt_path, keep_rules, firewall_authorized)
             .with_context(|| {
                 format!(
                     "Could not preview deactivation for {}. Reading the installed firewall state may require sudo",
@@ -1480,7 +1480,7 @@ fn deactivate_cmd(keep_rules: bool, dry_run: bool, output: &OutputDispatcher) ->
         mutation.path(),
         receipt_path,
         keep_rules,
-        is_root,
+        firewall_authorized,
     )?;
 
     match action {
@@ -1490,7 +1490,7 @@ fn deactivate_cmd(keep_rules: bool, dry_run: bool, output: &OutputDispatcher) ->
         }
         DeactivateAction::WarnRemains => {
             eprintln!(
-                "Warning: not running as root; routing rules were NOT removed and remain active."
+                "Warning: missing firewall privileges; routing rules were NOT removed and remain active."
             );
             eprintln!(
                 "Remaining: iptables chain '{}' and ipset '{}'.",
@@ -1518,9 +1518,15 @@ fn deactivate_config_routing(
     config_path: &std::path::Path,
     receipt_path: &std::path::Path,
     keep_rules: bool,
-    is_root: bool,
+    firewall_authorized: bool,
 ) -> Result<(DeactivateAction, String, String)> {
-    let plan = inspect_deactivation(config, config_path, receipt_path, keep_rules, is_root)?;
+    let plan = inspect_deactivation(
+        config,
+        config_path,
+        receipt_path,
+        keep_rules,
+        firewall_authorized,
+    )?;
     if plan.action == DeactivateAction::ProceedClear && plan.removal.is_some() {
         iptables::clear_rules(&plan.chain_name, &plan.ipset_name)?;
     }
@@ -1541,7 +1547,7 @@ fn inspect_deactivation(
     config_path: &std::path::Path,
     receipt_path: &std::path::Path,
     keep_rules: bool,
-    is_root: bool,
+    firewall_authorized: bool,
 ) -> Result<DeactivationPlan> {
     if keep_rules {
         // An explicit keep-rules request never inspects or adopts kernel state.
@@ -1562,7 +1568,7 @@ fn inspect_deactivation(
     )?;
     let removal = iptables::inspect_rule_removal(&chain_name, &ipset_name, None)?;
     Ok(DeactivationPlan {
-        action: deactivate_action(removal.is_some(), is_root, false),
+        action: deactivate_action(removal.is_some(), firewall_authorized, false),
         chain_name,
         ipset_name,
         receipt,
@@ -1586,7 +1592,7 @@ impl DeactivationPlan {
         let mut actions = Vec::new();
         if self.action == DeactivateAction::WarnRemains {
             actions.push(
-                "Root is required to remove these rules. The configuration would be preserved."
+                "Root or the service firewall capabilities are required to remove these rules. The configuration would be preserved."
                     .into(),
             );
         } else {
@@ -1707,11 +1713,15 @@ fn deactivation_firewall_names(
 }
 
 /// Pure decision helper for `deactivate`: what should the command do about rules?
-fn deactivate_action(rules_present: bool, is_root: bool, keep_rules: bool) -> DeactivateAction {
+fn deactivate_action(
+    rules_present: bool,
+    firewall_authorized: bool,
+    keep_rules: bool,
+) -> DeactivateAction {
     if keep_rules {
         return DeactivateAction::NoteKept;
     }
-    if !rules_present || is_root {
+    if !rules_present || firewall_authorized {
         return DeactivateAction::ProceedClear;
     }
     DeactivateAction::WarnRemains
@@ -1719,9 +1729,9 @@ fn deactivate_action(rules_present: bool, is_root: bool, keep_rules: bool) -> De
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeactivateAction {
-    /// Rules absent or root available: clear them and report success.
+    /// Rules absent or firewall authority available: clear them and report success.
     ProceedClear,
-    /// Rules present but cannot be removed (not root): warn and exit non-zero.
+    /// Rules present but privileges are insufficient: warn and exit non-zero.
     WarnRemains,
     /// --keep-rules: no removal attempted; success with an explicit note.
     NoteKept,
@@ -1788,7 +1798,7 @@ fn reload_cmd(output: &OutputDispatcher) -> Result<()> {
 }
 
 fn cleanup_stale_cmd(output: &OutputDispatcher) -> Result<()> {
-    iptables::require_root()?;
+    iptables::require_firewall_privileges()?;
     cleanup_stale_owned(
         None,
         std::path::Path::new(state::DEFAULT_PID_PATH),
@@ -5428,9 +5438,9 @@ async fn run_daemon() -> Result<()> {
     // the operator explicitly opts in via RUST_PROXY_TEST_MODE=1.
     let test_mode = std::env::var("RUST_PROXY_TEST_MODE").as_deref() == Ok("1");
     if !test_mode {
-        iptables::require_root()?;
+        iptables::require_firewall_privileges()?;
     } else {
-        tracing::info!("test mode: skipping root privilege requirement");
+        tracing::info!("test mode: skipping firewall privilege requirement");
     }
     // Register stop/reload handlers before acquiring ownership or recovering
     // a crashed predecessor's routing, including when admission later fails.

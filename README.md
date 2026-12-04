@@ -857,6 +857,30 @@ running systemd commands. Installation reloads systemd's unit definitions; use
 to a running daemon. To customize a unit manually, use
 `service generate --hardened --output rust_proxy.service`.
 
+Generated units can also run under an existing service account:
+
+```bash
+rust_proxy --state-dir /var/lib/rust_proxy service generate \
+  --config /etc/rust_proxy/config.toml --user proxy --group proxy \
+  --hardened --output rust_proxy.service
+```
+
+The generator supplies `CAP_NET_ADMIN`, `CAP_NET_RAW`, `CAP_NET_BIND_SERVICE`,
+`CAP_DAC_OVERRIDE` and `CAP_CHOWN` as ambient capabilities, with the same
+bounding set and `NoNewPrivileges=yes`. Custom-user units receive this
+permission contract even without optional filesystem hardening. The daemon,
+`cleanup-stale` and `deactivate` accept non-root callers only when the required
+network and persistence capabilities are both effective and ambient, so the
+native firewall helpers retain their permissions after execution.
+
+Configuration and state files retain their operator's UID, GID and permissions;
+new ordinary files inherit the selected directory's owner. Firewall recovery
+records remain root-owned and private, allowing a root process and a custom-user
+service to recover each other's crashed routing without trusting foreign-owned
+records. Keep the selected config and state directories private and ensure they
+exist before starting a hardened unit. Installing the system unit still requires
+root.
+
 ```bash
 # (Optional) Set up proxy credentials
 sudo cp rust_proxy.env.example /etc/rust_proxy.env
@@ -888,7 +912,7 @@ sudo systemctl stop rust_proxy
 
 ### Configuration Notes
 
-- The systemd service runs as root (required for iptables/ipset)
+- The installed template runs as root. Generated custom-user units use the explicit capability contract above for iptables/ipset, marked sockets and persistence.
 - The installer records the selected config and state paths. The bundled example unit uses `/root/.config/rust_proxy/config.toml` and `/root/.local/state/rust_proxy/state.json`.
 - Proxy credentials can be set in `/etc/rust_proxy.env`
 - Hardened units allow writes to `/run` for the daemon pidfile, ownership lock, and firewall recovery record. Firewall commands use the shared host lock at `/run/xtables.lock`.

@@ -902,6 +902,9 @@ fn atomic_publish(path: &Path, content: &[u8], mode: PublicationMode) -> Result<
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let durable = mode != PublicationMode::Replace;
+    let receipt_owner = durable
+        .then(crate::iptables::firewall_receipt_owner)
+        .transpose()?;
     let parent = nonempty_parent(path);
     std::fs::create_dir_all(parent)?;
     let metadata = if durable {
@@ -919,15 +922,13 @@ fn atomic_publish(path: &Path, content: &[u8], mode: PublicationMode) -> Result<
             "Ownership publication already exists; refusing to replace recovery evidence",
         );
     }
-    if mode == PublicationMode::ReplaceDurable {
+    if let Some(owner) = receipt_owner.filter(|_| mode == PublicationMode::ReplaceDurable) {
         let previous = previous
             .as_ref()
             .context("Ownership publication disappeared before its checkpoint")?;
-        // SAFETY: geteuid only reads this process's credentials.
-        let owner = unsafe { libc::geteuid() };
         anyhow::ensure!(
             previous.is_file() && previous.uid() == owner && previous.mode() & 0o022 == 0,
-            "Ownership publication must remain a private regular file owned by the daemon user"
+            "Ownership publication must remain a private regular file owned by UID {owner}"
         );
     }
     let mut staging = None;
@@ -950,18 +951,34 @@ fn atomic_publish(path: &Path, content: &[u8], mode: PublicationMode) -> Result<
     let (temp, mut file) = staging.context("No unused persistence staging filename available")?;
     let _staging_cleanup = durable.then(|| StagedOwnershipPublication(temp.clone()));
     // Populate and chmod while the staging file still belongs to this process.
-    // A root daemon may subsequently transfer it back to an ordinary operator;
+    // A privileged daemon may transfer it back to an ordinary operator or root;
     // chmod after that transfer would require CAP_FOWNER in the service sandbox.
     // Writing before the transfer also keeps incomplete contents private.
     file.write_all(content)?;
     if let Some(previous) = &previous {
         file.set_permissions(previous.permissions())?;
     }
-    // Root daemon publications retain the operator's ownership; a new file
-    // inherits its containing directory's owner. Ordinary writers retain their
-    // own ownership, with the previous file's access mode kept when present.
-    // SAFETY: geteuid only reads the process's kernel credential state.
-    if unsafe { libc::geteuid() } == 0 && mode != PublicationMode::CreateDurable {
+    if let Some(owner) = receipt_owner {
+        // Recovery evidence belongs to root for both root and capability-based
+        // services. Set its ownership before either CREATE or CHECKPOINT is
+        // synced and published; it must never inherit an operator-owned parent.
+        // Ordinary rootless fixtures retain their own UID and prior group.
+        let group = if owner == 0 {
+            0
+        } else if let Some(previous) = &previous {
+            previous.gid()
+        } else {
+            file.metadata()?.gid()
+        };
+        // SAFETY: live staging-file descriptor and validated publication UID.
+        if unsafe { libc::fchown(file.as_raw_fd(), owner, group) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("Failed setting firewall ownership record owner");
+        }
+    } else if crate::iptables::can_preserve_file_owner()? {
+        // Root and CAP_CHOWN services preserve the operator's ownership, even
+        // when the daemon runs under a separate service account. A new ordinary
+        // file inherits its containing directory's owner and group.
         let owner = match &previous {
             Some(metadata) => metadata.clone(),
             None => std::fs::metadata(parent)?,
@@ -1234,6 +1251,16 @@ LimitNOFILE=65535
         group = group
     );
 
+    if hardened || !matches!(user, "root" | "0") {
+        // Firewall capabilities must survive exec into the native helpers.
+        // DAC_OVERRIDE and CHOWN keep the operator's private config/state
+        // accessible and preserve ownership, including root-owned receipts.
+        // These permissions are necessary independently of optional hardening.
+        service.push_str("\n# Required firewall and persistence permissions\n");
+        service.push_str("AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE CAP_CHOWN\n");
+        service.push_str("CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE CAP_CHOWN\n");
+        service.push_str("NoNewPrivileges=yes\n");
+    }
     if hardened {
         service.push_str(&hardening_section(&config_path, &state_dir)?);
     }
@@ -1528,13 +1555,8 @@ fn hardening_section(config_path: &Path, state_dir: &Path) -> Result<String> {
         quote_service_value(service_path(state_dir, "state directory")?)
     ));
     // ReadWritePaths controls the mount namespace, not normal file permissions.
-    // Units generated by an operator keep their private config/state paths:
-    // DAC_OVERRIDE permits access, and CHOWN preserves ownership on publication.
-    // atomic_write completes chmod before transferring ownership, so FOWNER is
-    // not needed. ProtectSystem and the explicit write paths still constrain IO.
-    section.push_str("AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE CAP_CHOWN\n");
-    section.push_str("CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE CAP_CHOWN\n");
-    section.push_str("NoNewPrivileges=yes\n");
+    // The common service capability contract provides DAC_OVERRIDE and CHOWN;
+    // explicit write paths still constrain IO for hardened installations.
     // Manual and service instances share the ownership lock and pidfile in
     // /run. The pidfile is created and removed, so its parent must be writable.
     // Use the same xtables lock as firewall tools outside the service.
@@ -2404,16 +2426,42 @@ mod tests {
         let _env_guard = crate::config::tests::CONFIG_ENV_LOCK.lock();
         let binary = Path::new("/opt/rust_proxy/bin/rust_proxy");
         let config = Path::new("/etc/rust_proxy/custom.toml");
-        let service = generate_service_file(binary, config, "proxy", "proxy-group", false)?;
-        assert!(service.lines().any(|line| line == "User=proxy"));
-        assert!(service.lines().any(|line| line == "Group=proxy-group"));
-        assert!(!service.lines().any(|line| line == "User=root"));
-        assert!(!service.lines().any(|line| line == "Group=root"));
-        // Unit generation supports account selection; the daemon still requires
-        // UID 0. Text output alone does not prove a non-root service can run.
+        for user in ["proxy", "1000"] {
+            for hardened in [false, true] {
+                let service = generate_service_file(binary, config, user, "proxy-group", hardened)?;
+                assert!(service.lines().any(|line| line == format!("User={user}")));
+                assert!(service.lines().any(|line| line == "Group=proxy-group"));
+                assert!(!service.lines().any(|line| line == "User=root"));
+                assert!(!service.lines().any(|line| line == "Group=root"));
+                for required in [
+                    "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE CAP_CHOWN",
+                    "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE CAP_CHOWN",
+                    "NoNewPrivileges=yes",
+                    "Environment=\"RUST_PROXY_CONFIG=/etc/rust_proxy/custom.toml\"",
+                ] {
+                    assert_eq!(
+                        service.lines().filter(|line| *line == required).count(),
+                        1,
+                        "missing or duplicate permission for user={user}, hardened={hardened}: {required}"
+                    );
+                }
+                assert_eq!(
+                    service
+                        .lines()
+                        .filter(|line| *line == "ProtectSystem=strict")
+                        .count(),
+                    usize::from(hardened)
+                );
+            }
+        }
+        // Numeric UID 0 follows the ordinary root unit policy. Actual non-root
+        // execution and ownership transfer are covered by the kernel fixture.
         let numeric = generate_service_file(binary, config, "0", "1000", false)?;
         assert!(numeric.lines().any(|line| line == "User=0"));
         assert!(numeric.lines().any(|line| line == "Group=1000"));
+        assert!(!numeric
+            .lines()
+            .any(|line| line.starts_with("AmbientCapabilities=")));
         Ok(())
     }
 
@@ -2616,7 +2664,12 @@ mod tests {
         let _env_guard = crate::config::tests::CONFIG_ENV_LOCK.lock();
         let _restore = RestoreServiceStateEnvironment::capture();
         let selected = PathBuf::from("/tmp/operator state");
-        for (user, hardened) in [("root", false), ("root", true), ("proxy", true)] {
+        for (user, hardened) in [
+            ("root", false),
+            ("root", true),
+            ("proxy", false),
+            ("proxy", true),
+        ] {
             std::env::set_var("RUST_PROXY_STATE_DIR", &selected);
             let service = generate_service_file(
                 Path::new("/usr/local/bin/rust_proxy"),

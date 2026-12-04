@@ -28,6 +28,10 @@ FIRST = ("RP_QUALIFY", "rp_qualify", 19080)
 RESTART = ("RP_RESTART", "rp_restart", 19081)
 WORK = Path("/run/rp-qualification")
 SCRIPT = str(Path(__file__).resolve())
+SERVICE_UID = 65534
+OPERATOR_UID = 65533
+SERVICE_CAPS = ("net_admin", "net_raw", "net_bind_service", "dac_override", "chown")
+SERVICE_CAP_BITS = sum(1 << bit for bit in (12, 13, 10, 1, 0))
 
 
 def require(condition, message):
@@ -119,6 +123,109 @@ def wait_for(process, description, predicate):
 
 def firewall():
     return run("iptables", "-t", "nat", "-S"), run("ipset", "save")
+
+
+def service_credentials(caps=SERVICE_CAPS, ambient=True, uid=SERVICE_UID):
+    selected = ",".join(["-all", *(f"+{cap}" for cap in caps)])
+    return ["setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups",
+            f"--bounding-set={selected}", f"--inh-caps={selected}",
+            f"--ambient-caps={selected if ambient else '-all'}", "--no-new-privs", "--"]
+
+
+def operator_files(env, require_state=True):
+    paths = [Path(env["RUST_PROXY_CONFIG"]), Path(env["RUST_PROXY_STATE_DIR"]) / "runtime.json"]
+    state = Path(env["RUST_PROXY_STATE_DIR"]) / "state.json"
+    if require_state or state.exists():
+        paths.append(state)
+    for path in paths:
+        metadata = path.stat()
+        require((metadata.st_uid, metadata.st_gid, metadata.st_mode & 0o777)
+                == (OPERATOR_UID, OPERATOR_UID, 0o600),
+                f"capability service changed operator file ownership/mode: {path}")
+
+
+def qualify_capability_service(binary, original_env, log, baseline):
+    """Use actual Linux credentials, native firewall helpers and private operator files."""
+    operator = Path("/run/rp-operator")
+    state = operator / "state"
+    operator.mkdir(mode=0o700)
+    state.mkdir(mode=0o700)
+    config = operator / "config.toml"
+    write_config(config, FIRST)
+    existing_state = state / "state.json"
+    existing_state.write_text('{"proxies": {}}')
+    for path in (operator, state, config, existing_state):
+        os.chown(path, OPERATOR_UID, OPERATOR_UID)
+        path.chmod(0o700 if path.is_dir() else 0o600)
+    env = dict(original_env, RUST_PROXY_CONFIG=str(config), RUST_PROXY_STATE_DIR=str(state))
+    credentials = service_credentials()
+
+    # Each incomplete contract must fail before claiming ownership or touching
+    # the real firewall. File capabilities alone cannot retain helper privileges.
+    cases = [("ordinary account", (), True), ("no ambient capabilities", SERVICE_CAPS, False)]
+    cases += [(f"missing {cap}", tuple(c for c in SERVICE_CAPS if c != cap), True)
+              for cap in ("net_admin", "net_raw", "dac_override", "chown")]
+    original_files = (config.read_bytes(), existing_state.read_bytes())
+    for description, caps, ambient in cases:
+        rejected = subprocess.run([*service_credentials(caps, ambient), binary, "daemon"],
+                                  env=env, text=True, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, timeout=10)
+        require(rejected.returncode > 0 and "CAP_" in rejected.stdout,
+                f"{description} did not fail at the privilege gate: {rejected.stdout}")
+        require(firewall() == baseline and not PID_FILE.exists() and not RECEIPT.exists(),
+                f"{description} changed firewall ownership before rejection")
+        require((config.read_bytes(), existing_state.read_bytes()) == original_files,
+                f"{description} changed operator files before rejection")
+    print("PASS incomplete non-root capability contracts rejected before ownership or routing",
+          flush=True)
+
+    # A root-owned crash record must be usable by a different service UID.
+    qualify_daemon(binary, env, log, FIRST, baseline, signal.SIGKILL,
+                   scenario="capability-root-predecessor")
+    (state / "runtime.json").rename(state / "root-runtime.saved.json")
+    write_config(config, RESTART)
+    qualify_daemon(binary, env, log, RESTART, baseline, signal.SIGKILL,
+                   scenario="capability-service-replacement", command_prefix=credentials,
+                   expected_uid=SERVICE_UID, verify_operator=True)
+    # Root startup must in turn accept the service's root-owned receipt.
+    write_config(config, RESTART)
+    qualify_daemon(binary, env, log, RESTART, baseline, signal.SIGTERM,
+                   scenario="capability-root-replacement")
+    require(firewall() == baseline and not RECEIPT.exists() and not PID_FILE.exists(),
+            "root replacement did not recover and clean the custom-user generation")
+    operator_files(env)
+
+    # Exercise both manual capability-bearing recovery commands against real
+    # crash evidence, including the operator-owned config update by deactivate.
+    write_config(config, FIRST)
+    qualify_daemon(binary, env, log, FIRST, baseline, signal.SIGKILL,
+                   scenario="capability-manual-recovery", command_prefix=credentials,
+                   expected_uid=SERVICE_UID, verify_operator=True)
+    run(*credentials, binary, "deactivate", env=env)
+    require(firewall() == baseline and RECEIPT.exists(),
+            "capability deactivate did not clear its own routing and retain crash evidence")
+    run(*credentials, binary, "cleanup-stale", env=env)
+    require(firewall() == baseline and not RECEIPT.exists() and not PID_FILE.exists(),
+            "capability cleanup-stale left ownership evidence or changed foreign routing")
+    operator_files(env)
+
+    # A clean custom-user shutdown must also flush a newly created statistics
+    # file to the operator's owner, then release all privileged resources.
+    existing_state.rename(state / "pre-graceful-state.saved.json")
+    write_config(config, FIRST)
+    qualify_daemon(binary, env, log, FIRST, baseline, signal.SIGTERM,
+                   scenario="capability-graceful", command_prefix=credentials,
+                   expected_uid=SERVICE_UID, verify_operator=True)
+    operator_files(env)
+    require(firewall() == baseline and not RECEIPT.exists() and not PID_FILE.exists(),
+            "custom-user graceful shutdown left owned resources")
+    installation = subprocess.run([*credentials, binary, "service", "install"], env=env,
+                                  text=True, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, timeout=10)
+    require(installation.returncode > 0 and "installation requires root" in installation.stdout,
+            f"service installation lost its root-only gate: {installation.stdout}")
+    print("PASS custom-user routing, cross-UID recovery, operator ownership and manual cleanup",
+          flush=True)
 
 
 def write_config(config, resources, refresh_secs=3600):
@@ -540,6 +647,8 @@ def isolated(binary, namespace_fds):
             exchange("selected.test", CLIENT, "direct after shutdown")
             print("PASS clean teardown with foreign firewall rules and members preserved")
 
+            qualify_capability_service(binary, env, log, baseline)
+
             for failure in ("invalid", "missing"):
                 write_config(config, FIRST)
                 qualify_daemon(binary, env, log, FIRST, baseline, signal.SIGKILL,
@@ -741,7 +850,8 @@ def qualify_target_withdrawal(binary, daemon, env, log, ipset, expected):
 
 
 def qualify_daemon(binary, env, log, resources, baseline, stop_signal,
-                   scenario=None, output_drift=None, verify_target_withdrawal=False):
+                   scenario=None, output_drift=None, verify_target_withdrawal=False,
+                   command_prefix=(), expected_uid=0, verify_operator=False):
     chain, ipset, listen_port = resources
     scenario = scenario or chain
     # Exercise normal custom-domain onboarding, including the canonical name
@@ -758,7 +868,8 @@ def qualify_daemon(binary, env, log, resources, baseline, stop_signal,
         manager.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         manager.bind(notify_path)
         manager.settimeout(15)
-        with subprocess.Popen([binary, "daemon"], env=dict(env, NOTIFY_SOCKET=notify_path),
+        with subprocess.Popen([*command_prefix, binary, "daemon"],
+                              env=dict(env, NOTIFY_SOCKET=notify_path),
                               stdout=daemon_log,
                               stderr=subprocess.STDOUT) as daemon:
             try:
@@ -774,7 +885,7 @@ def qualify_daemon(binary, env, log, resources, baseline, stop_signal,
                 senders = [struct.unpack("3i", value) for level, kind, value in controls
                            if (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS)]
                 require(message == b"READY=1" and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
-                        and len(senders) == 1 and senders[0][0] == daemon.pid,
+                        and len(senders) == 1 and senders[0][:2] == (daemon.pid, expected_uid),
                         f"unexpected service notification {message!r} from {senders}")
                 require(ready(), "daemon announced readiness before its listener or routes were ready")
                 print(f"PASS service readiness from PID {daemon.pid} with live routing", flush=True)
@@ -796,10 +907,48 @@ def qualify_daemon(binary, env, log, resources, baseline, stop_signal,
                     "--match-set", ipset, "dst", "-j", "REDIRECT", "--to-ports", str(listen_port))
                 receipt_bytes = RECEIPT.read_bytes()
                 receipt = json.loads(receipt_bytes)
+                receipt_metadata = RECEIPT.stat()
+                require((receipt_metadata.st_uid, receipt_metadata.st_gid,
+                         receipt_metadata.st_mode & 0o777) == (0, 0, 0o600),
+                        "privileged receipt did not remain root:root and private through checkpoints")
                 require(int(PID_FILE.read_text()) == receipt["identity"]["pid"] == daemon.pid
                         and Path(receipt["config_path"]) == Path(env["RUST_PROXY_CONFIG"])
                         and (receipt["chain_name"], receipt["ipset_name"], receipt["listen_port"])
                         == resources, "PID or firewall receipt disagrees with running generation")
+                if expected_uid != 0:
+                    credentials = dict(line.split(":", 1) for line in
+                                       Path(f"/proc/{daemon.pid}/status").read_text().splitlines())
+                    require(all(int(uid) == expected_uid for uid in credentials["Uid"].split()),
+                            "service fixture did not change all real/effective/saved filesystem UIDs")
+                    for name in ("CapEff", "CapPrm", "CapInh", "CapAmb", "CapBnd"):
+                        require(int(credentials[name], 16) == SERVICE_CAP_BITS,
+                                f"service has unexpected {name}: {credentials[name]}")
+                    require(int(credentials["NoNewPrivs"]) == 1,
+                            "custom-user fixture did not enforce NoNewPrivileges")
+                    # Both root and the custom identity must refuse a live owner.
+                    for prefix in ((), command_prefix):
+                        for command in ("daemon", "cleanup-stale"):
+                            contender = subprocess.run([*prefix, binary, command], env=env,
+                                                       text=True, stdout=subprocess.PIPE,
+                                                       stderr=subprocess.STDOUT, timeout=10)
+                            require(contender.returncode > 0,
+                                    f"live cross-UID {command} unexpectedly succeeded")
+                            require(RECEIPT.read_bytes() == receipt_bytes
+                                    and firewall() == (rules, members),
+                                    f"live cross-UID {command} changed ownership or routing")
+                    print("PASS exact ambient service capabilities and live cross-UID exclusion",
+                          flush=True)
+                if verify_operator:
+                    operator_files(env, require_state=False)
+                    # Read as the actual operator with no capabilities. A
+                    # readable snapshot does not imply permission to inspect
+                    # another UID's /proc descriptors for live socket ownership.
+                    observed = json.loads(run(*service_credentials((), uid=OPERATOR_UID),
+                                              sys.executable, "-c",
+                                              "import json,sys; print(json.dumps(json.load(open(sys.argv[1]))))",
+                                              str(Path(env["RUST_PROXY_STATE_DIR"]) / "runtime.json")))
+                    require(observed["identity"]["pid"] == daemon.pid,
+                            "operator cannot read its own private state after service publication")
                 if resources == RESTART:
                     old_chain, old_set, _ = FIRST
                     require(old_chain not in rules.split()
@@ -858,7 +1007,8 @@ def main():
         return 2
     if sys.platform != "linux" or os.geteuid() != 0:
         return unavailable("requires Linux root with namespace and firewall capabilities")
-    for tool in ("unshare", "mount", "ip", "iptables", "iptables-restore", "iptables-save", "ipset"):
+    for tool in ("unshare", "mount", "ip", "iptables", "iptables-restore", "iptables-save", "ipset",
+                 "setpriv"):
         if not shutil.which(tool):
             return unavailable(f"missing {tool}")
     firewall_version = run("iptables", "--version").strip()

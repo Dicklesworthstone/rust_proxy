@@ -11,11 +11,204 @@ use std::time::{Duration, Instant};
 pub const LOOPBACK_EXCLUSION: &str = "127.0.0.0/8";
 
 pub fn require_root() -> Result<()> {
-    let uid = unsafe { libc::geteuid() };
+    let uid = effective_uid();
     if uid != 0 {
         bail!("This command must be run as root (sudo).")
     }
     Ok(())
+}
+
+const CAP_CHOWN: u32 = 0;
+const CAP_DAC_OVERRIDE: u32 = 1;
+const CAP_NET_ADMIN: u32 = 12;
+const CAP_NET_RAW: u32 = 13;
+const REQUIRED_FIREWALL_CAPABILITIES: [(u32, &str); 4] = [
+    (CAP_NET_ADMIN, "CAP_NET_ADMIN"),
+    (CAP_NET_RAW, "CAP_NET_RAW"),
+    (CAP_DAC_OVERRIDE, "CAP_DAC_OVERRIDE"),
+    (CAP_CHOWN, "CAP_CHOWN"),
+];
+const REQUIRED_FIREWALL_BITS: u64 =
+    (1 << CAP_NET_ADMIN) | (1 << CAP_NET_RAW) | (1 << CAP_DAC_OVERRIDE) | (1 << CAP_CHOWN);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FirewallCapabilities {
+    effective: u64,
+    ambient: u64,
+}
+
+impl FirewallCapabilities {
+    fn authorize(self, uid: u32) -> Result<()> {
+        if uid == 0 {
+            return Ok(());
+        }
+        let missing = |set: u64| {
+            REQUIRED_FIREWALL_CAPABILITIES
+                .iter()
+                .filter(|(number, _)| set & (1_u64 << *number) == 0)
+                .map(|(_, name)| *name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        anyhow::ensure!(
+            has_firewall_capabilities(self.effective),
+            "Firewall runtime requires root (sudo), or effective and ambient CAP_NET_ADMIN, CAP_NET_RAW, CAP_DAC_OVERRIDE and CAP_CHOWN; UID {uid} lacks effective {}",
+            missing(self.effective)
+        );
+        anyhow::ensure!(
+            has_firewall_capabilities(self.ambient),
+            "UID {uid} lacks ambient {}; firewall helper processes must retain these capabilities across exec. Run as root (sudo) or use the generated service capability settings",
+            missing(self.ambient)
+        );
+        Ok(())
+    }
+
+    fn receipt_owner(self, uid: u32) -> u32 {
+        if uid == 0
+            || (has_firewall_capabilities(self.effective)
+                && has_firewall_capabilities(self.ambient))
+        {
+            0
+        } else {
+            uid
+        }
+    }
+}
+
+fn has_firewall_capabilities(set: u64) -> bool {
+    set & REQUIRED_FIREWALL_BITS == REQUIRED_FIREWALL_BITS
+}
+
+fn may_preserve_file_owner(uid: u32, effective: u64) -> bool {
+    uid == 0 || effective & (1 << CAP_CHOWN) != 0
+}
+
+fn effective_uid() -> u32 {
+    // SAFETY: geteuid only reads the calling process's kernel credentials.
+    unsafe { libc::geteuid() }
+}
+
+/// Authorize firewall operations without requiring a capability-bearing service
+/// to run as UID 0. Ambient capabilities keep ordinary iptables/ipset/nft helpers
+/// privileged after exec; effective-only file capabilities are insufficient.
+/// Service installation deliberately retains the separate root-only gate.
+pub(crate) fn require_firewall_privileges() -> Result<()> {
+    let (uid, capabilities) = current_firewall_capabilities()?;
+    capabilities.authorize(uid)
+}
+
+/// Ordinary persistence preserves operator ownership whenever the caller can
+/// perform chown. It does not need the ambient capabilities used by subprocesses.
+pub(crate) fn can_preserve_file_owner() -> Result<bool> {
+    let uid = effective_uid();
+    let effective = if uid == 0 {
+        0
+    } else {
+        current_effective_capabilities()?
+    };
+    Ok(may_preserve_file_owner(uid, effective))
+}
+
+/// Privileged runtime receipts share one trusted root owner across service UID
+/// changes and manual recovery. Ordinary rootless fixtures keep their own UID;
+/// incomplete capabilities never authorize a foreign owner's receipt.
+pub(crate) fn firewall_receipt_owner() -> Result<u32> {
+    let (uid, capabilities) = current_firewall_capabilities()?;
+    Ok(capabilities.receipt_owner(uid))
+}
+
+fn current_firewall_capabilities() -> Result<(u32, FirewallCapabilities)> {
+    let uid = effective_uid();
+    if uid == 0 {
+        return Ok((uid, FirewallCapabilities::default()));
+    }
+    let effective = current_effective_capabilities()?;
+    // Ordinary unprivileged commands also read local test receipts. They need
+    // no ambient query, including on kernels predating ambient capabilities.
+    let ambient = if has_firewall_capabilities(effective) {
+        current_ambient_firewall_capabilities()?
+    } else {
+        0
+    };
+    Ok((uid, FirewallCapabilities { effective, ambient }))
+}
+
+#[cfg(target_os = "linux")]
+fn current_effective_capabilities() -> Result<u64> {
+    // Linux capability ABI version 3 uses two 32-bit records. pid=0 queries the
+    // calling thread, unlike /proc/self/status in a multithreaded runtime.
+    #[repr(C)]
+    struct CapabilityHeader {
+        version: u32,
+        pid: libc::c_int,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CapabilityData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    let mut header = CapabilityHeader {
+        version: 0x2008_0522,
+        pid: 0,
+    };
+    let mut data = [CapabilityData::default(); 2];
+    // SAFETY: the header and two records match the version-3 Linux capget ABI,
+    // remain writable for the syscall, and refer only to the calling thread.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_capget,
+            &mut header as *mut CapabilityHeader,
+            data.as_mut_ptr(),
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("Failed reading current-thread effective capabilities");
+    }
+    Ok(u64::from(data[0].effective) | (u64::from(data[1].effective) << 32))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn current_effective_capabilities() -> Result<u64> {
+    // Capability-bearing services are a Linux feature. Keep the prior UID-based
+    // behavior for portable state/persistence tests on other Unix platforms.
+    Ok(0)
+}
+
+#[cfg(target_os = "linux")]
+fn current_ambient_firewall_capabilities() -> Result<u64> {
+    let mut ambient = 0;
+    for (number, name) in REQUIRED_FIREWALL_CAPABILITIES {
+        // SAFETY: PR_CAP_AMBIENT_IS_SET only reads the calling thread's named
+        // capability. Variadic arguments use the unsigned-long ABI width.
+        let result = unsafe {
+            libc::prctl(
+                libc::PR_CAP_AMBIENT,
+                libc::PR_CAP_AMBIENT_IS_SET as libc::c_ulong,
+                libc::c_ulong::from(number),
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        };
+        match result {
+            0 => {}
+            1 => ambient |= 1 << number,
+            -1 => {
+                return Err(std::io::Error::last_os_error()).with_context(|| {
+                    format!("Failed reading current-thread ambient {name}; non-root firewall services require ambient capability support")
+                });
+            }
+            value => bail!("Unexpected ambient capability result {value} for {name}"),
+        }
+    }
+    Ok(ambient)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn current_ambient_firewall_capabilities() -> Result<u64> {
+    Ok(0)
 }
 
 /// Seam for process spawning: `program` + `args`, an optional stdin payload,
@@ -1109,9 +1302,9 @@ pub enum SelfExemption {
     /// exemption precise regardless of daemon uid. Requires CAP_NET_ADMIN,
     /// which the daemon already needs for every other iptables/ipset write.
     ///
-    /// A `-m owner` uid exemption was deliberately rejected: the daemon
-    /// always runs as root (require_root), and exempting uid 0 would
-    /// silently bypass the proxy for every root process on the machine.
+    /// A `-m owner` uid exemption was deliberately rejected: it would also
+    /// bypass the proxy for unrelated processes using the service account,
+    /// including every root process when the daemon runs as UID 0.
     Mark(u32),
 }
 
@@ -1670,6 +1863,115 @@ fn parse_owned_routing_exclusions(
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn firewall_authorization_requires_the_complete_effective_and_ambient_sets() {
+        let complete = FirewallCapabilities {
+            effective: REQUIRED_FIREWALL_BITS,
+            ambient: REQUIRED_FIREWALL_BITS,
+        };
+        assert!(FirewallCapabilities::default().authorize(0).is_ok());
+        for uid in [1, 1000, 65534] {
+            assert!(complete.authorize(uid).is_ok());
+            assert!(FirewallCapabilities::default().authorize(uid).is_err());
+            assert!(FirewallCapabilities {
+                effective: REQUIRED_FIREWALL_BITS,
+                ambient: 0,
+            }
+            .authorize(uid)
+            .is_err());
+            assert!(FirewallCapabilities {
+                effective: 0,
+                ambient: REQUIRED_FIREWALL_BITS,
+            }
+            .authorize(uid)
+            .is_err());
+            for (number, name) in REQUIRED_FIREWALL_CAPABILITIES {
+                let missing_effective = FirewallCapabilities {
+                    effective: complete.effective & !(1 << number),
+                    ..complete
+                };
+                let error = missing_effective.authorize(uid).unwrap_err().to_string();
+                assert!(
+                    error.contains(&format!("lacks effective {name}")),
+                    "{error}"
+                );
+                let missing_ambient = FirewallCapabilities {
+                    ambient: complete.ambient & !(1 << number),
+                    ..complete
+                };
+                let error = missing_ambient.authorize(uid).unwrap_err().to_string();
+                assert!(error.contains(&format!("lacks ambient {name}")), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn unrelated_capabilities_do_not_authorize_firewall_operations() {
+        // CAP_SYS_ADMIN and an unrelated high bit cannot replace the narrow
+        // runtime set. Extra capabilities do not invalidate a complete set.
+        let unrelated = (1 << 21) | (1 << 63);
+        let capabilities = FirewallCapabilities {
+            effective: unrelated,
+            ambient: unrelated,
+        };
+        assert!(capabilities.authorize(1000).is_err());
+        assert!(FirewallCapabilities {
+            effective: unrelated | REQUIRED_FIREWALL_BITS,
+            ambient: unrelated | REQUIRED_FIREWALL_BITS,
+        }
+        .authorize(1000)
+        .is_ok());
+    }
+
+    #[test]
+    fn receipt_ownership_requires_full_runtime_authority() {
+        let ordinary = FirewallCapabilities::default();
+        assert_eq!(ordinary.receipt_owner(0), 0);
+        assert_eq!(ordinary.receipt_owner(1000), 1000);
+        let complete = FirewallCapabilities {
+            effective: REQUIRED_FIREWALL_BITS,
+            ambient: REQUIRED_FIREWALL_BITS,
+        };
+        assert_eq!(complete.receipt_owner(65534), 0);
+        for (number, _) in REQUIRED_FIREWALL_CAPABILITIES {
+            assert_eq!(
+                FirewallCapabilities {
+                    effective: complete.effective & !(1 << number),
+                    ..complete
+                }
+                .receipt_owner(1000),
+                1000
+            );
+            assert_eq!(
+                FirewallCapabilities {
+                    ambient: complete.ambient & !(1 << number),
+                    ..complete
+                }
+                .receipt_owner(1000),
+                1000
+            );
+        }
+    }
+
+    #[test]
+    fn operator_file_ownership_requires_effective_chown_but_not_ambient_authority() {
+        assert!(may_preserve_file_owner(0, 0));
+        assert!(!may_preserve_file_owner(1000, 0));
+        assert!(may_preserve_file_owner(1000, 1 << CAP_CHOWN));
+        assert!(!may_preserve_file_owner(
+            1000,
+            REQUIRED_FIREWALL_BITS & !(1 << CAP_CHOWN)
+        ));
+        // Authority to preserve an ordinary file's owner must not implicitly
+        // authorize root-owned firewall recovery evidence or child commands.
+        let chown_only = FirewallCapabilities {
+            effective: 1 << CAP_CHOWN,
+            ambient: 0,
+        };
+        assert_eq!(chown_only.receipt_owner(1000), 1000);
+        assert!(chown_only.authorize(1000).is_err());
+    }
 
     thread_local! {
         static DEADLINE_HELPER_LOG: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
