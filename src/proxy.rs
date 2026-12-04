@@ -294,14 +294,18 @@ fn interleave_addresses(
 async fn connect_resolved(mut candidates: VecDeque<SocketAddr>, mark: u32) -> Result<TcpStream> {
     const ADDRESS_DELAY: Duration = Duration::from_millis(250);
     const MAX_PARALLEL_ADDRESSES: usize = 4;
-    let mut pending = VecDeque::with_capacity(MAX_PARALLEL_ADDRESSES);
+    let mut pending: VecDeque<(
+        SocketAddr,
+        futures::future::BoxFuture<'static, Result<TcpStream>>,
+    )> = VecDeque::with_capacity(MAX_PARALLEL_ADDRESSES);
     let mut last_error = None;
     let mut next_launch = tokio::time::Instant::now();
     loop {
         tokio::select! {
             biased;
             (index, result) = async {
-                let (result, index, _) = select_all(&mut pending).await;
+                let (result, index, _) =
+                    select_all(pending.iter_mut().map(|(_, attempt)| attempt)).await;
                 (index, result)
             }, if !pending.is_empty() => {
                 pending.remove(index);
@@ -317,15 +321,24 @@ async fn connect_resolved(mut candidates: VecDeque<SocketAddr>, mark: u32) -> Re
                 if let Some(address) = candidates.pop_front() {
                     if pending.len() == MAX_PARALLEL_ADDRESSES {
                         // A full window of silent sockets must not starve later
-                        // DNS answers. Preserve the oldest pending attempt's
-                        // full connect budget and rotate only the fallback
-                        // slots. Otherwise five answers cancel the preferred
-                        // SYN after one second, before it can retransmit.
-                        // A failed oldest attempt naturally promotes the next
-                        // survivor without exceeding the four-socket bound.
-                        pending.remove(1);
+                        // DNS answers. Retain the oldest viable attempt for
+                        // each IP family through the caller's connect budget;
+                        // otherwise an IPv6 blackhole can crowd out a delayed
+                        // IPv4 SYN before it retransmits (or vice versa).
+                        // Recompute after failures: protecting just the first
+                        // two slots can pin two same-family survivors after
+                        // the other family's first address is refused.
+                        let mut protected_families = [false; 2];
+                        let replacement = pending
+                            .iter()
+                            .position(|(address, _)| {
+                                let seen = &mut protected_families[usize::from(address.is_ipv6())];
+                                std::mem::replace(seen, true)
+                            })
+                            .context("Pending TCP window has no replaceable address attempt")?;
+                        pending.remove(replacement);
                     }
-                    pending.push_back(Box::pin(dial_address(address, mark)));
+                    pending.push_back((address, Box::pin(dial_address(address, mark))));
                     next_launch = tokio::time::Instant::now() + ADDRESS_DELAY;
                 }
             }
@@ -3432,11 +3445,21 @@ mod tests {
     // A saturated loopback listen queue gives a real pending connect without
     // relying on DNS, external routes, or a particular firewall setup.
     async fn saturated_listener() -> (socket2::Socket, Vec<TcpStream>, SocketAddr) {
+        saturated_listener_on(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)).await
+    }
+
+    async fn saturated_listener_on(
+        ip: std::net::IpAddr,
+    ) -> (socket2::Socket, Vec<TcpStream>, SocketAddr) {
         use socket2::{Domain, Protocol, Socket, Type};
-        let listener = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
-        listener
-            .bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
-            .unwrap();
+        let address = SocketAddr::new(ip, 0);
+        let listener = Socket::new(
+            Domain::for_address(address),
+            Type::STREAM,
+            Some(Protocol::TCP),
+        )
+        .unwrap();
+        listener.bind(&address.into()).unwrap();
         listener.listen(1).unwrap();
         let addr = listener.local_addr().unwrap().as_socket().unwrap();
         // Linux permits backlog + one completed handshake.
@@ -3676,8 +3699,6 @@ mod tests {
         // answers must not shorten that budget to a single four-slot window.
         for candidate_count in [1, 5] {
             let (preferred, queued, address) = saturated_listener().await;
-            preferred.set_nonblocking(true)?;
-            let preferred = TcpListener::from_std(std::net::TcpListener::from(preferred))?;
             let mut candidates = vec![address];
             let mut silent_peers = Vec::new();
             for _ in 1..candidate_count {
@@ -3686,31 +3707,110 @@ mod tests {
                 silent_peers.push(peer);
             }
 
-            let release = async {
-                // Five address launches fill the window after one second.
-                // Free the preferred listen queue only after that point so
-                // its original SYN has to survive while fallbacks start.
-                tokio::time::sleep(Duration::from_millis(1500)).await;
-                for _ in &queued {
-                    preferred.accept().await?;
-                }
-                Ok::<_, anyhow::Error>(())
-            };
-            let policy = DaemonSocketPolicy::default();
-            let dial = tokio::time::timeout(
+            assert_delayed_tcp_address_connects(
+                preferred,
+                queued,
+                candidates,
+                &format!("preferred address with {candidate_count} DNS answers"),
+            )
+            .await?;
+            drop(silent_peers);
+        }
+        Ok(())
+    }
+
+    async fn assert_delayed_tcp_address_connects(
+        preferred: socket2::Socket,
+        queued: Vec<TcpStream>,
+        candidates: Vec<SocketAddr>,
+        phase: &str,
+    ) -> Result<()> {
+        const RELEASE_DELAY: Duration = Duration::from_millis(1500);
+        let address = preferred
+            .local_addr()?
+            .as_socket()
+            .context("TCP fixture address")?;
+        preferred.set_nonblocking(true)?;
+        let preferred = TcpListener::from_std(std::net::TcpListener::from(preferred))?;
+        let started = tokio::time::Instant::now();
+        let release = async {
+            // Fill and rotate the four-socket window before freeing the usable
+            // listener's queue. Its original SYN must survive the later dials.
+            tokio::time::sleep(RELEASE_DELAY).await;
+            for _ in &queued {
+                preferred.accept().await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let policy = DaemonSocketPolicy::default();
+        let dial = async {
+            let connected = tokio::time::timeout(
                 Duration::from_secs(5),
                 connect_approved_addresses(candidates.into_iter(), &policy),
+            )
+            .await
+            .with_context(|| format!("TCP attempt lost its connect budget: {phase}"))??;
+            anyhow::ensure!(
+                started.elapsed() >= RELEASE_DELAY,
+                "TCP fixture did not keep the connection pending until queue release: {phase}"
             );
-            let (connected, released) = tokio::join!(dial, release);
-            released?;
-            let client = connected.with_context(|| {
-                format!(
-                    "preferred TCP attempt lost its connect budget with {candidate_count} DNS answers"
-                )
-            })??;
-            assert_eq!(client.peer_addr()?, address);
-            assert_approved_socket_relays(client, &preferred, b"delayed preferred address").await?;
-            drop(silent_peers);
+            Ok::<_, anyhow::Error>(connected)
+        };
+        let (connected, released) = tokio::join!(dial, release);
+        released?;
+        let client = connected?;
+        assert_eq!(client.peer_addr()?, address);
+        assert_approved_socket_relays(client, &preferred, b"delayed preferred address").await
+    }
+
+    #[tokio::test]
+    async fn delayed_ipv4_survives_ipv6_blackholes_and_preceding_ipv4_refusal() -> Result<()> {
+        use socket2::{Domain, Protocol, Socket, Type};
+        for preceding_refusal in [false, true] {
+            let (preferred, queued, address) = saturated_listener().await;
+            let mut ipv6_peers = Vec::new();
+            for _ in 0..3 {
+                ipv6_peers.push(
+                    saturated_listener_on(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
+                        .await,
+                );
+            }
+            let mut ipv4_peers = Vec::new();
+            for _ in 0..2 {
+                ipv4_peers.push(saturated_listener().await);
+            }
+            // Reserve an address without listening: the first IPv4 attempt in
+            // this control is rejected promptly, promoting the next IPv4 peer.
+            let refused = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+            refused.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())?;
+            let mut candidates: Vec<_> = ipv6_peers.iter().map(|peer| peer.2).collect();
+            if preceding_refusal {
+                candidates.push(
+                    refused
+                        .local_addr()?
+                        .as_socket()
+                        .context("refused address")?,
+                );
+            }
+            candidates.push(address);
+            candidates.extend(ipv4_peers.iter().map(|peer| peer.2));
+
+            // Production interleaves this family-grouped DNS result. The
+            // IPv4 anchor is second initially, or follows a refused address.
+            // Retaining only the oldest socket, or blindly the oldest two,
+            // loses a usable IPv4 path while the IPv6 attempts stay silent.
+            assert_delayed_tcp_address_connects(
+                preferred,
+                queued,
+                candidates,
+                if preceding_refusal {
+                    "IPv4 successor after refusal with earlier IPv6 blackholes"
+                } else {
+                    "delayed first IPv4 with earlier IPv6 blackholes"
+                },
+            )
+            .await?;
+            drop((ipv6_peers, ipv4_peers, refused));
         }
         Ok(())
     }
