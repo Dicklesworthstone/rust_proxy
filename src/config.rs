@@ -696,6 +696,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub targets: Vec<TargetSpec>,
     pub active_proxy: Option<String>,
+    /// Explicit CLI activation intent, including reselecting the same proxy
+    /// after failover. Unrelated config saves preserve this request identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_request: Option<String>,
     #[serde(default)]
     pub settings: Settings,
 }
@@ -1239,12 +1243,44 @@ impl Default for AppConfig {
                 },
             ],
             active_proxy: None,
+            activation_request: None,
             settings: Settings::default(),
         }
     }
 }
 
 impl AppConfig {
+    /// Record each explicit selection in the same config transaction as its
+    /// proxy ID. A timestamp in the separately persisted stats cannot reliably
+    /// deliver this intent to the config watcher, especially across writers.
+    pub fn request_activation(&mut self, proxy_id: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.proxies.iter().any(|proxy| proxy.id == proxy_id),
+            "Proxy not found: {proxy_id}"
+        );
+        // A fresh identity survives edits which discard optional metadata.
+        // A counter restarted from such a file can equal the still-applied
+        // request if the watcher coalesces the edit and this activation.
+        let mut entropy = [0u8; 16];
+        fs::File::open("/dev/urandom")
+            .context("Could not open randomness for an activation request")?
+            .read_exact(&mut entropy)
+            .context("Could not generate an activation request identity")?;
+        let request = format!("{:032x}", u128::from_be_bytes(entropy));
+        self.active_proxy = Some(proxy_id.to_owned());
+        self.activation_request = Some(request);
+        self.settings.routing_enabled = true;
+        Ok(())
+    }
+
+    /// A plain reload or removal of optional bookkeeping is not a manual
+    /// selection. Changed proxy IDs remain supported for ordinary file edits.
+    pub fn activation_requested_since(&self, previous: &Self) -> bool {
+        self.active_proxy != previous.active_proxy
+            || self.activation_request.is_some()
+                && self.activation_request != previous.activation_request
+    }
+
     pub fn load() -> Result<Self> {
         Self::load_from(&config_path()?)
     }
@@ -1731,8 +1767,8 @@ pub fn diff_configs(old: &AppConfig, new: &AppConfig) -> ConfigDiff {
         diff.targets_removed.push((*domain).to_string());
     }
 
-    // Compare active proxy
-    if old.active_proxy != new.active_proxy {
+    // An explicit reactivation matters even when its proxy ID is unchanged.
+    if new.activation_requested_since(old) {
         diff.active_proxy_changed = true;
     }
 
@@ -2639,8 +2675,50 @@ pub(crate) mod tests {
             proxies: vec![],
             targets: vec![],
             active_proxy: None,
+            activation_request: None,
             settings: Settings::default(),
         }
+    }
+
+    #[test]
+    fn explicit_activation_survives_roundtrips_without_replaying_ordinary_edits() -> Result<()> {
+        // Existing configurations have no request identity. Preserve that
+        // format until a real activation needs to distinguish new intent.
+        let mut config: AppConfig = toml::from_str(
+            "active_proxy = 'alpha'\ntargets = []\n[[proxies]]\nid = 'alpha'\nurl = 'http://localhost:3128'\n",
+        )?;
+        assert!(config.activation_request.is_none());
+        assert!(!toml::to_string(&config)?.contains("activation_request"));
+        let original = config.clone();
+        config.request_activation("alpha")?;
+        let first: AppConfig = toml::from_str(&toml::to_string(&config)?)?;
+        assert!(diff_configs(&original, &first).active_proxy_changed);
+        assert!(!diff_configs(&original, &first).requires_restart());
+
+        // Two explicit commands before the watcher can consume either must
+        // still leave distinct intent in the final atomically saved config.
+        config.request_activation("alpha")?;
+        let second: AppConfig = toml::from_str(&toml::to_string(&config)?)?;
+        assert_ne!(first.activation_request, second.activation_request);
+        assert!(second.activation_requested_since(&original));
+        assert!(second.activation_requested_since(&first));
+        config.settings.ping_interval_secs += 1;
+        assert!(!config.activation_requested_since(&second));
+        config.activation_request = None;
+        assert!(!config.activation_requested_since(&second));
+        // Coalescing a metadata-dropping edit with activation must not reuse
+        // the identity still applied by the daemon before those two writes.
+        config.request_activation("alpha")?;
+        assert!(config.activation_requested_since(&first));
+        assert!(config.activation_requested_since(&second));
+
+        // A rejected selection must not partly mutate the preference,
+        // request identity, or disabled routing state.
+        config.settings.routing_enabled = false;
+        let before = toml::to_string(&config)?;
+        assert!(config.request_activation("missing").is_err());
+        assert_eq!(toml::to_string(&config)?, before);
+        Ok(())
     }
 
     #[test]

@@ -618,6 +618,176 @@ fn reload_fields_add_proxy(
     Ok(())
 }
 
+/// Manual reactivation must be distinct from an ordinary reload: the former
+/// can return to a recovered original when automatic failback is disabled,
+/// while the latter preserves a healthy failover choice and health evidence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_reactivation_returns_to_recovered_proxy_without_overriding_health() -> Result<()> {
+    require_non_root();
+    let alpha = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let beta = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    let address = ([127, 0, 0, 1], port).into();
+    let home = write_test_config(alpha.port, port, "alpha")?;
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&home.config_path)?)?;
+    reload_fields_add_proxy(&mut config, "beta", beta.port, 10)?;
+    let settings = config["settings"]
+        .as_table_mut()
+        .context("settings fixture")?;
+    settings.insert("health_check_enabled".into(), true.into());
+    settings.insert("health_check_interval_secs".into(), 1.into());
+    settings.insert("consecutive_failures_threshold".into(), 1.into());
+    settings.insert("auto_failover".into(), true.into());
+    settings.insert("auto_failback".into(), false.into());
+    settings.insert(
+        "health_check_target".into(),
+        "CONNECT activation-health.invalid:443".into(),
+    );
+    std::fs::write(&home.config_path, toml::to_string(&config)?)?;
+    let mut child = reload_fields_spawn(&home)?;
+    let pid = child.0.id();
+    reload_fields_wait(&home, &mut child, |status| {
+        status["effective_proxy"] == "alpha"
+            && ["alpha", "beta"].iter().all(|id| {
+                reload_fields_health(status, id).is_some_and(|health| health["status"] == "healthy")
+            })
+    })
+    .await?;
+    reload_fields_traffic(address, &[(&alpha, 3), (&beta, 0)], "activation baseline").await?;
+
+    alpha.set_behavior(MockBehavior::Failing {
+        error: MockError::AuthRequired,
+    });
+    reload_fields_wait(&home, &mut child, |status| {
+        status["effective_proxy"] == "beta"
+            && reload_fields_health(status, "alpha")
+                .is_some_and(|health| health["status"] == "unhealthy")
+    })
+    .await?;
+
+    let activate = || -> Result<toml::Value> {
+        let output = Command::new(env!("CARGO_BIN_EXE_rust_proxy"))
+            .arg("--config")
+            .arg(&home.config_path)
+            .arg("--state-dir")
+            .arg(home.temp.path().join(".state/rust_proxy"))
+            .args(["activate", "alpha"])
+            .env_remove("RUST_PROXY_OUTPUT_FORMAT")
+            .env_remove("TOON_DEFAULT_FORMAT")
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "actual activate command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let requested: toml::Value = toml::from_str(&std::fs::read_to_string(&home.config_path)?)?;
+        assert_eq!(requested["active_proxy"].as_str(), Some("alpha"));
+        Ok(requested)
+    };
+
+    // Explicit intent never erases the latest failed probe or makes an
+    // excluded endpoint eligible. Only beta may receive application CONNECTs.
+    config = activate()?;
+    let first_request = config["activation_request"]
+        .as_str()
+        .context("first explicit activation request")?
+        .to_owned();
+    reload_fields_wait(&home, &mut child, |status| {
+        status["daemon"]["snapshot"]["applied"]["config"]["activation_request"] == first_request
+            && status["effective_proxy"] == "beta"
+            && reload_fields_health(status, "alpha")
+                .is_some_and(|health| health["status"] == "unhealthy")
+    })
+    .await?;
+    reload_fields_traffic(
+        address,
+        &[(&alpha, 0), (&beta, 3)],
+        "unhealthy reactivation retains exclusion",
+    )
+    .await?;
+
+    alpha.set_behavior(MockBehavior::TunnelEcho);
+    let recovered = reload_fields_wait(&home, &mut child, |status| {
+        status["effective_proxy"] == "beta"
+            && reload_fields_health(status, "alpha")
+                .is_some_and(|health| health["status"] == "healthy")
+    })
+    .await?;
+    config["settings"]["ping_interval_secs"] = 3599.into();
+    let unrelated = reload_fields_apply(
+        &home,
+        &mut child,
+        &config,
+        reload_fields_generation(&recovered)?,
+        "unrelated reload preserves failover",
+    )
+    .await?;
+    assert_eq!(unrelated["effective_proxy"], "beta");
+    reload_fields_traffic(address, &[(&alpha, 0), (&beta, 3)], "recovered standby").await?;
+
+    // The active_proxy string is unchanged. This command must still move
+    // new tunnels back to the healthy original without restarting the daemon.
+    // An editor may also discard optional request metadata. The immediately
+    // following command must still have new intent if those writes coalesce.
+    config
+        .as_table_mut()
+        .context("configuration fixture")?
+        .remove("activation_request");
+    std::fs::write(&home.config_path, toml::to_string(&config)?)?;
+    config = activate()?;
+    let second_request = config["activation_request"]
+        .as_str()
+        .context("second explicit activation request")?
+        .to_owned();
+    assert_ne!(second_request, first_request);
+    reload_fields_wait(&home, &mut child, |status| {
+        status["daemon"]["snapshot"]["applied"]["config"]["activation_request"] == second_request
+            && status["effective_proxy"] == "alpha"
+    })
+    .await?;
+    reload_fields_traffic(
+        address,
+        &[(&alpha, 3), (&beta, 0)],
+        "explicit reactivation after recovery",
+    )
+    .await?;
+
+    // After a later failover, replaying the same persisted request must not
+    // perform another activation. This rejects rebasing on every config save.
+    alpha.set_behavior(MockBehavior::Failing {
+        error: MockError::AuthRequired,
+    });
+    reload_fields_wait(&home, &mut child, |status| {
+        status["effective_proxy"] == "beta"
+    })
+    .await?;
+    alpha.set_behavior(MockBehavior::TunnelEcho);
+    let recovered = reload_fields_wait(&home, &mut child, |status| {
+        status["effective_proxy"] == "beta"
+            && reload_fields_health(status, "alpha")
+                .is_some_and(|health| health["status"] == "healthy")
+    })
+    .await?;
+    let unchanged = reload_fields_apply(
+        &home,
+        &mut child,
+        &config,
+        reload_fields_generation(&recovered)?,
+        "activation request applied only once",
+    )
+    .await?;
+    assert_eq!(unchanged["effective_proxy"], "beta");
+    reload_fields_traffic(address, &[(&alpha, 0), (&beta, 3)], "unchanged reload").await?;
+    assert_eq!(child.0.id(), pid);
+    assert_eq!(
+        read_stderr(&home.temp.path().join("fields-daemon.stderr.log"))
+            .matches("transparent proxy listening on")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reload_fields_strategy_priority_weights_and_removed_healthy_proxy() -> Result<()> {
     require_non_root();

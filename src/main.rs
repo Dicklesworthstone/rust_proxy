@@ -1428,12 +1428,7 @@ async fn activate_cmd(
     // after it completes, so another CLI operation is never overwritten.
     let mutation = util::PersistenceLock::acquire(&config::config_path()?)?;
     let mut config = AppConfig::load_from(mutation.path())?;
-    if !config.proxies.iter().any(|p| p.id == target_id) {
-        bail!("Proxy not found: {}", target_id);
-    }
-
-    config.active_proxy = Some(target_id.clone());
-    config.settings.routing_enabled = true;
+    config.request_activation(&target_id)?;
     config.save(&mutation)?;
     drop(mutation); // Config/state may share a directory; never nest its flock.
 
@@ -5054,7 +5049,7 @@ async fn routing_owner_loop(
             metrics::clear_health_observations(&changed);
             let effective = context.runtime.get_effective_proxy().await;
             let original = context.runtime.get_original_proxy().await;
-            if old.active_proxy != cfg.active_proxy
+            if cfg.activation_requested_since(&old)
                 || old.settings.load_balance_strategy != cfg.settings.load_balance_strategy
                 || old.settings.health_check_enabled != cfg.settings.health_check_enabled
                 || changed
@@ -8985,6 +8980,7 @@ mod tests {
     fn startup_admission_config() -> AppConfig {
         AppConfig {
             active_proxy: Some("startup-upstream".into()),
+            activation_request: None,
             proxies: vec![ProxyConfig {
                 id: "startup-upstream".into(),
                 url: "http://127.0.0.1:3128".into(),

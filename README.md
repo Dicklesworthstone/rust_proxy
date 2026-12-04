@@ -320,6 +320,13 @@ rust_proxy activate mesh-us
 rust_proxy activate --select
 ```
 
+With a running daemon, activation applies to new tunnels after the configuration
+reload. Selecting the same proxy again is an explicit request to return to it
+after failover, including when `auto_failback = false`. The proxy must still pass
+the existing health eligibility rules; activation does not clear a failed health
+check or interrupt established tunnels. Ordinary configuration reloads preserve
+the current failover choice.
+
 ### `rust_proxy daemon`
 Run the transparent proxy daemon (requires sudo).
 
