@@ -1013,6 +1013,7 @@ fn atomic_publish(path: &Path, content: &[u8], mode: PublicationMode) -> Result<
 pub struct ProxyEndpoint {
     pub host: String,
     pub port: u16,
+    pub tls: bool,
     pub username: Option<String>,
     pub password: Option<String>,
 }
@@ -1022,6 +1023,7 @@ impl std::fmt::Debug for ProxyEndpoint {
         f.debug_struct("ProxyEndpoint")
             .field("host", &self.host)
             .field("port", &self.port)
+            .field("tls", &self.tls)
             .field("authenticated", &self.username.is_some())
             .finish()
     }
@@ -1035,11 +1037,11 @@ pub fn parse_proxy_url(raw: &str) -> Result<ProxyEndpoint> {
     };
     // Never include the input: it can contain inline credentials, even when invalid.
     let url = Url::parse(&normalized).context("Invalid proxy URL")?;
-    if url.scheme() != "http" {
-        bail!("Only HTTP upstream proxies are supported; HTTPS proxy transport is not implemented");
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("Upstream proxy URLs must use http:// or https://");
     }
     if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
-        bail!("Proxy URL must contain only an HTTP host, port and optional credentials");
+        bail!("Proxy URL must contain only a host, port and optional credentials");
     }
     // URL authorities bracket IPv6, but tuple-based DNS/socket APIs require
     // the address itself. Keep that distinction in this shared parser.
@@ -1058,6 +1060,7 @@ pub fn parse_proxy_url(raw: &str) -> Result<ProxyEndpoint> {
     Ok(ProxyEndpoint {
         host,
         port,
+        tls: url.scheme() == "https",
         username: (!url.username().is_empty())
             .then(|| decode_url_credential(url.username()))
             .transpose()?,
@@ -1086,16 +1089,20 @@ fn decode_url_credential(encoded: &str) -> Result<String> {
 /// Safe display even for malformed URLs: never echo unparsed input.
 pub fn redact_proxy_url(raw: &str) -> String {
     match parse_proxy_url(raw) {
-        Ok(endpoint) if endpoint.host.parse::<std::net::Ipv6Addr>().is_ok() => {
-            format!("http://[{}]:{}", endpoint.host, endpoint.port)
+        Ok(endpoint) => {
+            let scheme = if endpoint.tls { "https" } else { "http" };
+            if endpoint.host.parse::<std::net::Ipv6Addr>().is_ok() {
+                format!("{scheme}://[{}]:{}", endpoint.host, endpoint.port)
+            } else {
+                format!("{scheme}://{}:{}", endpoint.host, endpoint.port)
+            }
         }
-        Ok(endpoint) => format!("http://{}:{}", endpoint.host, endpoint.port),
         Err(_) => "[invalid proxy URL]".to_string(),
     }
 }
 
 /// Preserve a routing-test URL/domain while removing URL userinfo. Target
-/// inputs support HTTPS as well as bare domains, unlike HTTP-only upstreams.
+/// inputs may contain paths and queries, unlike upstream endpoint URLs.
 pub fn redact_target_input(raw: &str) -> String {
     let explicit_scheme = raw.contains("://");
     let parsed = if explicit_scheme {
@@ -1807,11 +1814,39 @@ mod tests {
         let result = parse_proxy_url("http://proxy.example.com").unwrap();
         assert_eq!(result.host, "proxy.example.com");
         assert_eq!(result.port, 80);
+        assert!(!result.tls);
     }
 
     #[test]
-    fn test_parse_proxy_url_https_is_unsupported() {
-        assert!(parse_proxy_url("https://proxy.example.com").is_err());
+    fn https_proxy_endpoint_preserves_transport_authority_and_redaction() {
+        for (raw, host, port, redacted) in [
+            (
+                "https://proxy.example.com",
+                "proxy.example.com",
+                443,
+                "https://proxy.example.com:443",
+            ),
+            (
+                "https://secret-user:secret-password@proxy.example.com:8443",
+                "proxy.example.com",
+                8443,
+                "https://proxy.example.com:8443",
+            ),
+            (
+                "https://secret-user:secret-password@[::1]",
+                "::1",
+                443,
+                "https://[::1]:443",
+            ),
+        ] {
+            let endpoint = parse_proxy_url(raw).unwrap();
+            assert!(endpoint.tls);
+            assert_eq!(endpoint.host, host);
+            assert_eq!(endpoint.port, port);
+            assert_eq!(redact_proxy_url(raw), redacted);
+            assert!(!format!("{endpoint:?}").contains("secret-"));
+            assert!(parse_proxy_url(redacted).unwrap().tls);
+        }
     }
 
     #[test]
@@ -1823,7 +1858,7 @@ mod tests {
     #[test]
     fn proxy_endpoint_rejects_unsupported_components_and_redacts_invalid_credentials() {
         for raw in [
-            "https://secret-user:secret-password@proxy.example.com:443",
+            "https://secret-user:secret-password@proxy.example.com/path",
             "socks5://secret-user:secret-password@proxy.example.com:1080",
             "http://secret-user:secret-password@proxy.example.com:0",
             "http://secret-user:secret-password@proxy.example.com/path",

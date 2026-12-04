@@ -611,6 +611,7 @@ pub struct UpstreamProxy {
     pub id: String,
     pub host: String,
     pub port: u16,
+    pub tls: bool,
     pub username: Option<String>,
     pub password: Option<String>,
 }
@@ -623,6 +624,7 @@ impl UpstreamProxy {
             id: proxy.id.clone(),
             host: parsed.host,
             port: parsed.port,
+            tls: parsed.tls,
             username: user,
             password: pass,
         })
@@ -645,9 +647,117 @@ impl std::fmt::Debug for UpstreamProxy {
             .field("id", &self.id)
             .field("host", &self.host)
             .field("port", &self.port)
+            .field("tls", &self.tls)
             .field("authenticated", &self.username.is_some())
             .finish()
     }
+}
+
+/// The application tunnel retains its upstream transport for its entire life.
+/// TLS terminates at the configured proxy; tunneled target bytes remain opaque.
+#[derive(Debug)]
+pub(crate) enum UpstreamStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl UpstreamStream {
+    #[cfg(test)]
+    fn peer_addr(&self) -> std::io::Result<SocketAddr> {
+        match self {
+            Self::Plain(stream) => stream.peer_addr(),
+            Self::Tls(stream) => stream.get_ref().0.peer_addr(),
+        }
+    }
+}
+
+impl AsyncRead for UpstreamStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for UpstreamStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Plain(stream) => stream.is_write_vectored(),
+            Self::Tls(stream) => stream.is_write_vectored(),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Validate HTTPS upstream transport before sending CONNECT or credentials.
+/// The caller's establishment deadline includes trust loading and TLS I/O.
+pub(crate) async fn upgrade_proxy_socket(
+    socket: TcpStream,
+    upstream: &UpstreamProxy,
+) -> Result<UpstreamStream> {
+    upgrade_proxy_socket_with_config(socket, upstream, crate::health::native_tls_config()).await
+}
+
+pub(crate) async fn upgrade_proxy_socket_with_config(
+    socket: TcpStream,
+    upstream: &UpstreamProxy,
+    config: impl std::future::Future<Output = Result<Arc<tokio_rustls::rustls::ClientConfig>>> + Send,
+) -> Result<UpstreamStream> {
+    if !upstream.tls {
+        // Plain HTTP must not depend on native trust availability or I/O.
+        return Ok(UpstreamStream::Plain(socket));
+    }
+    let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(upstream.host.clone())
+        .context("Invalid HTTPS upstream server name")?;
+    let stream = tokio_rustls::TlsConnector::from(
+        config
+            .await
+            .context("Failed to load HTTPS upstream TLS trust")?,
+    )
+    .connect(server_name, socket)
+    .await
+    .context("HTTPS upstream TLS validation failed")?;
+    Ok(UpstreamStream::Tls(Box::new(stream)))
 }
 
 /// Run the proxy with a single fixed upstream proxy.
@@ -984,7 +1094,7 @@ async fn connect_selected_with_failover(
     load_balancer: &LoadBalancer,
     target: (&str, u16),
     retry_config: &RetryConfig,
-) -> Result<(String, UpstreamProxy, TcpStream, Vec<u8>)> {
+) -> Result<(String, UpstreamProxy, UpstreamStream, Vec<u8>)> {
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(TRY_ALL_TIMEOUT_PER_PROXY_SECS);
     let mut attempt_error_recorded = false;
@@ -1110,7 +1220,7 @@ async fn handle_degradation(
     target_host: &str,
     target_port: u16,
     retry_config: &RetryConfig,
-) -> Result<Option<(TcpStream, String, UpstreamProxy, Vec<u8>)>> {
+) -> Result<Option<(UpstreamStream, String, UpstreamProxy, Vec<u8>)>> {
     if !runtime.is_degraded().await {
         tracing::debug!(
             policy = ?config.settings.degradation_policy,
@@ -1154,7 +1264,7 @@ async fn try_all_proxies(
     target_host: &str,
     target_port: u16,
     retry_config: &RetryConfig,
-) -> Result<(TcpStream, String, UpstreamProxy, Vec<u8>)> {
+) -> Result<(UpstreamStream, String, UpstreamProxy, Vec<u8>)> {
     tracing::warn!("All proxies unhealthy, trying each sequentially (try_all policy)");
     connect_degraded_candidates(config, None, target_host, target_port, retry_config).await
 }
@@ -1167,7 +1277,7 @@ async fn use_last_proxy(
     target_host: &str,
     target_port: u16,
     retry_config: &RetryConfig,
-) -> Result<(TcpStream, String, UpstreamProxy, Vec<u8>)> {
+) -> Result<(UpstreamStream, String, UpstreamProxy, Vec<u8>)> {
     let last_healthy_id = state.get_last_healthy_proxy().await;
     let preferred = last_healthy_id
         .as_deref()
@@ -1192,7 +1302,7 @@ async fn connect_degraded_candidates(
     target_host: &str,
     target_port: u16,
     retry_config: &RetryConfig,
-) -> Result<(TcpStream, String, UpstreamProxy, Vec<u8>)> {
+) -> Result<(UpstreamStream, String, UpstreamProxy, Vec<u8>)> {
     let mut proxies: Vec<_> = config.proxies.iter().collect();
     proxies.sort_by_key(|proxy| {
         (
@@ -1291,7 +1401,7 @@ async fn direct_connect(
     runtime: &RuntimeState,
     target_host: &str,
     target_port: u16,
-) -> Result<(TcpStream, String, UpstreamProxy)> {
+) -> Result<(UpstreamStream, String, UpstreamProxy)> {
     // Verify direct fallback is explicitly enabled in configuration
     if !config.settings.allow_direct_fallback {
         return Err(anyhow!(
@@ -1338,11 +1448,16 @@ async fn direct_connect(
         id: "direct".to_string(),
         host: target_host.to_string(),
         port: target_port,
+        tls: false,
         username: None,
         password: None,
     };
 
-    Ok((socket, "direct".to_string(), direct_upstream))
+    Ok((
+        UpstreamStream::Plain(socket),
+        "direct".to_string(),
+        direct_upstream,
+    ))
 }
 
 /// Open a TCP connection whose packets carry `mark` (SO_MARK), exempting them
@@ -1408,7 +1523,7 @@ pub(crate) async fn try_proxy_connect(
     target_host: &str,
     target_port: u16,
     retry_config: &RetryConfig,
-) -> Result<(TcpStream, Vec<u8>)> {
+) -> Result<(UpstreamStream, Vec<u8>)> {
     try_proxy_connect_for(
         upstream,
         target_host,
@@ -1426,7 +1541,7 @@ pub(crate) async fn try_proxy_probe_connect(
     upstream: &UpstreamProxy,
     target_host: &str,
     target_port: u16,
-) -> Result<(TcpStream, Vec<u8>)> {
+) -> Result<(UpstreamStream, Vec<u8>)> {
     try_proxy_connect_for(
         upstream,
         target_host,
@@ -1446,7 +1561,7 @@ async fn try_proxy_connect_for(
     target_port: u16,
     retry_config: &RetryConfig,
     purpose: ConnectionPurpose,
-) -> Result<(TcpStream, Vec<u8>)> {
+) -> Result<(UpstreamStream, Vec<u8>)> {
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(TRY_ALL_TIMEOUT_PER_PROXY_SECS);
     tokio::time::timeout_at(
@@ -1471,7 +1586,7 @@ async fn connect_tunnel_once(
     retry_config: &RetryConfig,
     purpose: ConnectionPurpose,
     deadline: tokio::time::Instant,
-) -> Result<(TcpStream, Vec<u8>)> {
+) -> Result<(UpstreamStream, Vec<u8>)> {
     // TCP retries retain the endpoint's approved alternatives for CONNECT.
     let connected = connect_with_retry(upstream, retry_config, purpose).await?;
     finish_upstream_tunnel(connected, upstream, target_host, target_port, deadline).await
@@ -1483,15 +1598,43 @@ async fn finish_upstream_tunnel(
     target_host: &str,
     target_port: u16,
     deadline: tokio::time::Instant,
-) -> Result<(TcpStream, Vec<u8>)> {
-    let request = connect_request(upstream, target_host, target_port);
+) -> Result<(UpstreamStream, Vec<u8>)> {
+    finish_upstream_tunnel_with_config(
+        connected,
+        upstream,
+        target_host,
+        target_port,
+        deadline,
+        crate::health::native_tls_config,
+    )
+    .await
+}
+
+async fn finish_upstream_tunnel_with_config<C, F>(
+    connected: ConnectedUpstream,
+    upstream: &UpstreamProxy,
+    target_host: &str,
+    target_port: u16,
+    deadline: tokio::time::Instant,
+    tls_config: C,
+) -> Result<(UpstreamStream, Vec<u8>)>
+where
+    C: Fn() -> F + Clone + Send,
+    F: std::future::Future<Output = Result<Arc<tokio_rustls::rustls::ClientConfig>>> + Send,
+{
     // Forwarding commits after CONNECT, before any application bytes. Only
     // explicit health operations may include a GET in an address attempt.
     run_upstream_attempts(
         connected,
         deadline,
         "Upstream address CONNECT establishment timed out",
-        |socket| finish_connect_handshake(socket, request.as_bytes()),
+        move |socket| {
+            let config = tls_config();
+            async move {
+                let socket = upgrade_proxy_socket_with_config(socket, upstream, config).await?;
+                connect_proxy_on_transport(socket, upstream, target_host, target_port).await
+            }
+        },
     )
     .await
 }
@@ -1516,7 +1659,18 @@ pub(crate) async fn connect_proxy_on_socket(
     upstream: &UpstreamProxy,
     target_host: &str,
     target_port: u16,
-) -> Result<(TcpStream, Vec<u8>)> {
+) -> Result<(UpstreamStream, Vec<u8>)> {
+    let socket = upgrade_proxy_socket(socket, upstream).await?;
+    connect_proxy_on_transport(socket, upstream, target_host, target_port).await
+}
+
+/// CONNECT on an established transport, including validated HTTPS upstreams.
+pub(crate) async fn connect_proxy_on_transport(
+    socket: UpstreamStream,
+    upstream: &UpstreamProxy,
+    target_host: &str,
+    target_port: u16,
+) -> Result<(UpstreamStream, Vec<u8>)> {
     let request = connect_request(upstream, target_host, target_port);
     finish_connect_handshake(socket, request.as_bytes()).await
 }
@@ -1546,9 +1700,9 @@ impl std::fmt::Display for ConnectResponseRejected {
 impl std::error::Error for ConnectResponseRejected {}
 
 async fn finish_connect_handshake(
-    mut socket: TcpStream,
+    mut socket: UpstreamStream,
     request: &[u8],
-) -> Result<(TcpStream, Vec<u8>)> {
+) -> Result<(UpstreamStream, Vec<u8>)> {
     socket.write_all(request).await?;
     socket.flush().await?;
     let (status, trailer) = read_response_head(&mut socket).await?;
@@ -2973,12 +3127,13 @@ mod tests {
             id: "address-pool".into(),
             host: "pool.invalid".into(),
             port,
+            tls: false,
             username: Some("user".into()),
             password: Some("pass".into()),
         }
     }
 
-    async fn read_address_connect(socket: &mut TcpStream) -> Result<()> {
+    async fn read_address_connect<S: AsyncRead + Unpin>(socket: &mut S) -> Result<()> {
         let mut request = Vec::new();
         while !request.ends_with(b"\r\n\r\n") {
             anyhow::ensure!(request.len() < 4096, "address fixture request is too large");
@@ -2988,6 +3143,255 @@ mod tests {
         assert!(request.starts_with("CONNECT target.invalid:443 HTTP/1.1\r\n"));
         assert!(request.contains("Host: target.invalid:443\r\n"));
         assert!(request.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+        Ok(())
+    }
+
+    fn tls_upstream_fixture() -> Result<(
+        Arc<tokio_rustls::rustls::ServerConfig>,
+        Arc<tokio_rustls::rustls::ClientConfig>,
+    )> {
+        use tokio_rustls::rustls::{
+            pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+            ClientConfig, RootCertStore, ServerConfig,
+        };
+        // Public test-only localhost certificate/key, valid through 2036-10-10.
+        // These roots are injected into this fixture, never production trust.
+        let cert = CertificateDer::from(Base64.decode("MIIBUDCCAQKgAwIBAgIULmnM1+XLhtNukcbaA14gGFGiG5EwBQYDK2VwMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAeFw0yNjEwMTMyMzEzMDRaFw0zNjEwMTAyMzEzMDRaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAqMAUGAytlcAMhALYa962bMj17JGFmOxgZH9kXD0ttqdAMMiVNIc6wo7TIo2YwZDAdBgNVHQ4EFgQUH2t/rhROpYaECVM8h2lBBM0uZocwHwYDVR0jBBgwFoAUH2t/rhROpYaECVM8h2lBBM0uZocwFAYDVR0RBA0wC4IJbG9jYWxob3N0MAwGA1UdEwEB/wQCMAAwBQYDK2VwA0EAauAETyQzW6rUFYIv7C9jIZzLq4F9DBsE7tjU2tNt/PLOhOs89yRvf4XuvEsoFng+j4M9kxz3DAzoFmoosk5aBQ==")?);
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            Base64.decode("MC4CAQAwBQYDK2VwBCIEIFiwy4LYMtUWxMvfd8cYBG+nlCvuEXsIyOq3MJSZGwLa")?,
+        ));
+        let server = Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.clone()], key)?,
+        );
+        let mut roots = RootCertStore::empty();
+        roots.add(cert)?;
+        let client = Arc::new(
+            ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        Ok((server, client))
+    }
+
+    #[tokio::test]
+    async fn https_upstream_fallback_relays_authenticated_binary_tunnels() -> Result<()> {
+        let (listeners, addresses) = address_pool(2).await?;
+        let expected = addresses[1];
+        let mut upstream = address_pool_upstream(addresses[0].port());
+        upstream.host = "localhost".into();
+        upstream.tls = true;
+        let connected =
+            connect_approved_upstream(addresses, &DaemonSocketPolicy::default()).await?;
+        let (server_config, client_config) = tls_upstream_fixture()?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let forward = async {
+                let (transport, trailer) = finish_upstream_tunnel_with_config(
+                    connected,
+                    &upstream,
+                    "target.invalid",
+                    443,
+                    tokio::time::Instant::now() + Duration::from_secs(3),
+                    || std::future::ready(Ok(client_config.clone())),
+                )
+                .await?;
+                assert_eq!(transport.peer_addr()?, expected);
+                let (mut client, client_socket) = loopback_pair().await;
+                let state = StateStore::new_for_testing();
+                let traffic = state.traffic_recorder("https-upstream-relay");
+                let relay = tokio::spawn(async move {
+                    relay_tunnel(
+                        client_socket,
+                        transport,
+                        &trailer,
+                        "https-upstream-relay",
+                        traffic,
+                    )
+                    .await
+                });
+                let mut early = [0; 7];
+                client.read_exact(&mut early).await?;
+                assert_eq!(&early, b"\0EARLY\xff");
+                client.write_all(b"\0encrypted-payload\xff").await?;
+                client.shutdown().await?;
+                let mut echoed = Vec::new();
+                client.read_to_end(&mut echoed).await?;
+                assert_eq!(echoed, b"\0encrypted-payload\xff");
+                relay.await??;
+                let stats = state.get_all_stats().await;
+                assert_eq!(
+                    stats["https-upstream-relay"].bytes_sent,
+                    echoed.len() as u64
+                );
+                assert_eq!(
+                    stats["https-upstream-relay"].bytes_received,
+                    (early.len() + echoed.len()) as u64
+                );
+                Ok::<_, anyhow::Error>(())
+            };
+            let stalled = async {
+                let (mut socket, _) = listeners[0].accept().await?;
+                let mut wire = Vec::new();
+                socket.read_to_end(&mut wire).await?;
+                assert_eq!(wire.first(), Some(&22), "expected a TLS handshake record");
+                assert!(!wire.windows(8).any(|bytes| bytes == b"CONNECT "));
+                assert!(!wire
+                    .windows(19)
+                    .any(|bytes| bytes == b"Proxy-Authorization"));
+                Ok::<_, anyhow::Error>(())
+            };
+            let usable = async {
+                let (socket, _) = listeners[1].accept().await?;
+                let mut tls = tokio_rustls::TlsAcceptor::from(server_config)
+                    .accept(socket)
+                    .await?;
+                read_address_connect(&mut tls).await?;
+                tls.write_all(b"HTTP/1.1 200 Established\r\n\r\n\0EARLY\xff")
+                    .await?;
+                tls.flush().await?;
+                let mut payload = Vec::new();
+                tls.read_to_end(&mut payload).await?;
+                assert_eq!(payload, b"\0encrypted-payload\xff");
+                tls.write_all(&payload).await?;
+                tls.shutdown().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(forward, stalled, usable)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn https_upstream_rejects_untrusted_or_wrong_identity_before_connect() -> Result<()> {
+        for (trusted, host) in [
+            (false, "localhost"),
+            (true, "wrong.invalid"),
+            (true, "127.0.0.1"),
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let address = listener.local_addr()?;
+            let mut upstream = address_pool_upstream(address.port());
+            upstream.host = host.into();
+            upstream.tls = true;
+            let (server_config, trusted_config) = tls_upstream_fixture()?;
+            let client_config = if trusted {
+                trusted_config
+            } else {
+                Arc::new(
+                    tokio_rustls::rustls::ClientConfig::builder()
+                        .with_root_certificates(tokio_rustls::rustls::RootCertStore::empty())
+                        .with_no_client_auth(),
+                )
+            };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let client = async {
+                    let socket = TcpStream::connect(address).await?;
+                    let error = upgrade_proxy_socket_with_config(
+                        socket,
+                        &upstream,
+                        std::future::ready(Ok(client_config)),
+                    )
+                    .await
+                    .expect_err("untrusted or wrong-name upstream TLS must fail closed");
+                    assert!(error.to_string().contains("TLS validation failed"));
+                    Ok::<_, anyhow::Error>(())
+                };
+                let server = async {
+                    let (socket, _) = listener.accept().await?;
+                    assert!(
+                        tokio_rustls::TlsAcceptor::from(server_config)
+                            .accept(socket)
+                            .await
+                            .is_err(),
+                        "certificate rejection must abort TLS before CONNECT or credentials"
+                    );
+                    Ok::<_, anyhow::Error>(())
+                };
+                tokio::try_join!(client, server)?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn https_upstream_deadline_and_cancellation_close_stalled_tls_sockets() -> Result<()> {
+        for cancel in [false, true] {
+            let (listeners, addresses) = address_pool(2).await?;
+            let mut upstream = address_pool_upstream(addresses[0].port());
+            upstream.host = "localhost".into();
+            upstream.tls = true;
+            let connected =
+                connect_approved_upstream(addresses, &DaemonSocketPolicy::default()).await?;
+            let (_, client_config) = tls_upstream_fixture()?;
+            let (started, mut observed) = tokio::sync::mpsc::unbounded_channel();
+            let mut servers = JoinSet::new();
+            for listener in listeners {
+                let started = started.clone();
+                servers.spawn(async move {
+                    let (mut socket, _) = listener.accept().await?;
+                    assert_eq!(socket.read_u8().await?, 22);
+                    started.send(())?;
+                    let mut remaining = Vec::new();
+                    socket.read_to_end(&mut remaining).await?;
+                    assert!(!remaining.windows(8).any(|bytes| bytes == b"CONNECT "));
+                    Ok::<_, anyhow::Error>(())
+                });
+            }
+            drop(started);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let mut task = tokio::spawn(async move {
+                finish_upstream_tunnel_with_config(
+                    connected,
+                    &upstream,
+                    "target.invalid",
+                    443,
+                    deadline,
+                    || std::future::ready(Ok(client_config.clone())),
+                )
+                .await
+            });
+            for _ in 0..2 {
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(1), observed.recv())
+                        .await?
+                        .is_some()
+                );
+            }
+            if cancel {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                let result = tokio::time::timeout(Duration::from_secs(3), &mut task).await??;
+                assert!(is_timeout(&result.unwrap_err()));
+            }
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while let Some(result) = servers.join_next().await {
+                    result??;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_upstream_does_not_wait_for_native_tls_trust() -> Result<()> {
+        let (socket, mut peer) = loopback_pair().await;
+        let upstream = address_pool_upstream(peer.local_addr()?.port());
+        let mut transport = tokio::time::timeout(
+            Duration::from_millis(100),
+            upgrade_proxy_socket_with_config(socket, &upstream, std::future::pending()),
+        )
+        .await??;
+        transport.write_all(b"plain-http-control").await?;
+        let mut received = [0; 18];
+        peer.read_exact(&mut received).await?;
+        assert_eq!(&received, b"plain-http-control");
         Ok(())
     }
 

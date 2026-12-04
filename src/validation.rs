@@ -142,9 +142,7 @@ pub fn validate_proxies(proxies: &[ProxyConfig]) -> Vec<ValidationResult> {
             results.push(
                 ValidationResult::error("proxy", format!("Invalid proxy URL: {}", e))
                     .with_id(&proxy.id)
-                    .with_suggestion(
-                        "Use http://host:port; HTTPS upstream transport is unsupported",
-                    ),
+                    .with_suggestion("Use http://host:port or https://host:port"),
             );
         } else {
             // Check for http/https scheme

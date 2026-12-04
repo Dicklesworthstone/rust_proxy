@@ -11,7 +11,7 @@
 ![Routing](https://img.shields.io/badge/iptables-ipset-red)
 
 Machine-wide, targeted transparent proxying for IPv4 TCP.
-Pick an upstream HTTP proxy, activate it, and route connections to IPv4 addresses
+Pick an upstream HTTP or HTTPS proxy, activate it, and route connections to IPv4 addresses
 resolved for selected targets (Anthropic/OpenAI/Google/AWS/Cloudflare/Vercel/Supabase
 or your own list).
 
@@ -33,7 +33,7 @@ cargo install --git https://github.com/Dicklesworthstone/rust_proxy.git
 
 **The Problem**: You want a proxy for specific domains (e.g., API providers) without forcing a global system proxy or browser extensions.
 
-**The Solution**: `rust_proxy` installs no system-wide default proxy; it uses `iptables` + `ipset` to redirect only targeted IPv4 traffic into a local transparent proxy that tunnels through your chosen upstream HTTP proxy.
+**The Solution**: `rust_proxy` installs no system-wide default proxy; it uses `iptables` + `ipset` to redirect only targeted IPv4 traffic into a local transparent proxy that tunnels through your chosen upstream HTTP or HTTPS proxy.
 
 ### Why Use rust_proxy?
 
@@ -41,6 +41,7 @@ cargo install --git https://github.com/Dicklesworthstone/rust_proxy.git
 |---------|--------------|
 | **Targeted routing** | Routes IPv4 TCP to resolved target addresses; other domains sharing those addresses also match. |
 | **Machine-wide** | Works for CLI tools, SDKs, and apps without per-app config. |
+| **Encrypted upstream transport** | HTTPS proxy URLs validate the proxy's certificate before sending credentials or establishing tunnels. |
 | **Proxy stats** | Tracks bytes sent/received, activation age, and ping. |
 | **Provider ranges** | Explicitly opt into complete AWS/Cloudflare/Google IPv4 feeds; new configurations leave all three disabled. |
 | **Safe defaults** | No permanent system proxy settings; rules are applied at runtime. |
@@ -208,7 +209,7 @@ rust_proxy proxy add mesh-us us-wa.proxymesh.com:31280 \
 ```
 
 `proxy add` validates the endpoint and credential sources before saving. Use
-an HTTP proxy URL or a bare host and port. Environment-backed credentials may
+an HTTP or HTTPS proxy URL, or a bare host and port for HTTP. Environment-backed credentials may
 be provided in the daemon's environment when it starts.
 
 ### `rust_proxy proxy remove`
@@ -1037,7 +1038,9 @@ It is a Rust-based proxy selector with minimal system footprint.
 No. It only applies runtime `iptables` rules while the daemon is running.
 
 ### Is my traffic decrypted or inspected?
-No. The proxy uses CONNECT and does not terminate TLS.
+No. The proxy uses CONNECT and does not terminate the application's TLS session.
+An HTTPS upstream URL adds a separate TLS session between rust_proxy and the
+upstream proxy while preserving the application's encrypted tunnel.
 
 ### Can I use environment variables for credentials?
 Yes. Use `--username-env` and `--password-env` when adding a proxy. Each credential
@@ -1048,8 +1051,23 @@ nonempty username/password pair; usernames cannot contain a colon. CLI listings,
 diagnostics and debug output redact credentials; the config file still stores
 explicit credentials and must be protected appropriately.
 
-Upstream proxy transport supports HTTP only (`http://host:port`, with optional
-userinfo). HTTPS upstream URLs are rejected before daemon activation.
+Upstream proxy transport supports `http://host:port` and `https://host:port`,
+with optional userinfo. Bare host/port inputs use HTTP; omitted ports default to
+80 for HTTP and 443 for HTTPS. For example, add an encrypted upstream with:
+
+```bash
+rust_proxy proxy add secure-upstream https://proxy.example.com:443 \
+  --username-env PROXY_USER --password-env PROXY_PASSWORD
+```
+
+An HTTPS upstream uses TLS to authenticate the configured proxy hostname or IP
+against native system trust before sending CONNECT or proxy credentials. The
+same verified transport is used by forwarding, health checks, `ping`, and
+`trace`. TLS negotiation and waiting for native trust stay within the existing
+connection or probe deadline. A failed TLS handshake never falls back to
+plaintext. Native trust is cached for the process lifetime; restart the daemon
+after changing its trust store. This encrypts the connection to the proxy;
+applications retain their own end-to-end TLS inside the CONNECT tunnel.
 
 Each TCP connection attempt has a five-second deadline. Timeouts and socket
 errors follow the configured retry/backoff policy, within the same ten-second
@@ -1078,7 +1096,8 @@ native worker after its caller times out and are released only when it returns.
 
 Health checks use the same authenticated, bounded CONNECT parser as forwarding.
 `407` means the proxy is unusable with the configured credentials. A `GET http://...`
-target sends an absolute-form proxy request; `GET https://...` establishes an
+target sends an absolute-form proxy request over the configured HTTP or HTTPS
+proxy transport; `GET https://...` establishes an
 authenticated CONNECT tunnel, validates TLS against native trust, and sends GET
 to the origin without proxy credentials. GET health requires a complete 2xx
 response within the probe deadline, including its declared body and chunked

@@ -1428,6 +1428,166 @@ async fn health_target_cli(
 }
 
 #[tokio::test]
+async fn https_proxy_cli_validates_peer_before_credentials_and_supports_health_get(
+) -> anyhow::Result<()> {
+    use base64::Engine as _;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::rustls::{
+        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+        ServerConfig,
+    };
+
+    // Public test-only localhost certificate/key, valid through 2036-10-10.
+    // Trust is scoped to each CLI child; the test runner's environment and
+    // native trust store are never changed.
+    const CERTIFICATE: &str = "MIIBUDCCAQKgAwIBAgIULmnM1+XLhtNukcbaA14gGFGiG5EwBQYDK2VwMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAeFw0yNjEwMTMyMzEzMDRaFw0zNjEwMTAyMzEzMDRaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAqMAUGAytlcAMhALYa962bMj17JGFmOxgZH9kXD0ttqdAMMiVNIc6wo7TIo2YwZDAdBgNVHQ4EFgQUH2t/rhROpYaECVM8h2lBBM0uZocwHwYDVR0jBBgwFoAUH2t/rhROpYaECVM8h2lBBM0uZocwFAYDVR0RBA0wC4IJbG9jYWxob3N0MAwGA1UdEwEB/wQCMAAwBQYDK2VwA0EAauAETyQzW6rUFYIv7C9jIZzLq4F9DBsE7tjU2tNt/PLOhOs89yRvf4XuvEsoFng+j4M9kxz3DAzoFmoosk5aBQ==";
+    let certificate =
+        CertificateDer::from(base64::engine::general_purpose::STANDARD.decode(CERTIFICATE)?);
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        base64::engine::general_purpose::STANDARD
+            .decode("MC4CAQAwBQYDK2VwBCIEIFiwy4LYMtUWxMvfd8cYBG+nlCvuEXsIyOq3MJSZGwLa")?,
+    ));
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key)?,
+    ));
+    let harness = TestHarness::new().await?;
+    let roots = harness.temp_dir.path().join("https-proxy-roots.pem");
+    let empty_roots = harness.temp_dir.path().join("https-proxy-roots");
+    std::fs::create_dir(&empty_roots)?;
+    std::fs::write(
+        &roots,
+        format!("-----BEGIN CERTIFICATE-----\n{CERTIFICATE}\n-----END CERTIFICATE-----\n"),
+    )?;
+    let token = base64::engine::general_purpose::STANDARD.encode("tls-cli-user:tls-cli-secret");
+
+    for (operation, host, trusted_name) in [
+        ("trace", "localhost", true),
+        ("check", "localhost", true),
+        // The same trusted certificate has no IP SAN. Changing only the URL
+        // host must fail before CONNECT and its credentials reach the proxy.
+        ("trace", "127.0.0.1", false),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let mut config = cli_8bnf_config(&harness)?;
+        config["proxies"][0]["url"] =
+            format!("https://tls-cli-user:tls-cli-secret@{host}:{port}").into();
+        let settings = config["settings"].as_table_mut().unwrap();
+        settings.insert("health_check_timeout_ms".into(), 2000.into());
+        settings.insert(
+            "health_check_target".into(),
+            "GET http://127.0.0.1:18081/health?via=encrypted-proxy".into(),
+        );
+        std::fs::write(&harness.config_path, toml::to_string(&config)?)?;
+
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rust_proxy"));
+        if operation == "trace" {
+            command.args(["trace", "http://127.0.0.1:18081/", "--json"]);
+        } else {
+            command.args(["check", "--test-connectivity", "--strict", "--json"]);
+        }
+        command
+            .env("RUST_PROXY_CONFIG", &harness.config_path)
+            .env("RUST_PROXY_STATE_DIR", &harness.state_dir)
+            .env("SSL_CERT_FILE", &roots)
+            .env("SSL_CERT_DIR", &empty_roots)
+            .env("RUST_LOG", "")
+            .env_remove("RUST_PROXY_OUTPUT_FORMAT")
+            .env_remove("TOON_DEFAULT_FORMAT")
+            .kill_on_drop(true);
+
+        let peer = tokio::time::timeout(Duration::from_secs(8), async {
+            let (socket, _) = listener.accept().await?;
+            let mut first_byte = [0];
+            anyhow::ensure!(
+                socket.peek(&mut first_byte).await? == 1,
+                "missing ClientHello"
+            );
+            anyhow::ensure!(
+                first_byte[0] == 22,
+                "upstream received plaintext instead of a TLS handshake"
+            );
+            let handshake = acceptor.accept(socket).await;
+            if !trusted_name {
+                anyhow::ensure!(handshake.is_err(), "wrong proxy hostname was accepted");
+                return Ok::<_, anyhow::Error>(None);
+            }
+            let mut stream = handshake.context("CLI did not authenticate the trusted proxy")?;
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await?);
+                anyhow::ensure!(request.len() <= 16 * 1024, "oversized proxy request");
+            }
+            let request = String::from_utf8(request)?;
+            anyhow::ensure!(
+                request.contains(&format!("Proxy-Authorization: Basic {token}\r\n")),
+                "authenticated proxy request was missing after successful TLS"
+            );
+            if operation == "trace" {
+                anyhow::ensure!(request.starts_with("CONNECT 127.0.0.1:18081 HTTP/1.1\r\n"));
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await?;
+            } else {
+                anyhow::ensure!(request.starts_with(
+                    "GET http://127.0.0.1:18081/health?via=encrypted-proxy HTTP/1.1\r\n"
+                ));
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready")
+                    .await?;
+            }
+            stream.flush().await?;
+            Ok(Some(request))
+        });
+        // Both futures own their resources and have independent watchdogs.
+        // No detached peer or child can survive a regression in either side.
+        let process = tokio::time::timeout(Duration::from_secs(10), command.output());
+        let (peer, process) = tokio::join!(peer, process);
+        let receipt = peer.context("HTTPS proxy peer exceeded its independent watchdog")??;
+        let output = process.context("HTTPS proxy CLI exceeded its independent watchdog")??;
+        cli_8bnf_clean_output(&output);
+        for bytes in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            for secret in ["tls-cli-user", "tls-cli-secret", token.as_str()] {
+                assert!(
+                    !text.contains(secret),
+                    "HTTPS proxy report exposed credentials"
+                );
+            }
+        }
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(output.status.success(), trusted_name, "{report}");
+        assert_eq!(receipt.is_some(), trusted_name);
+        if operation == "trace" {
+            assert_eq!(report["success"], trusted_name);
+            assert!(report["proxy"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://"));
+            let steps = report["steps"].as_array().unwrap();
+            for phase in ["Proxy connect", "CONNECT request", "Proxy response"] {
+                let step = steps.iter().find(|step| step["name"] == phase).unwrap();
+                let expected = if trusted_name {
+                    "ok"
+                } else if phase == "Proxy connect" {
+                    "failed"
+                } else {
+                    "skipped"
+                };
+                assert_eq!(step["status"], expected, "{report}");
+            }
+        } else {
+            assert_eq!(report["connectivity"][0]["status"], "success", "{report}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn health_target_validation_uses_authenticated_proxy_paths_and_overrides(
 ) -> anyhow::Result<()> {
     use base64::Engine as _;

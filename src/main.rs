@@ -12,6 +12,7 @@ use std::time::Duration;
 use tabled::settings::Style;
 use tabled::{Table, Tabled};
 use tokio::io::AsyncWriteExt;
+#[cfg(test)]
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -3692,7 +3693,9 @@ fn trace_upstream(configured: &AppConfig, applied: &ProxyConfig) -> Result<proxy
     let expected = util::parse_proxy_url(&applied.url)
         .with_context(|| format!("Invalid applied endpoint for proxy '{}'", applied.id))?;
     anyhow::ensure!(
-        actual.host == expected.host && actual.port == expected.port,
+        actual.host == expected.host
+            && actual.port == expected.port
+            && actual.tls == expected.tls,
         "Current endpoint for proxy '{}' differs from the daemon's applied endpoint; apply or correct the configuration before tracing",
         applied.id
     );
@@ -3933,12 +3936,13 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
         port: upstream.port,
     };
 
-    // Step 3: Proxy TCP connect
+    // Step 3: Connect to the configured proxy transport. For HTTPS proxies,
+    // validate the proxy certificate before any CONNECT request or credentials.
     let connect_start = Instant::now();
-    let connect_result = tokio::time::timeout(
-        timeout,
-        proxy::connect_probe_tcp(&upstream.host, upstream.port),
-    )
+    let connect_result = tokio::time::timeout(timeout, async {
+        let socket = proxy::connect_probe_tcp(&upstream.host, upstream.port).await?;
+        proxy::upgrade_proxy_socket(socket, &upstream).await
+    })
     .await;
     let connect_duration = connect_start.elapsed();
 
@@ -3949,7 +3953,12 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
                 "Proxy connect",
                 TraceStatus::Ok,
                 Some(connect_duration),
-                Some(format!("Connected to {}:{}", upstream.host, upstream.port)),
+                Some(format!(
+                    "Connected to {}:{}{}",
+                    upstream.host,
+                    upstream.port,
+                    if upstream.tls { " (TLS verified)" } else { "" }
+                )),
             );
             socket
         }
@@ -4326,15 +4335,21 @@ fn output_trace_report(report: &TraceReport, output: &OutputDispatcher) {
     println!("Total: {}ms", report.total_ms);
 }
 
-async fn perform_tls_handshake(stream: TcpStream, host: &str) -> Result<()> {
+async fn perform_tls_handshake<S>(stream: S, host: &str) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     perform_tls_handshake_with_config(stream, host, health::native_tls_config()).await
 }
 
-async fn perform_tls_handshake_with_config(
-    stream: TcpStream,
+async fn perform_tls_handshake_with_config<S>(
+    stream: S,
     host: &str,
     config: impl std::future::Future<Output = Result<Arc<ClientConfig>>>,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     // URI authorities may bracket IPv6 literals; rustls expects the address
     // itself. Validate before waiting for native trust initialization.
     let host = host
@@ -6645,6 +6660,20 @@ mod tests {
             .to_string()
             .contains("differs from the daemon's applied endpoint"));
         assert!(!format!("{error:#}").contains("trace-password"));
+
+        // A same-host/port scheme change is a different endpoint contract.
+        // In particular, diagnostics must not send a TLS proxy's credentials
+        // over plaintext because an unapplied configuration changed its URL.
+        for (applied_scheme, configured_scheme) in [("https", "http"), ("http", "https")] {
+            applied.url = format!("{applied_scheme}://[2001:db8::1]:8080");
+            configured.proxies[0].url =
+                format!("{configured_scheme}://trace-user:trace-password@[2001:db8::1]:8080");
+            let error = trace_upstream(&configured, &applied).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("differs from the daemon's applied endpoint"));
+            assert!(!format!("{error:#}").contains("trace-password"));
+        }
 
         configured.proxies[0].url = applied.url.clone();
         configured.proxies[0].auth.username = Some("invalid\r\nusername".into());
