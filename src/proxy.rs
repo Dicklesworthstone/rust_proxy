@@ -1610,22 +1610,38 @@ where
             .context(timeout_context)?;
     }
 
-    // The selected socket keeps the whole original deadline. Adding DNS
-    // answers must not shorten the window of an otherwise usable primary.
+    // The selected socket keeps the whole original deadline. Its explicit
+    // None marker cannot transfer to another address when it leaves the queue.
+    // Other sockets also retain that deadline unless unstarted addresses
+    // actually need their slots; a drained queue must not leave a usable
+    // fallback constrained by an obsolete slot-recycling timeout.
     let mut pending = VecDeque::with_capacity(MAX_PARALLEL_TUNNELS);
-    pending.push_back(pending_upstream_attempt(
-        std::future::ready(Ok(socket)),
-        attempt.clone(),
-        deadline,
-        timeout_context,
+    pending.push_back((
+        pending_upstream_attempt(
+            std::future::ready(Ok(socket)),
+            attempt.clone(),
+            deadline,
+            timeout_context,
+        ),
+        None::<tokio::time::Instant>,
     ));
     let mut next_launch = tokio::time::Instant::now() + ADDRESS_DELAY;
     let mut last_error = None;
     loop {
+        let recycle = if !alternatives.is_empty() && pending.len() == MAX_PARALLEL_TUNNELS {
+            pending
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (_, at))| at.map(|at| (index, at)))
+                .min_by_key(|(_, at)| *at)
+        } else {
+            None
+        };
         tokio::select! {
             biased;
             (index, result) = async {
-                let (result, index, _) = select_all(&mut pending).await;
+                let (result, index, _) =
+                    select_all(pending.iter_mut().map(|(future, _)| future)).await;
                 (index, result)
             }, if !pending.is_empty() => {
                 pending.remove(index);
@@ -1644,31 +1660,43 @@ where
                 if !alternatives.is_empty() && pending.len() < MAX_PARALLEL_TUNNELS =>
             {
                 if let Some(address) = alternatives.pop_front() {
-                    // Reserve time for unstarted addresses if a full cohort
-                    // accepts TCP and then stays silent during the operation.
-                    // A health or configured-proxy caller can have a tighter
-                    // outer deadline, so do not let these slots wait for half
-                    // of the full ten-second transport budget.
-                    let has_alternatives = !alternatives.is_empty();
-                    let attempt_budget = candidate_attempt_budget(deadline, has_alternatives);
-                    let attempt_budget = if has_alternatives {
-                        attempt_budget.min(FALLBACK_ADDRESS_BUDGET)
-                    } else {
-                        attempt_budget
-                    };
-                    let attempt_deadline = tokio::time::Instant::now() + attempt_budget;
+                    // Record when this slot may be reused under pressure.
+                    // Do not put that timer around the operation itself:
+                    // small/final cohorts can all use the remaining deadline.
+                    let recycle_after = candidate_attempt_budget(deadline, true)
+                        .min(FALLBACK_ADDRESS_BUDGET);
+                    let recycle_at = tokio::time::Instant::now() + recycle_after;
                     let connect = async move {
                         tokio::time::timeout(Duration::from_secs(5), dial_address(address, mark))
                             .await
                             .context("Upstream address TCP connect timed out")?
                     };
-                    pending.push_back(pending_upstream_attempt(
-                        connect,
-                        attempt.clone(),
-                        attempt_deadline,
-                        timeout_context,
+                    pending.push_back((
+                        pending_upstream_attempt(
+                            connect,
+                            attempt.clone(),
+                            deadline,
+                            timeout_context,
+                        ),
+                        Some(recycle_at),
                     ));
                     next_launch = tokio::time::Instant::now() + ADDRESS_DELAY;
+                }
+            }
+            _ = tokio::time::sleep_until(recycle.map_or(deadline, |(_, at)| at)),
+                if recycle.is_some() =>
+            {
+                if let Some((index, _)) = recycle {
+                    // Completions are polled first, so a ready successful
+                    // operation wins before we retire an occupied slot.
+                    // Dropping the future closes its socket before admitting
+                    // another address; parallelism remains bounded at four.
+                    pending.remove(index);
+                    last_error = Some(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        timeout_context,
+                    ).into());
+                    next_launch = tokio::time::Instant::now();
                 }
             }
             else => {
@@ -3058,6 +3086,70 @@ mod tests {
                     Ok::<_, anyhow::Error>(())
                 };
                 tokio::try_join!(forward, failed, usable)?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn connect_address_fallback_keeps_its_deadline_when_the_pool_fits() -> Result<()> {
+        // Adding unusable DNS answers must not shorten a usable fallback's
+        // CONNECT window when every attempt fits in the bounded socket pool.
+        // The two-address control already succeeds; the third/fourth answers
+        // previously imposed an unrelated one-second timeout on address two.
+        // In the five-address case a rejected peer clears the initial backlog,
+        // so the still-usable fallback must also retain its remaining window.
+        for count in [2, 3, 4, 5] {
+            let (listeners, addresses) = address_pool(count).await?;
+            let expected = addresses[1];
+            let upstream = address_pool_upstream(addresses[0].port());
+            let connected =
+                connect_approved_upstream(addresses, &DaemonSocketPolicy::default()).await?;
+            let mut peers = JoinSet::new();
+            for (index, listener) in listeners.into_iter().enumerate() {
+                peers.spawn(async move {
+                    let (mut socket, _) = listener.accept().await?;
+                    read_address_connect(&mut socket).await?;
+                    if index == 1 {
+                        tokio::time::sleep(Duration::from_millis(1250)).await;
+                        socket
+                            .write_all(b"HTTP/1.1 200 Established\r\n\r\n\0EARLY\xff")
+                            .await?;
+                    } else if count == 5 && index == 2 {
+                        socket
+                            .write_all(b"HTTP/1.1 502 Unavailable\r\n\r\n")
+                            .await?;
+                    }
+                    let mut payload = Vec::new();
+                    socket.read_to_end(&mut payload).await?;
+                    if index == 1 {
+                        assert_eq!(payload, b"delayed-fallback-payload");
+                        socket.write_all(&payload).await?;
+                        socket.shutdown().await?;
+                    } else {
+                        assert!(
+                            payload.is_empty(),
+                            "losing address received application bytes"
+                        );
+                    }
+                    Ok::<_, anyhow::Error>(())
+                });
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let (mut socket, mut received) =
+                    finish_upstream_tunnel(connected, &upstream, "target.invalid", 443, deadline)
+                        .await?;
+                assert_eq!(socket.peer_addr()?, expected);
+                socket.write_all(b"delayed-fallback-payload").await?;
+                socket.shutdown().await?;
+                socket.read_to_end(&mut received).await?;
+                assert_eq!(received, b"\0EARLY\xffdelayed-fallback-payload");
+                while let Some(result) = peers.join_next().await {
+                    result??;
+                }
                 Ok::<_, anyhow::Error>(())
             })
             .await??;

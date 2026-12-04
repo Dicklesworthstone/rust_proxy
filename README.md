@@ -1054,6 +1054,15 @@ Each TCP connection attempt has a five-second deadline. Timeouts and socket
 errors follow the configured retry/backoff policy, within the same ten-second
 overall CONNECT establishment deadline. Retries cannot extend that total budget.
 
+When an upstream hostname resolves to multiple addresses, CONNECT forwarding
+and health checks race at most four complete address attempts. A usable fallback
+keeps the remaining overall deadline when all addresses fit in that pool; adding
+an unusable address does not impose a separate one-second response limit. When
+more addresses are queued, older fallback attempts can release slots so silent
+backends do not prevent later addresses from being tried. The original selected
+address keeps its deadline, and losing sockets close without receiving application
+traffic.
+
 Native DNS lookups for routing discovery, proxy connections, health probes,
 diagnostics, and provider feeds share a limit of 32 resolver workers. Waiting for
 a worker counts against the caller's deadline. If an operating-system lookup

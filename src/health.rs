@@ -3308,6 +3308,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_get_slow_fallback_body_keeps_its_deadline_when_the_pool_fits() -> Result<()> {
+        let (listeners, addresses) = health_address_pool(3).await?;
+        let upstream = health_address_upstream(addresses[0].port());
+        let url = url::Url::parse("http://origin.invalid/health?pool=1")?;
+        let mut servers = tokio::task::JoinSet::new();
+        for (index, listener) in listeners.into_iter().enumerate() {
+            servers.spawn(async move {
+                let (mut socket, _) = listener.accept().await?;
+                read_absolute_health_get(&mut socket).await?;
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nre")
+                    .await?;
+                if index == 1 {
+                    // This complete GET fits the caller's three-second budget,
+                    // including address staggering. The final unusable address
+                    // must not force it to finish within a single second.
+                    tokio::time::sleep(Duration::from_millis(1250)).await;
+                    socket.write_all(b"ady").await?;
+                }
+                let mut extra = Vec::new();
+                match socket.read_to_end(&mut extra).await {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                    Err(error) => return Err(error.into()),
+                }
+                assert!(
+                    extra.is_empty(),
+                    "health attempt sent unexpected extra bytes"
+                );
+                Ok::<_, anyhow::Error>(())
+            });
+        }
+        timeout(Duration::from_secs(4), async {
+            health_get_on_addresses(
+                addresses,
+                &upstream,
+                &url,
+                Instant::now() + Duration::from_secs(3),
+            )
+            .await?;
+            while let Some(result) = servers.join_next().await {
+                result??;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn http_get_proxy_auth_rejection_is_terminal_and_redacted() -> Result<()> {
         let (listeners, addresses) = health_address_pool(2).await?;
         let upstream = health_address_upstream(addresses[0].port());
