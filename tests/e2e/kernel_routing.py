@@ -949,6 +949,23 @@ def qualify_daemon(binary, env, log, resources, baseline, stop_signal,
                                               str(Path(env["RUST_PROXY_STATE_DIR"]) / "runtime.json")))
                     require(observed["identity"]["pid"] == daemon.pid,
                             "operator cannot read its own private state after service publication")
+                    operator_prefix = service_credentials((), uid=OPERATOR_UID)
+                    status = json.loads(run(*operator_prefix, binary, "status", "--json", env=env))
+                    require(status["daemon"]["status"] == "permission_limited"
+                            and status["daemon"]["snapshot"]["identity"]["pid"] == daemon.pid
+                            and status["daemon"]["age_ms"] <= 5000,
+                            "ordinary operator lost the fresh published observation")
+                    require(status["daemon_running"] is False
+                            and status["applied_proxy"] is None
+                            and status["effective_proxy"] is None
+                            and status["proxy_health_source"] == "persisted_history",
+                            "permission-limited observation was promoted to verified live state")
+                    reload = subprocess.run([*operator_prefix, binary, "reload"],
+                                            env=env, text=True, stdout=subprocess.PIPE,
+                                            stderr=subprocess.PIPE, timeout=10)
+                    require(reload.returncode > 0 and
+                            json.loads(reload.stdout)["signal_sent"] is False,
+                            "unverified listener observation authorized a reload")
                 if resources == RESTART:
                     old_chain, old_set, _ = FIRST
                     require(old_chain not in rules.split()

@@ -721,13 +721,11 @@ fn observe_runtime_at(config_path: &Path, runtime_path: &Path) -> RuntimeObserva
             "stale"
         } else if !snapshot.ready {
             "stopped"
-        } else if process_owns_listener(
-            snapshot.identity.pid,
-            snapshot.applied.config.settings.listen_port,
-        )? {
-            "ready"
         } else {
-            "listener_missing"
+            listener_observation_status(process_owns_listener(
+                snapshot.identity.pid,
+                snapshot.applied.config.settings.listen_port,
+            ))?
         };
         Ok(RuntimeObservation {
             status: status.into(),
@@ -740,6 +738,25 @@ fn observe_runtime_at(config_path: &Path, runtime_path: &Path) -> RuntimeObserva
         age_ms: None,
         snapshot: None,
     })
+}
+
+fn listener_observation_status(listener: Result<bool>) -> Result<&'static str> {
+    match listener {
+        Ok(true) => Ok("ready"),
+        Ok(false) => Ok("listener_missing"),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied) =>
+        {
+            // Config identity, process birth and freshness already matched.
+            // Another UID's descriptor inventory may be private even when its
+            // published state is readable. Retain that report for display,
+            // while ready() remains false for every operational consumer.
+            Ok("permission_limited")
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn process_owns_listener(pid: u32, port: u16) -> Result<bool> {
@@ -2126,6 +2143,222 @@ mod tests {
             observe_runtime_at(&config, &malformed).status,
             "unavailable"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn listener_observation_only_retains_permission_denials() -> Result<()> {
+        assert_eq!(listener_observation_status(Ok(true))?, "ready");
+        assert_eq!(listener_observation_status(Ok(false))?, "listener_missing");
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            listener_observation_status(
+                Err(anyhow::Error::new(denied).context("descriptor scan"))
+            )?,
+            "permission_limited"
+        );
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::InvalidData,
+            std::io::ErrorKind::Other,
+        ] {
+            let error =
+                listener_observation_status(Err(std::io::Error::from(kind).into())).unwrap_err();
+            assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), kind);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn restricted_listener_child(work: &Path) -> Result<()> {
+        use std::io::Read;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let identity = ProcessIdentity::current()?;
+        crate::util::atomic_write_resolved(
+            &work.join("child.json"),
+            &serde_json::to_vec(&(identity, listener.local_addr()?.port()))?,
+        )?;
+        let mut command = [0];
+        std::io::stdin().read_exact(&mut command)?;
+        anyhow::ensure!(command == *b"r", "Unexpected listener fixture command");
+        // SAFETY: only this separately spawned test process changes its own
+        // dumpability. The parent test runner and host credentials are intact.
+        if unsafe {
+            libc::prctl(
+                libc::PR_SET_DUMPABLE,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error()).context("Could not restrict child /proc");
+        }
+        fs::write(work.join("restricted"), b"ready")?;
+        // The pipe keeps the real listener alive until the parent releases it.
+        let _ = std::io::stdin().read(&mut command)?;
+        drop(listener);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn live_observer_retains_permission_limited_publication_without_trusting_it() -> Result<()>
+    {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Child, Command, Stdio};
+
+        const CHILD_WORK: &str = "RUST_PROXY_RESTRICTED_LISTENER_CHILD";
+        if let Some(work) = std::env::var_os(CHILD_WORK) {
+            return restricted_listener_child(Path::new(&work));
+        }
+
+        struct ListenerChild(Child);
+        impl Drop for ListenerChild {
+            fn drop(&mut self) {
+                drop(self.0.stdin.take());
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let work = tempfile::tempdir()?;
+        let config = work.path().join("config.toml");
+        let path = work.path().join("runtime.json");
+        let mut child = ListenerChild(
+            Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "state::tests::live_observer_retains_permission_limited_publication_without_trusting_it",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_WORK, work.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()?,
+        );
+        let (identity, port): (ProcessIdentity, u16) =
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    anyhow::ensure!(
+                        child.0.try_wait()?.is_none(),
+                        "Listener child exited before publishing its identity"
+                    );
+                    match fs::read(work.path().join("child.json")) {
+                        Ok(bytes) => return serde_json::from_slice(&bytes).map_err(Into::into),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await??;
+        let mut snapshot =
+            snapshot_with_inventory(live_fixture(&config, port).await?, &["192.0.2.7"]);
+        snapshot.identity = identity;
+        publish_runtime_snapshot(&path, &snapshot)?;
+        let initial = observe_runtime_at(&config, &path);
+        assert!(
+            initial.ready(),
+            "same-user listener must initially be verified"
+        );
+        assert_eq!(
+            observe_routing_inventory_at(&initial, &routing_inventory_path(&path)).status,
+            "available"
+        );
+
+        child
+            .0
+            .stdin
+            .as_mut()
+            .context("Listener child has no control pipe")?
+            .write_all(b"r")?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !work.path().join("restricted").is_file() {
+                anyhow::ensure!(
+                    child.0.try_wait()?.is_none(),
+                    "Listener child exited before restricting its descriptor inventory"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        let denied = process_owns_listener(snapshot.identity.pid, port)
+            .expect_err("the rootless observer must be denied access to the nondumpable child");
+        assert_eq!(
+            denied.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        snapshot.sequence += 1;
+        snapshot.captured_boot_nanos = boot_time_nanos()?;
+        publish_runtime_snapshot(&path, &snapshot)?;
+        let observed = observe_runtime_at(&config, &path);
+        assert_eq!(observed.status, "permission_limited");
+        assert!(!observed.ready());
+        assert!(observed.age_ms.is_some_and(|age| age <= 5_000));
+        let reported = observed
+            .snapshot
+            .as_ref()
+            .context("published report was discarded")?;
+        assert_eq!(reported.identity, snapshot.identity);
+        assert_eq!(reported.sequence, snapshot.sequence);
+        assert_eq!(
+            reported.runtime.effective_proxy.as_deref(),
+            Some("live-observer")
+        );
+        let inventory = observe_routing_inventory_at(&observed, &routing_inventory_path(&path));
+        assert_eq!(inventory.status, "runtime_unavailable");
+        assert!(inventory.snapshot.is_none());
+
+        let mut stopped = snapshot.clone();
+        stopped.ready = false;
+        let mut stale = snapshot.clone();
+        stale.captured_boot_nanos = boot_time_nanos()?
+            .checked_sub(6_000_000_000)
+            .unwrap_or(u64::MAX);
+        let mut foreign = snapshot.clone();
+        foreign.config_path = work.path().join("different.toml");
+        let mut dead = snapshot.clone();
+        dead.identity.start_ticks += 1;
+        for (changed, expected, retained) in [
+            (stopped, "stopped", true),
+            (stale, "stale", true),
+            (foreign, "foreign", false),
+            (dead, "dead", true),
+        ] {
+            let rejected_path = work.path().join(format!("{expected}.json"));
+            publish_runtime_snapshot(&rejected_path, &changed)?;
+            let rejected = observe_runtime_at(&config, &rejected_path);
+            assert_eq!(rejected.status, expected);
+            assert!(!rejected.ready());
+            assert_eq!(rejected.snapshot.is_some(), retained);
+        }
+
+        // Permission denial while reading the snapshot is still unavailable:
+        // only a denied listener check may retain already validated contents.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
+        let unreadable = observe_runtime_at(&config, &path);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        assert_eq!(unreadable.status, "unavailable");
+        assert!(unreadable.snapshot.is_none());
+
+        drop(child.0.stdin.take());
+        let exited = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(status) = child.0.try_wait()? {
+                    return Ok::<_, anyhow::Error>(status);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await??;
+        assert!(exited.success(), "listener fixture failed: {exited}");
         Ok(())
     }
 

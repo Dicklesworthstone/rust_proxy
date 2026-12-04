@@ -503,6 +503,16 @@ snapshot age and ownership of the applied listener before reporting readiness.
 Observations older than five seconds are stale; absent, dead, foreign and
 unavailable observations remain explicit.
 
+When an account can read the publication but cannot inspect the daemon's
+`/proc` socket descriptors, status reports `daemon.status = "permission_limited"`.
+It retains the fresh, configuration-bound `daemon.snapshot` and its `age_ms`
+for inspection, and human output labels this as published state with unverified
+listener ownership. `daemon_running` remains false because readiness could not
+be verified; the published snapshot does not authorize reload or establish
+applied routing, proxy selection or health. Those operations still require a
+verified ready observation. Stale, dead, stopped and foreign observations keep
+their existing classifications.
+
 ```bash
 rust_proxy status
 rust_proxy status --json

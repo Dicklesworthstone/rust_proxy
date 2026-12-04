@@ -1109,7 +1109,7 @@ fn status_cmd(output: &OutputDispatcher) -> Result<()> {
                 "Configured file unavailable: {}",
                 configured_error.as_deref().unwrap_or("not initialized")
             );
-            println!("Daemon: {}", observed.status);
+            print_daemon_observation(&observed);
             println!(
                 "Rules active: {}",
                 match rules_active {
@@ -1217,7 +1217,7 @@ fn status_cmd(output: &OutputDispatcher) -> Result<()> {
             "unavailable"
         }
     );
-    println!("Daemon: {}", observed.status);
+    print_daemon_observation(&observed);
     if let Some(snapshot) = live {
         println!(
             "Effective proxy: {}",
@@ -1452,6 +1452,35 @@ async fn activate_cmd(
     }
 
     Ok(())
+}
+
+fn print_daemon_observation(observed: &state::RuntimeObservation) {
+    println!("Daemon: {}", observed.status);
+    if observed.status != "permission_limited" {
+        return;
+    }
+    let Some(snapshot) = &observed.snapshot else {
+        return;
+    };
+    println!("Published daemon state (listener ownership could not be verified):");
+    println!("  Process: {}", snapshot.identity.pid);
+    if let Some(age) = observed.age_ms {
+        println!("  Snapshot age: {age}ms");
+    }
+    println!(
+        "  Reported effective proxy: {}",
+        snapshot.runtime.effective_proxy.as_deref().unwrap_or("-")
+    );
+    println!(
+        "  Configuration generation: {}",
+        snapshot.applied.config_generation
+    );
+    println!(
+        "  Routing generation: {}",
+        snapshot.applied.routing_generation
+    );
+    println!("  Last reload: {}", snapshot.applied.last_reload_result);
+    println!("  This account cannot inspect the daemon's /proc socket ownership.");
 }
 
 fn deactivate_cmd(keep_rules: bool, dry_run: bool, output: &OutputDispatcher) -> Result<()> {
