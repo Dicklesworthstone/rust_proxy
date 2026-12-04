@@ -4819,6 +4819,69 @@ struct RoutingOwnerContext {
     runtime: RuntimeState,
     self_exempt: Option<iptables::SelfExemption>,
     test_mode: bool,
+    config_reader: DaemonConfigReader,
+}
+
+/// A regular configuration file can stall inside native filesystem I/O even
+/// after a nonblocking open. Keep that work off the runtime and retain its
+/// admission permit until the worker actually exits: retries must not create
+/// an unbounded collection of readers when the filesystem stays unavailable.
+#[derive(Clone)]
+struct DaemonConfigReader {
+    capacity: Arc<tokio::sync::Semaphore>,
+}
+
+impl DaemonConfigReader {
+    fn new() -> Self {
+        Self {
+            capacity: Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
+
+    async fn read<T: Send + 'static>(
+        &self,
+        operation: &'static str,
+        read: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let permit = self
+                .capacity
+                .clone()
+                .acquire_owned()
+                .await
+                .context("Configuration reader admission closed")?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                read()
+            })
+            .await
+            .context("Configuration reader worker failed")?
+        })
+        .await
+        .with_context(|| format!("{operation} exceeded its ten-second configuration I/O budget"))?
+    }
+
+    async fn prepare_reload(
+        &self,
+        old: Arc<AppConfig>,
+        path: PathBuf,
+    ) -> Option<(AppConfig, Vec<String>)> {
+        match self
+            .read("Config reload", move || {
+                Ok(prepare_config_reload(&old, &path))
+            })
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                tracing::warn!(
+                    error = %format_args!("{error:#}"),
+                    "Config reload could not finish reading; keeping last-known-good configuration"
+                );
+                None
+            }
+        }
+    }
 }
 
 fn changed_observation_ids(old: &AppConfig, new: &AppConfig) -> Vec<String> {
@@ -4896,7 +4959,11 @@ async fn routing_owner_loop(
             }
         };
         let cfg = if reload {
-            let Some((requested, _)) = prepare_config_reload(&old, &path) else {
+            let Some((requested, _)) = context
+                .config_reader
+                .prepare_reload(old.clone(), path.clone())
+                .await
+            else {
                 metrics::record_config_reload(false);
                 context.runtime.record_reload_rejected().await;
                 continue;
@@ -4942,7 +5009,13 @@ async fn routing_owner_loop(
                 continue;
             }
         };
-        let latest = prepare_config_reload(&old, mutation.path());
+        // The caller retains the mutation lock until this read is accepted or
+        // rejected. A timed-out worker only owns its captured inputs and can
+        // never publish a late result or retain the transaction lock.
+        let latest = context
+            .config_reader
+            .prepare_reload(old.clone(), mutation.path().to_path_buf())
+            .await;
         if latest
             .as_ref()
             .is_some_and(|(latest, _)| !latest.settings.routing_enabled)
@@ -5086,6 +5159,48 @@ async fn routing_owner_loop(
     }
 }
 
+async fn capture_live_runtime(
+    runtime: &RuntimeState,
+    state: &StateStore,
+    balancer: &load_balancer::LoadBalancer,
+    identity: &state::ProcessIdentity,
+    config_path: &std::path::Path,
+    test_mode: bool,
+    identity_reader: &DaemonConfigReader,
+) -> Result<state::LiveRuntimeSnapshot> {
+    // Resolve aliases before taking the generation gate. Filesystem metadata
+    // can stall just like file contents, and must not freeze routing admission
+    // or prevent the observation task from being cancelled during shutdown.
+    let expected_generation = runtime.configuration_generation().await?;
+    let requested = config_path.to_path_buf();
+    let config_identity = identity_reader
+        .read("Runtime configuration identity", move || {
+            state::configuration_identity(&requested)
+        })
+        .await?;
+    let generation = runtime.configuration_gate().read_owned().await;
+    // A reload can finish while the native resolver is running. Never pair
+    // its old alias identity with a newly applied configuration; the next
+    // heartbeat can resolve and capture that generation together.
+    anyhow::ensure!(
+        runtime.configuration_generation().await? == expected_generation,
+        "Configuration changed while resolving runtime identity; retry observation"
+    );
+    let snapshot = runtime
+        .capture_live_snapshot(
+            identity.clone(),
+            // Follow the configured alias just as status/reload readers do.
+            // Freezing its startup target makes a live retarget look foreign.
+            config_identity,
+            state,
+            balancer.get_stats(),
+            test_mode,
+        )
+        .await?;
+    drop(generation);
+    Ok(snapshot)
+}
+
 async fn publish_live_runtime(
     runtime: &RuntimeState,
     state: &StateStore,
@@ -5093,20 +5208,18 @@ async fn publish_live_runtime(
     identity: &state::ProcessIdentity,
     config_path: &std::path::Path,
     test_mode: bool,
+    identity_reader: &DaemonConfigReader,
 ) -> Result<()> {
-    let generation = runtime.configuration_gate().read_owned().await;
-    let snapshot = runtime
-        .capture_live_snapshot(
-            identity.clone(),
-            // Follow the configured alias just as status/reload readers do.
-            // Freezing its startup target makes a live retarget look foreign.
-            util::publication_path(config_path)?,
-            state,
-            balancer.get_stats(),
-            test_mode,
-        )
-        .await?;
-    drop(generation);
+    let snapshot = capture_live_runtime(
+        runtime,
+        state,
+        balancer,
+        identity,
+        config_path,
+        test_mode,
+        identity_reader,
+    )
+    .await?;
     let path = state::runtime_snapshot_path()?;
     tokio::task::spawn_blocking(move || state::publish_runtime_snapshot(&path, &snapshot))
         .await??;
@@ -5210,19 +5323,14 @@ fn startup_publication_lock(
 struct DaemonStartup {
     config: AppConfig,
     config_watcher: watcher::ConfigWatcher,
-    readiness_socket: Option<std::os::unix::net::UnixDatagram>,
 }
 
 /// A crashed predecessor's routing must be recovered before the next run can
 /// fail on a missing config directory, invalid edit, or broken notify socket.
 /// Its private receipt names the actual resources independently of the newly
 /// requested configuration. Legacy recovery still needs a valid configuration.
-fn prepare_daemon_startup(
-    resources: &DaemonResources,
-    config_path: &std::path::Path,
-    readiness_address: Option<&std::ffi::OsStr>,
-) -> Result<DaemonStartup> {
-    let recovered_receipt = if let Some(ownership) = resources.ownership.as_ref() {
+fn recover_startup_receipt(resources: &DaemonResources) -> Result<bool> {
+    if let Some(ownership) = resources.ownership.as_ref() {
         if state::FirewallReceipt::load(&resources.receipt_path)?.is_some() {
             cleanup_stale_locked(
                 None,
@@ -5231,13 +5339,15 @@ fn prepare_daemon_startup(
                 ownership,
                 None,
             )?;
-            true
-        } else {
-            false
+            return Ok(true);
         }
-    } else {
-        false
-    };
+    }
+    Ok(false)
+}
+
+/// This preparation is read-only apart from native watcher subscriptions. It
+/// can outlive a cancelled await without acquiring or changing firewall state.
+fn read_daemon_startup(config_path: &std::path::Path) -> Result<DaemonStartup> {
     // Subscribe before reading the startup snapshot. Otherwise an edit made
     // during startup can be lost before the watcher task begins polling.
     let config_watcher = watcher::ConfigWatcher::new(config_path).with_context(|| {
@@ -5254,10 +5364,22 @@ fn prepare_daemon_startup(
             report.error_count()
         );
     }
+    Ok(DaemonStartup {
+        config,
+        config_watcher,
+    })
+}
+
+fn finish_daemon_startup(
+    resources: &DaemonResources,
+    config: &AppConfig,
+    recovered_receipt: bool,
+    readiness_address: Option<&std::ffi::OsStr>,
+) -> Result<Option<std::os::unix::net::UnixDatagram>> {
     if !recovered_receipt {
         if let Some(ownership) = resources.ownership.as_ref() {
             cleanup_stale_locked(
-                Some(&config),
+                Some(config),
                 &resources.pid_path,
                 &resources.receipt_path,
                 ownership,
@@ -5268,13 +5390,22 @@ fn prepare_daemon_startup(
     if !config.settings.routing_enabled {
         bail!("Routing is disabled; run `rust_proxy activate <id>` before starting the daemon");
     }
-    let readiness_socket = util::service_readiness_socket(readiness_address)
-        .context("Could not connect to the systemd readiness socket")?;
-    Ok(DaemonStartup {
-        config,
-        config_watcher,
-        readiness_socket,
-    })
+    util::service_readiness_socket(readiness_address)
+        .context("Could not connect to the systemd readiness socket")
+}
+
+/// Synchronous composition for the command-capture recovery tests. Production
+/// awaits only the read-only middle stage, with stop signals and a deadline.
+#[cfg(test)]
+fn prepare_daemon_startup(
+    resources: &DaemonResources,
+    config_path: &std::path::Path,
+    readiness_address: Option<&std::ffi::OsStr>,
+) -> Result<DaemonStartup> {
+    let recovered = recover_startup_receipt(resources)?;
+    let startup = read_daemon_startup(config_path)?;
+    finish_daemon_startup(resources, &startup.config, recovered, readiness_address)?;
+    Ok(startup)
 }
 
 async fn run_daemon() -> Result<()> {
@@ -5306,13 +5437,25 @@ async fn run_daemon() -> Result<()> {
         pid_written: false,
     };
     let watch_config_path = config::config_path()?;
+    // Recovery retains the exclusive owner and the firewall command budget.
+    // Only the subsequent read-only work is permitted to outlive cancellation.
+    let recovered_receipt = recover_startup_receipt(&resources)?;
+    let config_reader = DaemonConfigReader::new();
+    let startup_path = watch_config_path.clone();
     let DaemonStartup {
         config,
         mut config_watcher,
-        readiness_socket,
-    } = prepare_daemon_startup(
+    } = tokio::select! {
+        result = config_reader.read("Initial config preparation", move || {
+            read_daemon_startup(&startup_path)
+        }) => result?,
+        _ = sigint.recv() => return Ok(()),
+        _ = sigterm.recv() => return Ok(()),
+    };
+    let readiness_socket = finish_daemon_startup(
         &resources,
-        &watch_config_path,
+        &config,
+        recovered_receipt,
         std::env::var_os("NOTIFY_SOCKET").as_deref(),
     )?;
 
@@ -5470,11 +5613,11 @@ async fn run_daemon() -> Result<()> {
         .with_context(|| format!("Failed to bind to {listen_addr}"))?;
     let admission_path = watch_config_path.clone();
     let admission_config = config.clone();
-    let admission = tokio::task::spawn_blocking(move || {
+    let admission = config_reader.read("Startup configuration admission", move || {
         startup_publication_lock(&admission_config, &admission_path)
     });
     let publication = tokio::select! {
-        result = admission => result??,
+        result = admission => result?,
         _ = sigint.recv() => return Ok(()),
         _ = sigterm.recv() => return Ok(()),
     };
@@ -5526,6 +5669,9 @@ async fn run_daemon() -> Result<()> {
     // observes the published receipt and can remove this generation normally.
     drop(publication);
     let identity = state::ProcessIdentity::current()?;
+    // Identity lookups stay independent of configuration-content reads so a
+    // rejected reload does not suppress observations of the applied generation.
+    let identity_reader = DaemonConfigReader::new();
     runtime_state.set_ready(true).await;
     if let Some(socket) = readiness_socket {
         // The listener and optional metrics endpoint are bound, routing is
@@ -5538,6 +5684,7 @@ async fn run_daemon() -> Result<()> {
             &identity,
             &watch_config_path,
             test_mode,
+            &identity_reader,
         );
         // Never report READY while the required observation is unpublished,
         // and never let its native writer postpone stop signals or rollback.
@@ -5568,6 +5715,7 @@ async fn run_daemon() -> Result<()> {
             runtime: runtime_state.clone(),
             self_exempt: routing_self_exempt,
             test_mode,
+            config_reader,
         },
     ));
 
@@ -5662,10 +5810,20 @@ async fn run_daemon() -> Result<()> {
     // as SIGHUP. Poll cadence bounds worst-case reload latency; debounce is
     // handled inside ConfigWatcher::poll.
     let watcher_requests = reload_requests.clone();
-    let watcher_task = tokio::spawn(async move {
+    let mut watcher_task: tokio::task::JoinHandle<Result<()>> = tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            if config_watcher.poll() {
+            // Metadata and symlink resolution can also block on a filesystem.
+            // Move the watcher into one owned poll at a time; cancellation
+            // detaches only read-only work, never the routing owner or a lock.
+            let (next, changed) = tokio::task::spawn_blocking(move || {
+                let changed = config_watcher.poll();
+                (config_watcher, changed)
+            })
+            .await
+            .context("Configuration watcher worker failed")?;
+            config_watcher = next;
+            if changed {
                 let _ = watcher_requests.try_send(());
             }
         }
@@ -5676,6 +5834,7 @@ async fn run_daemon() -> Result<()> {
     let observed_balancer = load_balancer.clone();
     let observed_identity = identity.clone();
     let observed_path = observation_config_path.clone();
+    let observed_identity_reader = identity_reader.clone();
     let observation_task = tokio::spawn(async move {
         loop {
             if let Err(error) = publish_live_runtime(
@@ -5685,6 +5844,7 @@ async fn run_daemon() -> Result<()> {
                 &observed_identity,
                 &observed_path,
                 test_mode,
+                &observed_identity_reader,
             )
             .await
             {
@@ -5698,6 +5858,7 @@ async fn run_daemon() -> Result<()> {
     let mut health_finished = false;
     let mut metrics_finished = false;
     let mut routing_finished = false;
+    let mut watcher_finished = false;
     let outcome = loop {
         tokio::select! {
             _ = sigint.recv() => {
@@ -5719,6 +5880,10 @@ async fn run_daemon() -> Result<()> {
                     Ok(Err(error)) => Err(error.context("Routing owner failed")),
                     Err(error) => Err(anyhow::anyhow!("Routing owner task failed: {error}")),
                 };
+            }
+            result = &mut watcher_task => {
+                watcher_finished = true;
+                break Err(anyhow::anyhow!("Configuration watcher stopped unexpectedly: {result:?}"));
             }
             result = &mut proxy_task => {
                 proxy_finished = true;
@@ -5752,8 +5917,10 @@ async fn run_daemon() -> Result<()> {
     observation_task.abort();
     let _ = observation_task.await;
     runtime_state.set_ready(false).await;
-    watcher_task.abort();
-    let _ = watcher_task.await;
+    if !watcher_finished {
+        watcher_task.abort();
+        let _ = watcher_task.await;
+    }
     if !routing_finished {
         routing_task.abort();
         let _ = routing_task.await;
@@ -5818,6 +5985,7 @@ async fn run_daemon() -> Result<()> {
         &identity,
         &observation_config_path,
         test_mode,
+        &identity_reader,
     );
     match tokio::time::timeout(Duration::from_secs(1), stopped_publication).await {
         Ok(Ok(())) => {}
@@ -8865,7 +9033,7 @@ mod tests {
         let snapshot = runtime
             .capture_live_snapshot(
                 fixture.receipt.identity.clone(),
-                target,
+                state::configuration_identity(&target)?,
                 &StateStore::new_for_testing(),
                 LoadBalancer::new().get_stats(),
                 false,
@@ -9159,6 +9327,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runtime_publication_rejects_identity_prepared_across_config_generation() -> Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("config.toml");
+        let mut config = AppConfig::default();
+        std::fs::write(&path, toml::to_string(&config)?)?;
+        let runtime = RuntimeState::new(None);
+        runtime
+            .record_applied_config(&config, Vec::new(), Vec::new(), 0, false, None)
+            .await;
+        let state = StateStore::new_for_testing();
+        let balancer = LoadBalancer::new();
+        let identity = state::ProcessIdentity::current()?;
+        let identity_reader = DaemonConfigReader::new();
+        // Stop the actual publisher at reader admission, after it captured
+        // its starting generation. No native timing or test-only path is used.
+        let permit = identity_reader.capacity.acquire().await?;
+        let publication = capture_live_runtime(
+            &runtime,
+            &state,
+            &balancer,
+            &identity,
+            &path,
+            true,
+            &identity_reader,
+        );
+        tokio::pin!(publication);
+        assert!(futures::poll!(&mut publication).is_pending());
+
+        let generation = runtime.configuration_gate().write_owned().await;
+        config.settings.dns_refresh_secs += 1;
+        runtime
+            .record_applied_config(&config, Vec::new(), Vec::new(), 0, true, None)
+            .await;
+        drop(generation);
+        drop(permit);
+        let error = tokio::time::timeout(Duration::from_secs(5), &mut publication)
+            .await
+            .context("configuration identity did not finish after admission was released")?
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Configuration changed while resolving runtime identity"),
+            "{error:#}"
+        );
+        let snapshot = runtime
+            .capture_live_snapshot(
+                identity.clone(),
+                state::configuration_identity(&path)?,
+                &state,
+                balancer.get_stats(),
+                true,
+            )
+            .await?;
+        assert_eq!(
+            snapshot.sequence, 1,
+            "rejected identity captured a stale heartbeat"
+        );
+        assert_eq!(snapshot.applied.config_generation, 2);
+        assert_eq!(
+            snapshot.applied.config.settings.dns_refresh_secs,
+            config.settings.dns_refresh_secs
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_config_read_keeps_one_worker_and_releases_late_admission_lock() -> Result<()>
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("config.toml");
+        let reader = DaemonConfigReader::new();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (started, started_rx) = tokio::sync::oneshot::channel();
+        // Dropping this sender on any early error also releases the worker;
+        // the unit test never leaves an intentionally permanent native stall.
+        let (release, released) = std::sync::mpsc::channel();
+        let worker_reader = reader.clone();
+        let worker_path = path.clone();
+        let worker_entered = entered.clone();
+        let first = tokio::spawn(async move {
+            worker_reader
+                .read("test admission", move || {
+                    worker_entered.fetch_add(1, Ordering::SeqCst);
+                    let transaction = util::PersistenceLock::acquire(&worker_path)?;
+                    let _ = started.send(());
+                    released
+                        .recv()
+                        .context("test admission released by cancellation")?;
+                    Ok(transaction)
+                })
+                .await
+        });
+        started_rx.await?;
+        first.abort();
+        match first.await {
+            Err(error) => assert!(error.is_cancelled()),
+            Ok(_) => bail!("cancelled admission returned before its native worker was released"),
+        }
+
+        // Each caller reaches the actual admission await, then is cancelled.
+        // The still-running first worker must retain the only permit.
+        for _ in 0..16 {
+            let attempted = entered.clone();
+            let retry = reader.read("test retry", move || {
+                attempted.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+            tokio::pin!(retry);
+            assert!(futures::poll!(&mut retry).is_pending());
+            assert_eq!(entered.load(Ordering::SeqCst), 1);
+        }
+
+        release.send(())?;
+        assert_eq!(reader.read("test recovered read", || Ok(41)).await?, 41);
+        assert_eq!(entered.load(Ordering::SeqCst), 1);
+        // The abandoned startup-admission result owns a real directory lock.
+        // Once its worker returns, dropping that result must release the lock.
+        let recovered = util::PersistenceLock::acquire(&path)?;
+        assert_eq!(recovered.path(), path);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn newer_routing_intent_wins_over_uncommitted_deactivation() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
@@ -9174,6 +9469,7 @@ mod tests {
         enabled.settings.health_check_enabled = false;
         let (config_tx, mut applied) = tokio::sync::watch::channel(Arc::new(enabled.clone()));
         let runtime = RuntimeState::new(enabled.active_proxy.clone());
+        let config_reader = DaemonConfigReader::new();
         let (requests, reloads) = tokio::sync::mpsc::channel(1);
         let mutation = util::PersistenceLock::acquire(&path)?;
         let mut disabled = enabled.clone();
@@ -9191,13 +9487,19 @@ mod tests {
                 runtime,
                 self_exempt: None,
                 test_mode: true,
+                config_reader: config_reader.clone(),
             },
         );
         tokio::pin!(owner);
 
-        // The queued reload is ready on this poll. It reads the disabled
-        // stage and must wait for our lock instead of exiting immediately.
+        // The first poll admits the native reader. Its permit is released
+        // only after the disabled stage has been read completely; wait for
+        // that boundary before publishing the superseding enabled config.
         assert!(futures::poll!(&mut owner).is_pending());
+        tokio::select! {
+            exit = &mut owner => bail!("routing owner exited before staged read: {exit:?}"),
+            permit = config_reader.capacity.acquire() => { drop(permit?); }
+        }
         enabled.settings.dns_refresh_secs = 913;
         std::fs::write(&path, toml::to_string(&enabled)?)?;
         // Hold the writer across a complete two-second acquisition attempt.

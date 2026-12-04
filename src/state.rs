@@ -583,6 +583,17 @@ pub fn observe_runtime(config_path: &Path) -> RuntimeObservation {
     }
 }
 
+/// A configuration path whose filesystem identity has already been resolved.
+/// Snapshot capture accepts only this prepared value so it never performs
+/// native configuration I/O while holding the routing generation gate.
+pub(crate) struct ConfigurationIdentity(PathBuf);
+
+/// Resolve identity before entering an async snapshot's generation gate.
+/// Daemon callers run this native filesystem work through their bounded reader.
+pub(crate) fn configuration_identity(path: &Path) -> Result<ConfigurationIdentity> {
+    configuration_identity_path(path).map(ConfigurationIdentity)
+}
+
 /// Configuration identity follows the file that the daemon actually reads,
 /// regardless of relative paths, directory aliases or a final-file symlink.
 /// Persistence publication deliberately retains different path semantics.
@@ -1226,6 +1237,16 @@ impl RuntimeState {
         self.configuration_gate.clone()
     }
 
+    pub(crate) async fn configuration_generation(&self) -> Result<u64> {
+        self.inner
+            .read()
+            .await
+            .applied
+            .as_ref()
+            .map(|applied| applied.config_generation)
+            .context("Runtime configuration not initialized")
+    }
+
     pub async fn record_applied_config(
         &self,
         config: &crate::config::AppConfig,
@@ -1299,15 +1320,15 @@ impl RuntimeState {
             .unwrap_or_default()
     }
 
-    pub async fn capture_live_snapshot(
+    pub(crate) async fn capture_live_snapshot(
         &self,
         identity: ProcessIdentity,
-        config_path: PathBuf,
+        config_path: ConfigurationIdentity,
         state: &StateStore,
         selections: crate::load_balancer::SelectionStats,
         test_mode: bool,
     ) -> Result<LiveRuntimeSnapshot> {
-        let config_path = configuration_identity_path(&config_path)?;
+        let ConfigurationIdentity(config_path) = config_path;
         let observations = state.live.read().await.clone();
         let mut inner = self.inner.write().await;
         let applied = inner
@@ -2055,7 +2076,7 @@ mod tests {
         runtime
             .capture_live_snapshot(
                 ProcessIdentity::current()?,
-                crate::util::publication_path(config_path)?,
+                configuration_identity(config_path)?,
                 &StateStore::new_for_testing(),
                 crate::load_balancer::LoadBalancer::new().get_stats(),
                 true,
@@ -2168,7 +2189,7 @@ mod tests {
         let snapshot = runtime
             .capture_live_snapshot(
                 ProcessIdentity::current()?,
-                PathBuf::from("/tmp/public-observer-config"),
+                configuration_identity(Path::new("/tmp/public-observer-config"))?,
                 &state,
                 crate::load_balancer::LoadBalancer::new().get_stats(),
                 true,
@@ -2210,7 +2231,7 @@ mod tests {
         let next = runtime
             .capture_live_snapshot(
                 ProcessIdentity::current()?,
-                PathBuf::from("/tmp/public-observer-config"),
+                configuration_identity(Path::new("/tmp/public-observer-config"))?,
                 &StateStore::new_for_testing(),
                 crate::load_balancer::LoadBalancer::new().get_stats(),
                 true,
@@ -2439,7 +2460,7 @@ mod tests {
         let mut snapshot = runtime
             .capture_live_snapshot(
                 ProcessIdentity::current()?,
-                work.join("config.toml"),
+                configuration_identity(&work.join("config.toml"))?,
                 &source,
                 crate::load_balancer::LoadBalancer::new().get_stats(),
                 true,
@@ -2586,7 +2607,7 @@ mod tests {
         let snapshot = runtime
             .capture_live_snapshot(
                 ProcessIdentity::current()?,
-                PathBuf::from("/tmp/live-latency-config.toml"),
+                configuration_identity(Path::new("/tmp/live-latency-config.toml"))?,
                 &state,
                 crate::load_balancer::LoadBalancer::new().get_stats(),
                 true,
@@ -2625,7 +2646,7 @@ mod tests {
         let next = runtime
             .capture_live_snapshot(
                 ProcessIdentity::current()?,
-                PathBuf::from("/tmp/live-latency-config.toml"),
+                configuration_identity(Path::new("/tmp/live-latency-config.toml"))?,
                 &state,
                 crate::load_balancer::LoadBalancer::new().get_stats(),
                 true,
@@ -2793,7 +2814,7 @@ mod tests {
         let published = runtime
             .capture_live_snapshot(
                 ProcessIdentity::current()?,
-                PathBuf::from("/deadline-test-config.toml"),
+                configuration_identity(Path::new("/deadline-test-config.toml"))?,
                 &StateStore::new_for_testing(),
                 crate::load_balancer::LoadBalancer::new().get_stats(),
                 true,
@@ -4531,7 +4552,7 @@ mod tests {
         let heartbeat = runtime
             .capture_live_snapshot(
                 ProcessIdentity::current()?,
-                PathBuf::from("/tmp/inventory-sharing-config"),
+                configuration_identity(Path::new("/tmp/inventory-sharing-config"))?,
                 &StateStore::new_for_testing(),
                 crate::load_balancer::LoadBalancer::new().get_stats(),
                 false,

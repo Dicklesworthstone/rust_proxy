@@ -138,6 +138,7 @@ const STALLED_REGULAR_READ_SHIM: &str = r#"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -157,12 +158,31 @@ ssize_t read(int fd, void *buffer, size_t count) {
     const char *target = getenv("RUST_PROXY_STALLED_READ_TARGET");
     const char *armed = getenv("RUST_PROXY_STALLED_READ_ARMED");
     const char *entered = getenv("RUST_PROXY_STALLED_READ_ENTERED");
+    const char *locked_directory = getenv("RUST_PROXY_STALLED_READ_LOCKED_DIRECTORY");
     struct stat actual;
     struct stat expected;
     if (count > 0 && target && armed && entered && access(armed, F_OK) == 0 &&
         fstat(fd, &actual) == 0 && S_ISREG(actual.st_mode) &&
         stat(target, &expected) == 0 && S_ISREG(expected.st_mode) &&
         actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino) {
+        if (locked_directory) {
+            // Select the post-staging reread by observing the real directory
+            // transaction, not by guessing how many read syscalls TOML needs.
+            int directory = open(locked_directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (directory < 0) {
+                return -1;
+            }
+            int locked = flock(directory, LOCK_EX | LOCK_NB);
+            int lock_errno = errno;
+            if (locked == 0) {
+                flock(directory, LOCK_UN);
+            }
+            close(directory);
+            if (locked == 0 || lock_errno != EWOULDBLOCK) {
+                errno = saved_errno;
+                return next_read ? next_read(fd, buffer, count) : syscall(SYS_read, fd, buffer, count);
+            }
+        }
         int marker = open(entered, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         if (marker < 0 && errno != EEXIST) {
             return -1;
@@ -239,6 +259,7 @@ struct StalledRegularRead {
     target: PathBuf,
     armed: PathBuf,
     entered: PathBuf,
+    locked_directory: Option<PathBuf>,
 }
 
 impl StalledRegularRead {
@@ -247,6 +268,7 @@ impl StalledRegularRead {
             target: target.to_path_buf(),
             armed: target.with_extension("read-stall.armed"),
             entered: target.with_extension("read-stall.entered"),
+            locked_directory: None,
         }
     }
 
@@ -260,6 +282,11 @@ impl StalledRegularRead {
             .env("RUST_PROXY_STALLED_READ_TARGET", &self.target)
             .env("RUST_PROXY_STALLED_READ_ARMED", &self.armed)
             .env("RUST_PROXY_STALLED_READ_ENTERED", &self.entered);
+        if let Some(directory) = &self.locked_directory {
+            command.env("RUST_PROXY_STALLED_READ_LOCKED_DIRECTORY", directory);
+        } else {
+            command.env_remove("RUST_PROXY_STALLED_READ_LOCKED_DIRECTORY");
+        }
         Ok(())
     }
 
@@ -710,9 +737,12 @@ async fn sigterm_bounds_final_flush_with_a_stalled_native_state_reader() -> Resu
 async fn startup_persistence_waits_are_interruptible_and_bounded() -> Result<()> {
     require_non_root();
     let mock = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
-    // Interrupt both native startup readers, and independently exercise the
-    // service publication deadline without sending a stop signal.
+    // Interrupt native configuration/state readers, and independently exercise
+    // configuration and service-publication deadlines without a stop signal.
     for (filename, signal) in [
+        ("config.toml", Some("-TERM")),
+        ("config.toml", Some("-INT")),
+        ("config.toml", None),
         ("state.json", Some("-TERM")),
         ("runtime.json", Some("-INT")),
         ("runtime.json", None),
@@ -724,13 +754,19 @@ async fn startup_persistence_waits_are_interruptible_and_bounded() -> Result<()>
         if filename != "state.json" {
             std::fs::write(state_dir.join("state.json"), b"{\"proxies\":{}}\n")?;
         }
-        let stalled_path = state_dir.join(filename);
-        let preserved: &[u8] = if filename == "state.json" {
-            b"{\"proxies\":{}}\n"
+        let stalled_path = if filename == "config.toml" {
+            home._temp.path().join(".config/rust_proxy/config.toml")
         } else {
-            b"{}\n"
+            state_dir.join(filename)
         };
-        std::fs::write(&stalled_path, preserved)?;
+        let preserved = if filename == "config.toml" {
+            std::fs::read(&stalled_path)?
+        } else if filename == "state.json" {
+            b"{\"proxies\":{}}\n".to_vec()
+        } else {
+            b"{}\n".to_vec()
+        };
+        std::fs::write(&stalled_path, &preserved)?;
         let stalled_read = StalledRegularRead::new(&stalled_path);
         stalled_read.arm()?;
         let notify_path = home._temp.path().join("startup-notify");
@@ -760,15 +796,19 @@ async fn startup_persistence_waits_are_interruptible_and_bounded() -> Result<()>
                     }
                 })
                 .await
-                .context("initial readiness publication never reached its deadline")??;
+                .context("initial persistence operation never reached its deadline")??;
                 anyhow::ensure!(
                     status.code().is_some_and(|code| code != 0),
                     "unpublished readiness must fail startup: {status}"
                 );
+                let expected = if filename == "config.toml" {
+                    "Initial config preparation exceeded its ten-second configuration I/O budget"
+                } else {
+                    "Initial service status exceeded its ten-second startup budget"
+                };
                 anyhow::ensure!(
-                    read_stderr(&stderr_path)
-                        .contains("Initial service status exceeded its ten-second startup budget"),
-                    "startup did not report its own publication deadline"
+                    read_stderr(&stderr_path).contains(expected),
+                    "startup did not report its own deadline: {expected}"
                 );
             }
 
@@ -796,6 +836,142 @@ async fn startup_persistence_waits_are_interruptible_and_bounded() -> Result<()>
             let _ = child.wait();
         }
         result.with_context(|| format!("{filename}, {signal:?}: {}", read_stderr(&stderr_path)))?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_config_reload_preserves_traffic_and_cancels_before_cleanup() -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    require_non_root();
+    // Exercise both the initial reload read and the final reread under the
+    // real publication lock. Neither native read is released by the fixture.
+    for locked_recheck in [false, true] {
+        let applied = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+        let requested = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+        let listen_port = free_listen_port();
+        let home = write_test_config(applied.port, listen_port)?;
+        let config_path = home._temp.path().join(".config/rust_proxy/config.toml");
+        let config_directory = config_path.parent().context("configuration parent")?;
+        let original = std::fs::read_to_string(&config_path)?;
+        let next = original.replace(
+            &format!("http://127.0.0.1:{}", applied.port),
+            &format!("http://127.0.0.1:{}", requested.port),
+        );
+        anyhow::ensure!(
+            next != original,
+            "fixture did not change the requested upstream"
+        );
+        let mut stalled = StalledRegularRead::new(&config_path);
+        if locked_recheck {
+            stalled.locked_directory = Some(config_directory.to_path_buf());
+        }
+        let stderr_path = home._temp.path().join("config-reload-stall.stderr.log");
+        let mut command = daemon_command(&home, true, &stderr_path)?;
+        stalled.configure(&mut command)?;
+        let mut child = command.spawn()?;
+        let result: Result<()> = async {
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], listen_port));
+            wait_for_listener(address, &home, &mut child).await?;
+            stalled.arm()?;
+            std::fs::write(&config_path, &next)?;
+            let hup = Command::new("kill")
+                .args(["-HUP", &child.id().to_string()])
+                .output()?;
+            anyhow::ensure!(hup.status.success(), "failed signaling reload: {hup:?}");
+            stalled
+                .wait_until_entered(&mut child, Duration::from_secs(5))
+                .await?;
+
+            tokio::time::timeout(Duration::from_secs(12), async {
+                loop {
+                    anyhow::ensure!(
+                        child.try_wait()?.is_none(),
+                        "stalled reload stopped the daemon"
+                    );
+                    if read_stderr(&stderr_path)
+                        .contains("Config reload exceeded its ten-second configuration I/O budget")
+                    {
+                        return Ok::<(), anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .context("reload did not reject the stalled native read at its own deadline")??;
+
+            // A detached read must not retain the transaction lock after its
+            // deadline. Probe the actual directory lock used by CLI writers.
+            let directory = std::fs::File::open(config_directory)?;
+            let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                // SAFETY: the File owns this descriptor; flock borrows no memory.
+                if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0
+                {
+                    break;
+                }
+                let error = std::io::Error::last_os_error();
+                anyhow::ensure!(
+                    error.kind() == std::io::ErrorKind::WouldBlock,
+                    "could not inspect the configuration writer lock: {error}"
+                );
+                anyhow::ensure!(
+                    tokio::time::Instant::now() < lock_deadline,
+                    "timed-out config reader retained the writer lock"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(directory);
+
+            let before = applied.get_requests().len();
+            let mut client = TcpStream::connect(address).await?;
+            client.write_all(PAYLOAD).await?;
+            let mut echoed = vec![0; PAYLOAD.len()];
+            tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut echoed))
+                .await
+                .context("applied upstream stopped forwarding during stalled config reload")??;
+            anyhow::ensure!(echoed == PAYLOAD, "stalled reload changed tunnel bytes");
+            drop(client);
+            anyhow::ensure!(
+                applied.get_requests().len() > before && requested.get_requests().is_empty(),
+                "unread configuration reached forwarding before publication"
+            );
+
+            // Further requests encounter the occupied reader admission slot;
+            // cancellation must also interrupt that wait, not only the worker.
+            for _ in 0..2 {
+                let hup = Command::new("kill")
+                    .args(["-HUP", &child.id().to_string()])
+                    .output()?;
+                anyhow::ensure!(hup.status.success(), "repeat reload signal failed");
+            }
+            shutdown_with_signal(&mut child, if locked_recheck { "-INT" } else { "-TERM" })?;
+            anyhow::ensure!(
+                read_stderr(&stderr_path).contains("test mode: skipping iptables cleanup"),
+                "configuration I/O prevented the daemon from reaching owned cleanup"
+            );
+            anyhow::ensure!(
+                TcpStream::connect(address).await.is_err(),
+                "stalled reload left the proxy listener alive after shutdown"
+            );
+            anyhow::ensure!(
+                std::fs::read_to_string(&config_path)? == next,
+                "cancelling the read changed the operator's pending configuration"
+            );
+            Ok(())
+        }
+        .await;
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result.with_context(|| {
+            format!(
+                "locked_recheck={locked_recheck}: {}",
+                read_stderr(&stderr_path)
+            )
+        })?;
     }
     Ok(())
 }
