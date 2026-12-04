@@ -1998,7 +1998,7 @@ async fn proxy_inventory_machine_outputs_and_atomic_endpoint_admission() -> anyh
     };
     let original = std::fs::read(&harness.config_path)?;
     for args in [
-        vec!["add", "bad", "https://probe-user:probe-secret@localhost"],
+        vec!["add", "bad", "socks5://probe-user:probe-secret@localhost"],
         vec!["add", "bad", "localhost:0"],
         vec!["add", "bad", "localhost:80", "--password", "probe-secret"],
         vec!["add", "bad", "http://probe%3Auser:probe-secret@localhost"],
@@ -2062,6 +2062,51 @@ async fn proxy_inventory_machine_outputs_and_atomic_endpoint_admission() -> anyh
         serde_json::from_slice::<serde_json::Value>(&empty.stdout)?,
         serde_json::json!([])
     );
+
+    let added = run(&[
+        "add",
+        "secure",
+        "https://probe-user:probe-secret@localhost:8443",
+    ])?;
+    assert!(added.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&added.stdout)?,
+        serde_json::json!({"ok":true, "added":true, "id":"secure"})
+    );
+    for args in [vec!["list", "--json"], vec!["list", "--format", "toon"]] {
+        let listed = run(&args)?;
+        assert!(listed.status.success());
+        for bytes in [&listed.stdout, &listed.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            for secret in ["probe-user", "probe-secret"] {
+                assert!(
+                    !text.contains(secret),
+                    "HTTPS inventory exposed credentials"
+                );
+            }
+        }
+        let rows: serde_json::Value = if args.contains(&"toon") {
+            toon_rust::try_decode(std::str::from_utf8(&listed.stdout)?, None)?.into()
+        } else {
+            serde_json::from_slice(&listed.stdout)?
+        };
+        assert_eq!(
+            rows,
+            serde_json::json!([{"id":"secure","url":"https://localhost:8443"}])
+        );
+    }
+    let removed = run(&["remove", "secure", "--json"])?;
+    assert!(removed.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&removed.stdout)?,
+        serde_json::json!({"ok":true, "removed":true, "id":"secure","active_proxy":null,"routing_enabled":false})
+    );
+    let empty = run(&["list"])?;
+    assert!(empty.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&empty.stdout)?,
+        serde_json::json!([])
+    );
     Ok(())
 }
 
@@ -2069,7 +2114,7 @@ async fn proxy_inventory_machine_outputs_and_atomic_endpoint_admission() -> anyh
 async fn unsupported_proxy_transport_and_incomplete_auth_fail_before_listener_admission(
 ) -> anyhow::Result<()> {
     for (url, username) in [
-        ("https://127.0.0.1:12345", None),
+        ("socks5://127.0.0.1:12345", None),
         ("http://127.0.0.1:12345", Some("partial-auth-user")),
     ] {
         let harness = TestHarness::new().await?;
@@ -2089,12 +2134,16 @@ async fn unsupported_proxy_transport_and_incomplete_auth_fail_before_listener_ad
         }
         std::fs::write(&harness.config_path, toml::to_string(&config)?)?;
         let before = std::fs::read(&harness.config_path)?;
-        let result = std::process::Command::new(env!("CARGO_BIN_EXE_rust_proxy"))
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rust_proxy"));
+        command
             .arg("daemon")
             .env("RUST_PROXY_CONFIG", &harness.config_path)
             .env("RUST_PROXY_STATE_DIR", &harness.state_dir)
             .env("RUST_PROXY_TEST_MODE", "1")
-            .output()?;
+            .kill_on_drop(true);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), command.output())
+            .await
+            .context("invalid daemon endpoint exceeded its independent process watchdog")??;
         assert!(!result.status.success());
         assert!(
             std::net::TcpStream::connect(("127.0.0.1", harness.listen_port())).is_err(),

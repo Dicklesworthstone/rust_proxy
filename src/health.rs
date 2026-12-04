@@ -4,7 +4,7 @@ use crate::metrics;
 use crate::proxy::{
     connect_proxy_on_socket, connect_proxy_on_transport, probe_upstream_addresses,
     read_response_head_with_headers, upgrade_proxy_socket_with_config, ProxyAuthenticationRejected,
-    ResponseHead, UpstreamProxy,
+    ResponseHead, UpstreamProxy, UpstreamStream,
 };
 use crate::state::{HealthStatus, RuntimeState, StateStore};
 use anyhow::{Context, Result};
@@ -273,20 +273,32 @@ async fn check_proxy_get_on_socket(
     let port = url.port_or_known_default().unwrap_or(80);
     if url.scheme() == "https" {
         // Proxy TLS and origin TLS validate separate server names against the
-        // same native roots. Finish the proxy handshake before sending auth,
-        // then establish the origin session inside the authenticated tunnel.
-        let tls_config = tls_config.await?;
-        let stream = upgrade_proxy_socket_with_config(
-            stream,
-            upstream,
-            std::future::ready(Ok(tls_config.clone())),
-        )
-        .await?;
+        // same native roots. HTTPS proxies need trust before CONNECT/auth;
+        // plain proxies establish CONNECT before waiting for origin trust.
+        // Both waits remain inside the caller's complete probe deadline.
+        let (stream, tls_config) = if upstream.tls {
+            let config = tls_config.await?;
+            let stream = upgrade_proxy_socket_with_config(
+                stream,
+                upstream,
+                std::future::ready(Ok(config.clone())),
+            )
+            .await?;
+            (
+                stream,
+                futures::future::Either::Left(std::future::ready(Ok::<_, anyhow::Error>(config))),
+            )
+        } else {
+            (
+                UpstreamStream::Plain(stream),
+                futures::future::Either::Right(tls_config),
+            )
+        };
         let (stream, early) = connect_proxy_on_transport(stream, upstream, host, port).await?;
         if !early.is_empty() {
             anyhow::bail!("Unexpected bytes before health-check TLS ClientHello");
         }
-        return check_https_get(stream, url, tls_config).await;
+        return check_https_get(stream, url, tls_config.await?).await;
     }
     // Absolute-form HTTP GET still needs proxy TLS for an HTTPS upstream.
     // A plain HTTP upstream does not poll the native-trust future at all.
