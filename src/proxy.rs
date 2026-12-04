@@ -317,8 +317,13 @@ async fn connect_resolved(mut candidates: VecDeque<SocketAddr>, mark: u32) -> Re
                 if let Some(address) = candidates.pop_front() {
                     if pending.len() == MAX_PARALLEL_ADDRESSES {
                         // A full window of silent sockets must not starve later
-                        // DNS answers. Retire the longest-running attempt.
-                        pending.pop_front();
+                        // DNS answers. Preserve the oldest pending attempt's
+                        // full connect budget and rotate only the fallback
+                        // slots. Otherwise five answers cancel the preferred
+                        // SYN after one second, before it can retransmit.
+                        // A failed oldest attempt naturally promotes the next
+                        // survivor without exceeding the four-socket bound.
+                        pending.remove(1);
                     }
                     pending.push_back(Box::pin(dial_address(address, mark)));
                     next_launch = tokio::time::Instant::now() + ADDRESS_DELAY;
@@ -3661,6 +3666,52 @@ mod tests {
         let mut received = [0; 7];
         server.read_exact(&mut received).await?;
         assert_eq!(&received, b"working");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delayed_preferred_tcp_address_survives_extra_dns_answers() -> Result<()> {
+        // The one-address control proves this real TCP endpoint becomes usable
+        // within the existing five-second connect budget. Extra silent DNS
+        // answers must not shorten that budget to a single four-slot window.
+        for candidate_count in [1, 5] {
+            let (preferred, queued, address) = saturated_listener().await;
+            preferred.set_nonblocking(true)?;
+            let preferred = TcpListener::from_std(std::net::TcpListener::from(preferred))?;
+            let mut candidates = vec![address];
+            let mut silent_peers = Vec::new();
+            for _ in 1..candidate_count {
+                let peer = saturated_listener().await;
+                candidates.push(peer.2);
+                silent_peers.push(peer);
+            }
+
+            let release = async {
+                // Five address launches fill the window after one second.
+                // Free the preferred listen queue only after that point so
+                // its original SYN has to survive while fallbacks start.
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                for _ in &queued {
+                    preferred.accept().await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let policy = DaemonSocketPolicy::default();
+            let dial = tokio::time::timeout(
+                Duration::from_secs(5),
+                connect_approved_addresses(candidates.into_iter(), &policy),
+            );
+            let (connected, released) = tokio::join!(dial, release);
+            released?;
+            let client = connected.with_context(|| {
+                format!(
+                    "preferred TCP attempt lost its connect budget with {candidate_count} DNS answers"
+                )
+            })??;
+            assert_eq!(client.peer_addr()?, address);
+            assert_approved_socket_relays(client, &preferred, b"delayed preferred address").await?;
+            drop(silent_peers);
+        }
         Ok(())
     }
 
