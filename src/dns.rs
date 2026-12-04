@@ -12,11 +12,15 @@ static SYSTEM_LOOKUP_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_DNS)
 /// A cancelled health check can leave native DNS running just like a refresh.
 const MAX_NON_FORWARDING_DNS: usize = 28;
 static NON_FORWARDING_LOOKUP_SLOTS: Semaphore = Semaphore::const_new(MAX_NON_FORWARDING_DNS);
-/// Bulk discovery also leaves room for probes within the non-forwarding
-/// quota: four probe workers and four live forwarding workers remain available
-/// when the entire discovery budget is stalled.
+/// Bulk discovery and latency sampling leave room for health probes within
+/// the non-forwarding quota: four health workers and four live forwarding
+/// workers remain available when this shared background budget is stalled.
 const MAX_BACKGROUND_DNS: usize = 24;
 static BACKGROUND_LOOKUP_SLOTS: Semaphore = Semaphore::const_new(MAX_BACKGROUND_DNS);
+/// Repeatedly cancelled latency samples must not accumulate native workers
+/// or occupy all discovery capacity while getaddrinfo is still running.
+const MAX_LATENCY_DNS: usize = 4;
+static LATENCY_LOOKUP_SLOTS: Semaphore = Semaphore::const_new(MAX_LATENCY_DNS);
 
 /// Default timeout for individual DNS lookups
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -153,7 +157,7 @@ impl std::fmt::Display for ProbeDnsCapacityUnavailable {
 
 impl std::error::Error for ProbeDnsCapacityUnavailable {}
 
-/// Health, ping and diagnostic lookups cannot consume the capacity reserved
+/// Health and diagnostic lookups cannot consume the capacity reserved
 /// for live tunnels, even when a native resolver outlives its probe deadline.
 /// Reject local saturation before waiting so an endpoint's transport deadline
 /// cannot turn a worker admission delay into a false health failure.
@@ -186,6 +190,53 @@ async fn bounded_probe_system_lookup(
     // quota already acquired.
     Ok(tokio::task::spawn_blocking(move || {
         let _slots = (slot, non_forwarding_slot);
+        lookup()
+    })
+    .await??)
+}
+
+/// Latency samples are lower-priority background work. Their native lookups
+/// share discovery's budget and have a smaller independent cap, so cancelling
+/// repeated slow pings cannot consume health or forwarding reservations.
+pub(crate) async fn lookup_latency_socket_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    if let Ok(address) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(address, port)]);
+    }
+    let host = host.to_owned();
+    bounded_latency_system_lookup(
+        &SYSTEM_LOOKUP_SLOTS,
+        &NON_FORWARDING_LOOKUP_SLOTS,
+        &BACKGROUND_LOOKUP_SLOTS,
+        &LATENCY_LOOKUP_SLOTS,
+        move || Ok((host.as_str(), port).to_socket_addrs()?.collect()),
+    )
+    .await
+}
+
+async fn bounded_latency_system_lookup(
+    slots: &'static Semaphore,
+    non_forwarding_slots: &'static Semaphore,
+    background_slots: &'static Semaphore,
+    latency_slots: &'static Semaphore,
+    lookup: impl FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+) -> Result<Vec<SocketAddr>> {
+    // Never queue lower-priority work while holding another quota. A failed
+    // admission releases every acquired permit without starting a worker.
+    let latency_slot = latency_slots
+        .try_acquire()
+        .map_err(|_| ProbeDnsCapacityUnavailable)?;
+    let background_slot = background_slots
+        .try_acquire()
+        .map_err(|_| ProbeDnsCapacityUnavailable)?;
+    let non_forwarding_slot = non_forwarding_slots
+        .try_acquire()
+        .map_err(|_| ProbeDnsCapacityUnavailable)?;
+    let slot = slots
+        .try_acquire()
+        .map_err(|_| ProbeDnsCapacityUnavailable)?;
+    Ok(tokio::task::spawn_blocking(move || {
+        // All four permits outlive cancellation of the async ping caller.
+        let _slots = (slot, non_forwarding_slot, background_slot, latency_slot);
         lookup()
     })
     .await??)
@@ -445,6 +496,56 @@ mod tests {
         assert!(error.is::<std::io::Error>());
         assert_eq!(GLOBAL.available_permits(), 1);
         assert_eq!(NON_FORWARDING.available_permits(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn latency_admission_returns_partial_quotas_without_spawning_work() -> Result<()> {
+        static GLOBAL: Semaphore = Semaphore::const_new(1);
+        static NON_FORWARDING: Semaphore = Semaphore::const_new(1);
+        static BACKGROUND: Semaphore = Semaphore::const_new(1);
+        static LATENCY: Semaphore = Semaphore::const_new(1);
+        let quotas = [&LATENCY, &BACKGROUND, &NON_FORWARDING, &GLOBAL];
+        for blocked in 0..quotas.len() {
+            let occupied = quotas[blocked].acquire().await?;
+            let (entered, mut observed) = tokio::sync::oneshot::channel();
+            let error = tokio::time::timeout(
+                Duration::from_millis(100),
+                bounded_latency_system_lookup(
+                    &GLOBAL,
+                    &NON_FORWARDING,
+                    &BACKGROUND,
+                    &LATENCY,
+                    move || {
+                        let _ = entered.send(());
+                        Ok(Vec::new())
+                    },
+                ),
+            )
+            .await?
+            .expect_err("saturated local DNS admitted a latency sample");
+            assert!(error.is::<ProbeDnsCapacityUnavailable>());
+            assert_eq!(
+                observed.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed),
+                "a rejected latency sample submitted native resolver work"
+            );
+            for (index, quota) in quotas.iter().enumerate() {
+                assert_eq!(quota.available_permits(), usize::from(index != blocked));
+            }
+            drop(occupied);
+            assert!(quotas.iter().all(|quota| quota.available_permits() == 1));
+        }
+
+        let error =
+            bounded_latency_system_lookup(&GLOBAL, &NON_FORWARDING, &BACKGROUND, &LATENCY, || {
+                Err(std::io::Error::other("native latency resolver failure"))
+            })
+            .await
+            .expect_err("native latency resolver failure was lost");
+        assert!(!error.is::<ProbeDnsCapacityUnavailable>());
+        assert!(error.is::<std::io::Error>());
+        assert!(quotas.iter().all(|quota| quota.available_permits() == 1));
         Ok(())
     }
 
@@ -829,7 +930,13 @@ mod tests {
             return Ok(());
         }
 
-        async fn stall_native_lookup(background: bool) -> Result<std::sync::mpsc::Sender<()>> {
+        enum LookupKind {
+            Discovery,
+            Latency,
+            Health,
+        }
+
+        async fn stall_native_lookup(kind: LookupKind) -> Result<std::sync::mpsc::Sender<()>> {
             let (started, running) = tokio::sync::oneshot::channel();
             let (release, blocker) = std::sync::mpsc::channel();
             let lookup = move || {
@@ -839,19 +946,25 @@ mod tests {
                 let _ = blocker.recv();
                 Ok(Vec::new())
             };
-            let task = if background {
-                tokio::spawn(bounded_system_lookup_with_quotas(
+            let task = match kind {
+                LookupKind::Discovery => tokio::spawn(bounded_system_lookup_with_quotas(
                     &SYSTEM_LOOKUP_SLOTS,
                     Some(&NON_FORWARDING_LOOKUP_SLOTS),
                     Some(&BACKGROUND_LOOKUP_SLOTS),
                     lookup,
-                ))
-            } else {
-                tokio::spawn(bounded_probe_system_lookup(
+                )),
+                LookupKind::Latency => tokio::spawn(bounded_latency_system_lookup(
+                    &SYSTEM_LOOKUP_SLOTS,
+                    &NON_FORWARDING_LOOKUP_SLOTS,
+                    &BACKGROUND_LOOKUP_SLOTS,
+                    &LATENCY_LOOKUP_SLOTS,
+                    lookup,
+                )),
+                LookupKind::Health => tokio::spawn(bounded_probe_system_lookup(
                     &SYSTEM_LOOKUP_SLOTS,
                     &NON_FORWARDING_LOOKUP_SLOTS,
                     lookup,
-                ))
+                )),
             };
             tokio::time::timeout(Duration::from_secs(2), running).await??;
             task.abort();
@@ -919,15 +1032,39 @@ mod tests {
             port: 443,
         };
         let mut releases = Vec::new();
-        for _ in 0..MAX_BACKGROUND_DNS {
-            releases.push(stall_native_lookup(true).await?);
+        for _ in 0..MAX_LATENCY_DNS {
+            releases.push(stall_native_lookup(LookupKind::Latency).await?);
+        }
+        assert_eq!(LATENCY_LOOKUP_SLOTS.available_permits(), 0);
+        assert_eq!(
+            BACKGROUND_LOOKUP_SLOTS.available_permits(),
+            MAX_BACKGROUND_DNS - MAX_LATENCY_DNS
+        );
+        // Cancelled samples retain their native workers and all four quotas.
+        // Repeated sampling cannot open sockets or steal health capacity.
+        for _ in 0..3 {
+            let error = tokio::time::timeout(
+                Duration::from_millis(100),
+                crate::proxy::connect_latency_tcp("localhost", port),
+            )
+            .await?
+            .expect_err("cancelled latency workers lost their DNS reservations");
+            assert!(error.is::<ProbeDnsCapacityUnavailable>());
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
+        for _ in MAX_LATENCY_DNS..MAX_BACKGROUND_DNS {
+            releases.push(stall_native_lookup(LookupKind::Discovery).await?);
         }
         assert_eq!(BACKGROUND_LOOKUP_SLOTS.available_permits(), 0);
-        // Discovery retains its own smaller quota: the health service still
-        // resolves localhost and performs a real authenticated CONNECT here.
+        // Latency and discovery share the background quota: the health service
+        // still resolves localhost and completes authenticated CONNECT here.
         assert_probe_works(&proxy, &connect_target, &listener).await?;
         for _ in MAX_BACKGROUND_DNS..MAX_NON_FORWARDING_DNS {
-            releases.push(stall_native_lookup(false).await?);
+            releases.push(stall_native_lookup(LookupKind::Health).await?);
         }
         assert_eq!(NON_FORWARDING_LOOKUP_SLOTS.available_permits(), 0);
         assert_eq!(
@@ -990,6 +1127,24 @@ mod tests {
         let mut numeric_proxy = proxy.clone();
         numeric_proxy.url = format!("http://127.0.0.1:{port}");
         assert_probe_works(&numeric_proxy, &connect_target, &listener).await?;
+
+        {
+            // Exhaust even the forwarding reserve: numeric latency sampling
+            // still requires no resolver worker, and carries real TCP bytes.
+            let _forwarding = SYSTEM_LOOKUP_SLOTS
+                .acquire_many(u32::try_from(MAX_CONCURRENT_DNS - MAX_NON_FORWARDING_DNS)?)
+                .await?;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let mut numeric = crate::proxy::connect_latency_tcp("127.0.0.1", port).await?;
+                let (mut peer, _) = listener.accept().await?;
+                numeric.write_all(b"latency").await?;
+                let mut payload = [0; 7];
+                peer.read_exact(&mut payload).await?;
+                assert_eq!(&payload, b"latency");
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        }
 
         // Exercise the real scheduling/publication loop while every probe DNS
         // worker is still blocked. A local deferral must preserve the last
@@ -1107,6 +1262,7 @@ mod tests {
             BACKGROUND_LOOKUP_SLOTS.available_permits(),
             MAX_BACKGROUND_DNS
         );
+        assert_eq!(LATENCY_LOOKUP_SLOTS.available_permits(), MAX_LATENCY_DNS);
         drop(recovered);
         tokio::time::timeout(Duration::from_secs(3), async {
             tokio::try_join!(reply_to_connect(&listener, false), async {

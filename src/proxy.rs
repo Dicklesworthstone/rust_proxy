@@ -90,6 +90,7 @@ pub fn set_daemon_firewall_context(mark: Option<u32>, excluded: &HashSet<String>
 enum ConnectionPurpose {
     Forwarding,
     Probe,
+    Latency,
 }
 
 /// Exempt daemon upstream traffic before SYN, including DNS changes and
@@ -102,10 +103,16 @@ pub async fn connect_daemon_tcp(host: &str, port: u16) -> Result<TcpStream> {
     connect_daemon_tcp_for(host, port, ConnectionPurpose::Forwarding).await
 }
 
-/// Keep health and ping DNS work out of the capacity reserved for tunnels,
+/// Keep health and diagnostic DNS work out of the capacity reserved for tunnels,
 /// while retaining exactly the daemon's socket marks and routing exclusions.
 pub(crate) async fn connect_probe_tcp(host: &str, port: u16) -> Result<TcpStream> {
     connect_daemon_tcp_for(host, port, ConnectionPurpose::Probe).await
+}
+
+/// Latency sampling shares the daemon's routing safety and address fallback,
+/// but its native DNS work cannot consume health or forwarding reservations.
+pub(crate) async fn connect_latency_tcp(host: &str, port: u16) -> Result<TcpStream> {
+    connect_daemon_tcp_for(host, port, ConnectionPurpose::Latency).await
 }
 
 async fn resolve_daemon_endpoint(
@@ -120,6 +127,7 @@ async fn resolve_daemon_endpoint(
     let addresses = match purpose {
         ConnectionPurpose::Forwarding => crate::dns::lookup_socket_addrs(host, port).await?,
         ConnectionPurpose::Probe => crate::dns::lookup_probe_socket_addrs(host, port).await?,
+        ConnectionPurpose::Latency => crate::dns::lookup_latency_socket_addrs(host, port).await?,
     };
     Ok((addresses, policy))
 }
@@ -4201,6 +4209,10 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(2), connect_direct_tcp(host, port))
                     .await??;
             assert_approved_socket_relays(direct, listener, b"resolved direct probe").await?;
+            let latency =
+                tokio::time::timeout(Duration::from_secs(2), connect_latency_tcp(host, port))
+                    .await??;
+            assert_approved_socket_relays(latency, listener, b"resolved latency sample").await?;
         }
         Ok(())
     }
@@ -4211,6 +4223,7 @@ mod tests {
         for result in [
             connect_daemon_tcp("invalid\0hostname", 443).await,
             connect_direct_tcp("invalid\0hostname", 443).await,
+            connect_latency_tcp("invalid\0hostname", 443).await,
         ] {
             let error = result.expect_err("invalid hostname must not produce a socket");
             assert!(error.chain().any(|cause| {

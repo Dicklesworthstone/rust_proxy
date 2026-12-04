@@ -5734,49 +5734,15 @@ async fn run_daemon() -> Result<()> {
         },
     ));
 
-    let mut ping_rx = config_rx.clone();
-    let state_clone = state.clone();
-    let ping_runtime = runtime_state.clone();
-    let ping_task = if test_mode {
+    let ping_task = if test_mode && std::env::var("RUST_PROXY_TEST_PING").as_deref() != Ok("1") {
         tracing::info!("test mode: skipping proxy ping task");
         None
     } else {
-        Some(tokio::spawn(async move {
-            'ping: loop {
-                // Per-tick pickup: borrow the latest validated snapshot so
-                // the proxy list and ping cadence follow hot-reloads.
-                let cfg = ping_rx.borrow_and_update().clone();
-                for proxy in &cfg.proxies {
-                    if let Ok(endpoint) = util::parse_proxy_url(&proxy.url) {
-                        let result = tokio::select! {
-                            biased;
-                            changed = ping_rx.changed() => {
-                                if changed.is_err() { break 'ping; }
-                                continue 'ping;
-                            }
-                            result = ping_proxy(
-                            &endpoint.host,
-                            endpoint.port,
-                            cfg.settings.ping_timeout_ms,
-                            ) => result,
-                        };
-                        let generation = ping_runtime.configuration_gate().read_owned().await;
-                        if !Arc::ptr_eq(&cfg, &ping_rx.borrow()) {
-                            continue 'ping;
-                        }
-                        match result {
-                            Ok(ms) => state_clone.record_ping(&proxy.id, ms).await,
-                            Err(err) => tracing::warn!("ping failed for {}: {err}", proxy.id),
-                        }
-                        drop(generation);
-                    }
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(cfg.settings.ping_interval_secs)) => {}
-                    changed = ping_rx.changed() => { if changed.is_err() { break; } }
-                }
-            }
-        }))
+        Some(tokio::spawn(ping_loop(
+            config_rx.clone(),
+            state.clone(),
+            runtime_state.clone(),
+        )))
     };
 
     // Health check task (only if enabled). Consumes the config bus so
@@ -6013,10 +5979,151 @@ async fn run_daemon() -> Result<()> {
         .and(flush_result)
 }
 
+const MAX_CONCURRENT_PINGS: usize = 4;
+const DEFERRED_PING_RETRY: Duration = Duration::from_secs(1);
+
+async fn ping_loop(
+    config_rx: tokio::sync::watch::Receiver<Arc<AppConfig>>,
+    state: Arc<StateStore>,
+    runtime: RuntimeState,
+) {
+    ping_loop_with_probe(config_rx, state, runtime, |proxy, timeout_ms| async move {
+        let endpoint = util::parse_proxy_url(&proxy.url)?;
+        ping_proxy(&endpoint.host, endpoint.port, timeout_ms).await
+    })
+    .await;
+}
+
+/// Each endpoint has its own cadence. Probes stay owned by the selected
+/// generation so reload and task cancellation close every outstanding socket.
+async fn ping_loop_with_probe<P, F>(
+    mut config_rx: tokio::sync::watch::Receiver<Arc<AppConfig>>,
+    state: Arc<StateStore>,
+    runtime: RuntimeState,
+    probe: P,
+) where
+    P: Fn(ProxyConfig, u64) -> F + Send + Sync,
+    F: std::future::Future<Output = Result<f64>> + Send,
+{
+    loop {
+        let config = config_rx.borrow_and_update().clone();
+        let observed = config_rx.clone();
+        tokio::select! {
+            biased;
+            changed = config_rx.changed() => {
+                if changed.is_err() { break; }
+            }
+            _ = ping_generation(&config, &observed, &state, &runtime, &probe) => {}
+        }
+    }
+}
+
+struct PingSchedule {
+    next_due: Option<Instant>,
+    in_flight: bool,
+}
+
+async fn ping_generation<P, F>(
+    config: &Arc<AppConfig>,
+    observed: &tokio::sync::watch::Receiver<Arc<AppConfig>>,
+    state: &StateStore,
+    runtime: &RuntimeState,
+    probe: &P,
+) where
+    P: Fn(ProxyConfig, u64) -> F + Send + Sync,
+    F: std::future::Future<Output = Result<f64>> + Send,
+{
+    use futures::StreamExt;
+
+    let now = Instant::now();
+    let mut schedules: Vec<_> = config
+        .proxies
+        .iter()
+        .map(|_| PingSchedule {
+            next_due: Some(now),
+            in_flight: false,
+        })
+        .collect();
+    let mut probes = futures::stream::FuturesUnordered::new();
+    loop {
+        let now = Instant::now();
+        while probes.len() < MAX_CONCURRENT_PINGS {
+            let next = schedules
+                .iter()
+                .enumerate()
+                .filter(|(_, schedule)| {
+                    !schedule.in_flight && schedule.next_due.is_some_and(|due| due <= now)
+                })
+                .min_by_key(|(index, schedule)| (schedule.next_due, *index))
+                .map(|(index, _)| index);
+            let Some(index) = next else { break };
+            schedules[index].in_flight = true;
+            let next = probe(
+                config.proxies[index].clone(),
+                config.settings.ping_timeout_ms,
+            );
+            probes.push(async move { (index, next.await) });
+        }
+        // Oldest-due admission prevents fast peers from overtaking endpoints
+        // still waiting for their first slot. A full pool waits for completion.
+        let wake = (probes.len() < MAX_CONCURRENT_PINGS)
+            .then(|| {
+                schedules
+                    .iter()
+                    .filter(|schedule| !schedule.in_flight)
+                    .filter_map(|schedule| schedule.next_due)
+                    .min()
+            })
+            .flatten();
+        let completed = tokio::select! {
+            result = probes.next(), if !probes.is_empty() => result,
+            _ = async {
+                if let Some(due) = wake {
+                    tokio::time::sleep_until(due).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => None,
+        };
+        let Some((index, result)) = completed else {
+            continue;
+        };
+        let deferred = result
+            .as_ref()
+            .is_err_and(|error| error.is::<dns::ProbeDnsCapacityUnavailable>());
+        schedules[index] = PingSchedule {
+            // An unrepresentable interval disables timed repetition; the
+            // config watcher still wakes the task. Validation rejects zero,
+            // and the floor also prevents a malformed snapshot from spinning.
+            next_due: Instant::now().checked_add(if deferred {
+                DEFERRED_PING_RETRY
+            } else {
+                Duration::from_secs(config.settings.ping_interval_secs.max(1))
+            }),
+            in_flight: false,
+        };
+        let generation = runtime.configuration_gate().read_owned().await;
+        if !Arc::ptr_eq(config, &observed.borrow()) {
+            return;
+        }
+        let proxy = &config.proxies[index];
+        match result {
+            Ok(ms) => state.record_ping(&proxy.id, ms).await,
+            Err(error) if deferred => tracing::debug!(
+                proxy_id = %proxy.id,
+                %error,
+                "Ping deferred because local DNS capacity is occupied"
+            ),
+            Err(error) => tracing::warn!(proxy_id = %proxy.id, %error, "Ping failed"),
+        }
+        drop(generation);
+    }
+}
+
 async fn ping_proxy(host: &str, port: u16, timeout_ms: u64) -> Result<f64> {
     let timeout = util::format_timeout(timeout_ms)?;
     let start = Instant::now();
-    let connect = proxy::connect_probe_tcp(host, port);
+    let connect = proxy::connect_latency_tcp(host, port);
     let stream = tokio::time::timeout(timeout, connect)
         .await
         .context("Ping timed out")??;
@@ -6633,6 +6740,300 @@ fn commit_target_outcomes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ping_schedule_config(count: usize) -> AppConfig {
+        AppConfig {
+            proxies: (0..count)
+                .map(|index| ProxyConfig {
+                    id: format!("latency-{index}"),
+                    url: "http://127.0.0.1:9".into(),
+                    auth: ProxyAuth::default(),
+                    priority: None,
+                    health_check_url: None,
+                    weight: 100,
+                })
+                .collect(),
+            settings: Settings {
+                ping_interval_secs: u64::MAX,
+                ping_timeout_ms: 10_000,
+                health_check_enabled: false,
+                load_balance_strategy: config::LoadBalanceStrategy::LeastLatency,
+                ..Settings::default()
+            },
+            ..AppConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn ping_scheduler_refills_capacity_fairly_and_publishes_before_slow_peers() -> Result<()>
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ActiveProbe(Arc<AtomicUsize>);
+        impl Drop for ActiveProbe {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let count = MAX_CONCURRENT_PINGS + 5;
+        let config = Arc::new(ping_schedule_config(count));
+        let (config_tx, config_rx) = tokio::sync::watch::channel(config.clone());
+        let state = Arc::new(StateStore::new_for_testing());
+        state.record_ping("latency-0", 200.0).await;
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(ping_loop_with_probe(
+            config_rx,
+            state.clone(),
+            RuntimeState::new(None),
+            {
+                let active = active.clone();
+                let peak = peak.clone();
+                move |proxy: ProxyConfig, _| {
+                    let active = active.clone();
+                    let peak = peak.clone();
+                    let started = started.clone();
+                    async move {
+                        let index = proxy
+                            .id
+                            .strip_prefix("latency-")
+                            .unwrap()
+                            .parse::<usize>()?;
+                        let concurrent = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(concurrent, Ordering::SeqCst);
+                        let _active = ActiveProbe(active);
+                        let (release, result) = tokio::sync::oneshot::channel();
+                        started.send((index, release))?;
+                        result.await.context("controlled ping was not released")
+                    }
+                }
+            },
+        ));
+        let mut waiting = HashMap::new();
+        for _ in 0..MAX_CONCURRENT_PINGS {
+            let (index, release) = tokio::time::timeout(Duration::from_secs(1), starts.recv())
+                .await?
+                .context("ping scheduler stopped")?;
+            waiting.insert(index, release);
+        }
+        assert_eq!(
+            waiting.keys().copied().collect::<HashSet<_>>(),
+            (0..MAX_CONCURRENT_PINGS).collect()
+        );
+        assert_eq!(active.load(Ordering::SeqCst), MAX_CONCURRENT_PINGS);
+        // Leave the first endpoint pending throughout. Each completion must
+        // refill its slot with the oldest still-waiting endpoint immediately.
+        for expected in MAX_CONCURRENT_PINGS..count {
+            let completed = *waiting.keys().filter(|&&index| index != 0).min().unwrap();
+            waiting
+                .remove(&completed)
+                .unwrap()
+                .send(5.0 + completed as f64)
+                .unwrap();
+            let (index, release) = tokio::time::timeout(Duration::from_secs(1), starts.recv())
+                .await?
+                .context("ping scheduler did not refill its free slot")?;
+            assert_eq!(index, expected);
+            waiting.insert(index, release);
+        }
+        // Keep the first sender alive until task cancellation, so a synthetic
+        // channel failure cannot end the slow probe before the assertions.
+        let slow_release = waiting.remove(&0).unwrap();
+        for (index, release) in waiting {
+            release.send(5.0 + index as f64).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while state.get_all_stats().await.len() != count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert_eq!(state.get_all_stats().await["latency-0"].ping_samples, 1);
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        assert_eq!(peak.load(Ordering::SeqCst), MAX_CONCURRENT_PINGS);
+        assert_eq!(
+            LoadBalancer::new()
+                .select_proxy(
+                    config.settings.load_balance_strategy,
+                    &config.proxies,
+                    &state,
+                    None
+                )
+                .await
+                .as_deref(),
+            Some("latency-1"),
+            "least-latency routing must see a completed peer before the first probe finishes"
+        );
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        drop(slow_release);
+        drop(config_tx);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ping_scheduler_reload_and_shutdown_close_sockets_and_update_cadence() -> Result<()> {
+        use tokio::io::AsyncReadExt;
+
+        let old = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let current = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut config = ping_schedule_config(1);
+        config.proxies[0].url = format!("http://{}", old.local_addr()?);
+        let (config_tx, config_rx) = tokio::sync::watch::channel(Arc::new(config.clone()));
+        let state = Arc::new(StateStore::new_for_testing());
+        let task = tokio::spawn(ping_loop_with_probe(
+            config_rx,
+            state.clone(),
+            RuntimeState::new(None),
+            |proxy, _| async move {
+                let endpoint = util::parse_proxy_url(&proxy.url)?;
+                let mut stream =
+                    TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await?;
+                // Keep a real socket owned by the pending operation until the
+                // peer permits completion, reload cancels it, or shutdown wins.
+                let mut byte = [0];
+                stream.read_exact(&mut byte).await?;
+                Ok(10.0)
+            },
+        ));
+        let (mut initial, _) = tokio::time::timeout(Duration::from_secs(1), old.accept()).await??;
+        initial.write_all(&[1]).await?;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while state
+                .get_all_stats()
+                .await
+                .get("latency-0")
+                .map(|s| s.ping_samples)
+                != Some(1)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), old.accept())
+                .await
+                .is_err()
+        );
+
+        // An overflow-sized interval remains interruptible by a new generation.
+        config_tx.send_replace(Arc::new(config.clone()));
+        let (mut obsolete, _) =
+            tokio::time::timeout(Duration::from_secs(1), old.accept()).await??;
+        config.proxies[0].url = format!("http://{}", current.local_addr()?);
+        config.settings.ping_interval_secs = 1;
+        config_tx.send_replace(Arc::new(config));
+        let mut byte = [0];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), obsolete.read(&mut byte)).await??,
+            0
+        );
+        let (mut fresh, _) =
+            tokio::time::timeout(Duration::from_secs(1), current.accept()).await??;
+        fresh.write_all(&[1]).await?;
+        let (mut next, _) =
+            tokio::time::timeout(Duration::from_secs(2), current.accept()).await??;
+        assert_eq!(state.get_all_stats().await["latency-0"].ping_samples, 2);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1100), current.accept())
+                .await
+                .is_err(),
+            "a pending endpoint must not acquire a second overlapping probe"
+        );
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), next.read(&mut byte)).await??,
+            0
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ping_scheduler_defers_local_dns_saturation_without_changing_remote_history(
+    ) -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (config_tx, config_rx) = tokio::sync::watch::channel(Arc::new(ping_schedule_config(1)));
+        let state = Arc::new(StateStore::new_for_testing());
+        state.record_ping("latency-0", 42.0).await;
+        state
+            .record_health_check("latency-0", true, None, None, 3)
+            .await;
+        state
+            .record_health_check(
+                "latency-0",
+                false,
+                None,
+                Some("prior remote failure".into()),
+                3,
+            )
+            .await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(ping_loop_with_probe(
+            config_rx,
+            state.clone(),
+            RuntimeState::new(None),
+            {
+                let attempts = attempts.clone();
+                move |_, _| {
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                    let started = started.clone();
+                    async move {
+                        started.send(attempt)?;
+                        if attempt == 0 {
+                            Err(anyhow::Error::new(dns::ProbeDnsCapacityUnavailable)
+                                .context("controlled local latency admission"))
+                        } else {
+                            Ok(8.0)
+                        }
+                    }
+                }
+            },
+        ));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), starts.recv()).await?,
+            Some(0)
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), starts.recv())
+                .await
+                .is_err()
+        );
+        let deferred = &state.get_all_stats().await["latency-0"];
+        assert_eq!(deferred.ping_samples, 1);
+        assert_eq!(deferred.consecutive_failures, 1);
+        assert_eq!(
+            deferred.last_failure_reason.as_deref(),
+            Some("prior remote failure")
+        );
+        assert_eq!(state.get_latency("latency-0").await, Some(42.0));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), starts.recv()).await?,
+            Some(1)
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while state.get_all_stats().await["latency-0"].ping_samples != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert_eq!(
+            state.get_all_stats().await["latency-0"].consecutive_failures,
+            1
+        );
+        assert_eq!(
+            state.get_health_status("latency-0").await,
+            HealthStatus::Healthy
+        );
+        drop(config_tx);
+        tokio::time::timeout(Duration::from_secs(1), task).await??;
+        Ok(())
+    }
 
     #[test]
     fn trace_credentials_require_the_same_applied_endpoint() -> Result<()> {

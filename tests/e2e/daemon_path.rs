@@ -3,6 +3,7 @@
 //! These tests exercise the runtime-gated rootless test seam:
 //! - `RUST_PROXY_TEST_MODE=1` skips the root requirement, all firewall
 //!   mutations, background refresh/ping tasks, and the metrics server.
+//!   `RUST_PROXY_TEST_PING=1` opts this seam into the production latency loop.
 //! - `RUST_PROXY_TEST_ORIGINAL_DST=host:port` stands in for the
 //!   SO_ORIGINAL_DST lookup that only iptables REDIRECT can provide.
 //!
@@ -486,6 +487,130 @@ async fn without_test_mode_daemon_refuses_non_root() -> Result<()> {
         "stderr must mention the root requirement, got: {stderr}"
     );
 
+    Ok(())
+}
+
+/// An unavailable first TCP endpoint must not delay useful latency samples or
+/// LeastLatency routing through a later peer when health checks are disabled.
+#[tokio::test]
+async fn latency_probes_keep_later_proxy_fresh_and_route_while_first_connect_stalls() -> Result<()>
+{
+    require_non_root();
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let slow_listener = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    slow_listener.bind(&"127.0.0.1:0".parse::<std::net::SocketAddr>()?.into())?;
+    slow_listener.listen(1)?;
+    let slow_address = slow_listener
+        .local_addr()?
+        .as_socket()
+        .context("slow listener has no IP address")?;
+    // Linux admits backlog + one completed handshake. Keep both connections
+    // queued without accepting so subsequent real SYNs remain pending.
+    let mut queued = Vec::new();
+    for _ in 0..2 {
+        queued.push(
+            tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(slow_address))
+                .await??,
+        );
+    }
+    anyhow::ensure!(
+        tokio::time::timeout(Duration::from_millis(150), TcpStream::connect(slow_address))
+            .await
+            .is_err(),
+        "the first endpoint must actually have a stalled TCP handshake"
+    );
+
+    let fast = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let listen_port = free_listen_port();
+    let home = write_test_config(slow_address.port(), listen_port)?;
+    let config_path = home._temp.path().join(".config/rust_proxy/config.toml");
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&config_path)?)?;
+    let settings = config["settings"]
+        .as_table_mut()
+        .context("settings table")?;
+    settings.insert("load_balance_strategy".into(), "least_latency".into());
+    settings.insert("ping_interval_secs".into(), 1.into());
+    settings.insert("ping_timeout_ms".into(), 10_000.into());
+    let mut fast_config = toml::Table::new();
+    fast_config.insert("id".into(), "fast".into());
+    fast_config.insert(
+        "url".into(),
+        format!("http://127.0.0.1:{}", fast.port).into(),
+    );
+    config["proxies"]
+        .as_array_mut()
+        .context("proxy array")?
+        .push(toml::Value::Table(fast_config));
+    std::fs::write(&config_path, toml::to_string(&config)?)?;
+
+    let stderr_path = home._temp.path().join("concurrent-latency.stderr.log");
+    let mut command = daemon_command(&home, true, &stderr_path)?;
+    command.env("RUST_PROXY_TEST_PING", "1");
+    let mut child = command.spawn()?;
+    let result: Result<()> = async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let runtime_path = home._temp.path().join(".state/rust_proxy/runtime.json");
+        loop {
+            anyhow::ensure!(child.try_wait()?.is_none(), "latency daemon exited");
+            let snapshot = match std::fs::read(&runtime_path) {
+                Ok(bytes) => Some(serde_json::from_slice::<serde_json::Value>(&bytes)?),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            if let Some(snapshot) = snapshot {
+                let fresh_samples = snapshot["proxy_health"]["fast"]["ping_samples"]
+                    .as_u64()
+                    .unwrap_or(0);
+                if snapshot["ready"] == true
+                    && snapshot["identity"]["pid"] == child.id()
+                    && fresh_samples >= 3
+                {
+                    anyhow::ensure!(
+                        snapshot["proxy_health"]["mock"]["ping_samples"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            == 0,
+                        "the blocked endpoint unexpectedly completed a latency probe"
+                    );
+                    break;
+                }
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "healthy later endpoint did not receive independent repeated latency samples"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Exercise the actual admission and load balancer, rather than only
+        // checking that a background probe updated a counter.
+        let mut client = TcpStream::connect(("127.0.0.1", listen_port)).await?;
+        client.write_all(PAYLOAD).await?;
+        let mut echoed = vec![0; PAYLOAD.len()];
+        tokio::time::timeout(Duration::from_secs(1), client.read_exact(&mut echoed))
+            .await
+            .context("least-latency routing waited for the stalled first proxy")??;
+        anyhow::ensure!(echoed == PAYLOAD, "least-latency tunnel changed payload");
+        anyhow::ensure!(
+            fast.get_requests().iter().any(|request| request
+                .request_line
+                .starts_with(&format!("CONNECT {ORIGINAL_DST}"))),
+            "later proxy did not carry the real CONNECT tunnel"
+        );
+        drop(client);
+        Ok(())
+    }
+    .await;
+    let shutdown = graceful_shutdown(&mut child);
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result.with_context(|| read_stderr(&stderr_path))?;
+    shutdown?;
+    drop(queued);
+    drop(slow_listener);
     Ok(())
 }
 

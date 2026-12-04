@@ -775,6 +775,13 @@ and sample count shown in statistics remain historical totals. Recent estimates
 belong to the current daemon and endpoint configuration; restarting or replacing
 an endpoint clears them. Invalid latency measurements are ignored.
 
+Latency sampling runs up to four probes concurrently, with an independent
+schedule for each proxy. A stalled endpoint does not hold up completed samples
+from other peers. Each endpoint waits `ping_interval_secs` after its attempt
+finishes before sampling again, so `ping_timeout_ms` may exceed that interval
+without overlapping probes. Reload cancels outstanding samples and starts the
+new configuration's schedule; shutdown closes pending probe sockets.
+
 Inspect the live estimates to understand least-latency selections:
 
 ```bash
@@ -1092,9 +1099,13 @@ cannot accumulate unlimited resolver work. Literal IPv4 and IPv6 endpoints
 bypass that queue and remain usable when all resolver workers are occupied.
 Discovery and probes together may use at most 28 of the 32 workers, reserving
 four for live forwarding even when both kinds of background work stall.
-Routing discovery and provider feeds have a further 24-worker limit, leaving
-room for health and latency probes as well. These quotas stay held by the
-native worker after its caller times out and are released only when it returns.
+Routing discovery, provider feeds and latency samples share a further
+24-worker limit, leaving four workers for health checks. Latency samples have
+their own four-worker cap within that background budget. When local DNS
+capacity is occupied, a latency sample defers for one second without changing
+the endpoint's latency or remote failure history. These quotas stay held by
+the native worker after its caller times out and are released only when it
+returns.
 
 Health checks use the same authenticated, bounded CONNECT parser as forwarding.
 `407` means the proxy is unusable with the configured credentials. A `GET http://...`

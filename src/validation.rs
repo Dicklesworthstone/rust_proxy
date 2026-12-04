@@ -520,21 +520,6 @@ pub fn validate_settings(settings: &Settings) -> Vec<ValidationResult> {
         );
     }
 
-    // ping_timeout_ms vs ping_interval_secs
-    let ping_interval_ms = settings.ping_interval_secs.saturating_mul(1000);
-    if settings.ping_timeout_ms >= ping_interval_ms {
-        results.push(
-            ValidationResult::error(
-                "settings",
-                format!(
-                    "ping_timeout_ms ({}) must be less than ping_interval_secs × 1000 ({})",
-                    settings.ping_timeout_ms, ping_interval_ms
-                ),
-            )
-            .with_id("ping_timeout_ms"),
-        );
-    }
-
     // ipset_name validation
     if settings.ipset_name.is_empty() {
         results.push(
@@ -1021,17 +1006,31 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_settings_ping_timeout_too_high() {
-        let settings = Settings {
-            ping_interval_secs: 60,
-            ping_timeout_ms: 65000,
-            ..Settings::default()
-        };
-        let results = validate_settings(&settings);
-        assert!(results
-            .iter()
-            .any(|r| r.severity == ValidationSeverity::Error
-                && r.message.contains("ping_timeout_ms")));
+    fn latency_timeout_may_exceed_completion_based_interval() {
+        // Each endpoint waits its interval after completion, so a long timeout
+        // neither overlaps that endpoint's probes nor blocks faster peers.
+        for timeout in [1_000, 10_000] {
+            let settings = Settings {
+                ping_interval_secs: 1,
+                ping_timeout_ms: timeout,
+                ..Settings::default()
+            };
+            assert!(!validate_settings(&settings)
+                .iter()
+                .any(|r| r.severity == ValidationSeverity::Error));
+        }
+        for (interval, timeout, invalid) in
+            [(0, 1_000, "ping_interval_secs"), (1, 0, "ping_timeout_ms")]
+        {
+            let settings = Settings {
+                ping_interval_secs: interval,
+                ping_timeout_ms: timeout,
+                ..Settings::default()
+            };
+            assert!(validate_settings(&settings).iter().any(|r| {
+                r.severity == ValidationSeverity::Error && r.message.contains(invalid)
+            }));
+        }
     }
 
     #[test]
