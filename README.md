@@ -1079,8 +1079,10 @@ keeps the remaining overall deadline when all addresses fit in that pool; adding
 an unusable address does not impose a separate one-second response limit. When
 more addresses are queued, older fallback attempts can release slots so silent
 backends do not prevent later addresses from being tried. The original selected
-address keeps its deadline, and losing sockets close without receiving application
-traffic.
+address and the oldest surviving attempt in each IP family keep their deadlines
+through TLS and proxy negotiation. Fallbacks alternate families from the actual
+TCP winner; IPv4-mapped IPv6 addresses use the IPv4 family. Losing sockets close
+without receiving application traffic.
 
 Native DNS lookups for routing discovery, proxy connections, health probes,
 diagnostics, and provider feeds share a limit of 32 resolver workers. Waiting for

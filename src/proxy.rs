@@ -222,10 +222,13 @@ async fn connect_approved_upstream(
     };
     let selected = canonical(socket.peer_addr()?);
     let mut seen = HashSet::from([selected]);
-    let alternatives = addresses
+    let remaining = addresses
         .into_iter()
-        .filter(|address| policy.permits(*address) && seen.insert(canonical(*address)))
-        .collect();
+        .filter(|address| policy.permits(*address) && seen.insert(canonical(*address)));
+    // The TCP winner can belong to either family. Continue alternating from
+    // that actual socket rather than restoring the original grouped DNS order.
+    let mut alternatives = interleave_addresses(selected, remaining);
+    alternatives.pop_front();
     Ok(ConnectedUpstream {
         socket,
         alternatives,
@@ -268,14 +271,24 @@ async fn dial_address(address: SocketAddr, mark: u32) -> Result<TcpStream> {
     }
 }
 
+// IPv4-mapped IPv6 sockets use the IPv4 network path and must not consume the
+// native IPv6 family's protected slot in either establishment phase.
+fn upstream_address_family(address: SocketAddr) -> usize {
+    match address {
+        SocketAddr::V4(_) => 0,
+        SocketAddr::V6(address) => usize::from(address.ip().to_ipv4_mapped().is_none()),
+    }
+}
+
 // Honor the resolver's preferred family and its ordering within each family.
 // Give the other family the next attempt even when DNS grouped the records.
 fn interleave_addresses(
     first: SocketAddr,
     remaining: impl Iterator<Item = SocketAddr>,
 ) -> VecDeque<SocketAddr> {
+    let family = upstream_address_family(first);
     let (mut same, mut other): (VecDeque<_>, VecDeque<_>) =
-        remaining.partition(|address| address.is_ipv4() == first.is_ipv4());
+        remaining.partition(|address| upstream_address_family(*address) == family);
     let mut ordered = VecDeque::from([first]);
     while let Some(address) = other.pop_front() {
         ordered.push_back(address);
@@ -332,7 +345,7 @@ async fn connect_resolved(mut candidates: VecDeque<SocketAddr>, mark: u32) -> Re
                         let replacement = pending
                             .iter()
                             .position(|(address, _)| {
-                                let seen = &mut protected_families[usize::from(address.is_ipv6())];
+                                let seen = &mut protected_families[upstream_address_family(*address)];
                                 std::mem::replace(seen, true)
                             })
                             .context("Pending TCP window has no replaceable address attempt")?;
@@ -1764,11 +1777,11 @@ where
             .context(timeout_context)?;
     }
 
-    // The selected socket keeps the whole original deadline. Its explicit
-    // None marker cannot transfer to another address when it leaves the queue.
-    // Other sockets also retain that deadline unless unstarted addresses
-    // actually need their slots; a drained queue must not leave a usable
-    // fallback constrained by an obsolete slot-recycling timeout.
+    // Preserve the selected socket and the oldest surviving attempt in each
+    // family through CONNECT/TLS, not just through the first TCP success.
+    // Other sockets also retain their deadline unless queued addresses need
+    // their slots; a drained queue never imposes a separate response timeout.
+    let selected = socket.peer_addr()?;
     let mut pending = VecDeque::with_capacity(MAX_PARALLEL_TUNNELS);
     pending.push_back((
         pending_upstream_attempt(
@@ -1777,16 +1790,25 @@ where
             deadline,
             timeout_context,
         ),
+        selected,
         None::<tokio::time::Instant>,
     ));
     let mut next_launch = tokio::time::Instant::now() + ADDRESS_DELAY;
     let mut last_error = None;
     loop {
         let recycle = if !alternatives.is_empty() && pending.len() == MAX_PARALLEL_TUNNELS {
+            let mut protected_families = [false; 2];
             pending
                 .iter()
                 .enumerate()
-                .filter_map(|(index, (_, at))| at.map(|at| (index, at)))
+                .filter_map(|(index, (_, address, at))| {
+                    let seen = &mut protected_families[upstream_address_family(*address)];
+                    if std::mem::replace(seen, true) {
+                        at.map(|at| (index, at))
+                    } else {
+                        None
+                    }
+                })
                 .min_by_key(|(_, at)| *at)
         } else {
             None
@@ -1795,7 +1817,7 @@ where
             biased;
             (index, result) = async {
                 let (result, index, _) =
-                    select_all(pending.iter_mut().map(|(future, _)| future)).await;
+                    select_all(pending.iter_mut().map(|(future, _, _)| future)).await;
                 (index, result)
             }, if !pending.is_empty() => {
                 pending.remove(index);
@@ -1832,6 +1854,7 @@ where
                             deadline,
                             timeout_context,
                         ),
+                        address,
                         Some(recycle_at),
                     ));
                     next_launch = tokio::time::Instant::now() + ADDRESS_DELAY;
@@ -3396,6 +3419,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn complete_attempts_preserve_slow_other_family_under_socket_pressure() -> Result<()> {
+        for (primary_ipv6, preceding_rejection, mapped_ipv4) in [
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+            (false, false, true),
+        ] {
+            let ipv4 = std::net::IpAddr::V4(Ipv4Addr::LOCALHOST);
+            let ipv6 = std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+            let primary_ip = if primary_ipv6 { ipv6 } else { ipv4 };
+            let other_ip = if primary_ipv6 { ipv4 } else { ipv6 };
+            let mut listeners = Vec::new();
+            // The rejection control keeps another address queued after the
+            // first recycle, so the replacement family representative must
+            // remain protected through a second full-window decision.
+            let primary_count = if preceding_rejection { 5 } else { 4 };
+            for _ in 0..primary_count {
+                listeners.push(TcpListener::bind((primary_ip, 0)).await?);
+            }
+            let rejected_index = if preceding_rejection {
+                listeners.push(TcpListener::bind((other_ip, 0)).await?);
+                Some(primary_count)
+            } else {
+                None
+            };
+            let usable_index = listeners.len();
+            listeners.push(TcpListener::bind((other_ip, 0)).await?);
+            // Group by family, as real resolvers often do. Separate loopback
+            // ports let the test exercise independent same-family services.
+            let addresses = listeners
+                .iter()
+                .map(|listener| {
+                    let address = listener.local_addr()?;
+                    Ok(match address {
+                        SocketAddr::V4(address) if mapped_ipv4 => {
+                            SocketAddr::from((address.ip().to_ipv6_mapped(), address.port()))
+                        }
+                        _ => address,
+                    })
+                })
+                .collect::<std::io::Result<Vec<_>>>()?;
+            let expected = addresses[usable_index];
+            let upstream = address_pool_upstream(addresses[0].port());
+            let connected =
+                connect_approved_upstream(addresses.clone(), &DaemonSocketPolicy::default())
+                    .await?;
+            assert_eq!(connected.socket.peer_addr()?.port(), addresses[0].port());
+            assert_eq!(
+                connected.alternatives.front(),
+                Some(&addresses[rejected_index.unwrap_or(usable_index)]),
+                "the first protocol fallback must use the other network family"
+            );
+            let final_admitted = Arc::new(tokio::sync::Notify::new());
+            let mut peers = JoinSet::new();
+            for (index, listener) in listeners.into_iter().enumerate() {
+                let final_admitted = final_admitted.clone();
+                peers.spawn(async move {
+                    let (mut socket, _) = listener.accept().await?;
+                    read_address_connect(&mut socket).await?;
+                    if index + 1 == primary_count {
+                        // The final same-family peer requires recycling a full
+                        // four-socket window. Do not let a fast test runner
+                        // accept the useful response before that pressure.
+                        final_admitted.notify_one();
+                    }
+                    if index == usable_index {
+                        tokio::time::sleep(Duration::from_millis(1250)).await;
+                        final_admitted.notified().await;
+                        socket
+                            .write_all(b"HTTP/1.1 200 Established\r\n\r\n\0EARLY\xff")
+                            .await?;
+                    } else if Some(index) == rejected_index {
+                        socket.write_all(b"HTTP/1.1 502 Rejected\r\n\r\n").await?;
+                    }
+                    let mut payload = Vec::new();
+                    socket.read_to_end(&mut payload).await?;
+                    if index == usable_index {
+                        assert_eq!(payload, b"protected-family-payload");
+                        socket.write_all(&payload).await?;
+                        socket.shutdown().await?;
+                    } else {
+                        assert!(
+                            payload.is_empty(),
+                            "losing address received application bytes"
+                        );
+                    }
+                    Ok::<_, anyhow::Error>(())
+                });
+            }
+            tokio::time::timeout(Duration::from_secs(6), async {
+                let (mut socket, mut received) = finish_upstream_tunnel(
+                    connected,
+                    &upstream,
+                    "target.invalid",
+                    443,
+                    tokio::time::Instant::now() + Duration::from_secs(4),
+                )
+                .await?;
+                assert_eq!(socket.peer_addr()?.port(), expected.port());
+                assert_eq!(
+                    upstream_address_family(socket.peer_addr()?),
+                    upstream_address_family(expected)
+                );
+                socket.write_all(b"protected-family-payload").await?;
+                socket.shutdown().await?;
+                socket.read_to_end(&mut received).await?;
+                assert_eq!(received, b"\0EARLY\xffprotected-family-payload");
+                while let Some(result) = peers.join_next().await {
+                    result??;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn connect_address_inventory_excludes_duplicates_and_unapproved_routes() -> Result<()> {
         let (listeners, addresses) = address_pool(3).await?;
         let mapped = |address: SocketAddr| match address {
@@ -3969,6 +4110,31 @@ mod tests {
             );
         }
         (listener, queued, addr)
+    }
+
+    #[test]
+    fn mapped_ipv6_addresses_share_the_ipv4_establishment_family() {
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:1".parse().unwrap();
+        let ipv4: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let other_mapped: SocketAddr = "[::ffff:127.0.0.2]:3".parse().unwrap();
+        let ipv6: SocketAddr = "[::1]:4".parse().unwrap();
+        let other_ipv6: SocketAddr = "[::1]:5".parse().unwrap();
+        assert_eq!(
+            upstream_address_family(mapped),
+            upstream_address_family(ipv4)
+        );
+        assert_ne!(
+            upstream_address_family(mapped),
+            upstream_address_family(ipv6)
+        );
+        assert_eq!(
+            interleave_addresses(mapped, [ipv4, other_mapped, ipv6, other_ipv6].into_iter()),
+            [mapped, ipv6, ipv4, other_ipv6, other_mapped]
+        );
+        assert_eq!(
+            interleave_addresses(ipv6, [other_ipv6, mapped, ipv4, other_mapped].into_iter()),
+            [ipv6, mapped, other_ipv6, ipv4, other_mapped]
+        );
     }
 
     #[test]
