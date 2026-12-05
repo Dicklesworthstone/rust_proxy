@@ -881,14 +881,7 @@ impl ChainAcquisition {
         let rules = read_chain_rules(chain_name)?
             .with_context(|| format!("Acquired routing chain '{chain_name}' is missing"))?;
         anyhow::ensure!(
-            has_unique_marker(chain_name, &marker, &rules)
-                && rules
-                    .lines()
-                    .filter(|line| !line.trim().is_empty())
-                    .all(|line| {
-                        line.split_whitespace().eq(["-N", chain_name])
-                            || has_unique_marker(chain_name, &marker, line)
-                    }),
+            has_only_marker(chain_name, &marker, &rules),
             "Acquired routing chain '{chain_name}' does not contain exactly its readable ownership marker; preserving recovery evidence"
         );
         Ok(())
@@ -962,6 +955,28 @@ fn require_ownership_marker(chain_name: &str, ipset_name: &str, rules: &str) -> 
     anyhow::ensure!(
         has_unique_marker(chain_name, &ownership_marker(ipset_name), rules),
         "Refusing to modify unowned chain '{chain_name}' or its sets: no unique matching rust_proxy ownership marker for '{ipset_name}'. Stop an older daemon with the version that created its rules, or inspect and explicitly remove legacy/foreign resources before retrying"
+    );
+    Ok(())
+}
+
+fn has_only_marker(chain_name: &str, marker: &str, rules: &str) -> bool {
+    has_unique_marker(chain_name, marker, rules)
+        && rules
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .all(|line| {
+                line.split_whitespace().eq(["-N", chain_name])
+                    || has_unique_marker(chain_name, marker, line)
+            })
+}
+
+fn require_acquisition_chain(chain_name: &str, ipset_name: &str, allow_final: bool) -> Result<()> {
+    let rules = read_chain_rules(chain_name)?
+        .with_context(|| format!("Acquired routing chain '{chain_name}' is missing"))?;
+    anyhow::ensure!(
+        has_only_marker(chain_name, &acquisition_marker(ipset_name), &rules)
+            || allow_final && has_only_marker(chain_name, &ownership_marker(ipset_name), &rules),
+        "Refusing to modify acquired routing resources: chain '{chain_name}' no longer contains only its expected ownership marker"
     );
     Ok(())
 }
@@ -1101,7 +1116,7 @@ pub fn prepare_owned_routing(
     if let Err(error) = create_ipset(ipset_name) {
         // No successful set acquisition: in particular, an intervening foreign
         // set collision must not be destroyed by startup rollback.
-        return match remove_acquired_chain(chain_name, ipset_name) {
+        return match remove_acquired_chain(chain_name, ipset_name, false) {
             Ok(()) => Err(error.context("Failed creating owned routing set")),
             Err(rollback) => Err(anyhow::anyhow!(
                 "Failed creating owned routing set: {error}; owned-chain rollback failed: {rollback}"
@@ -1109,15 +1124,16 @@ pub fn prepare_owned_routing(
         };
     }
     if let Err(error) = record_acquisition(RoutingAcquisition::PrimarySet) {
-        return match rollback_acquired_routing(chain_name, ipset_name, &[ipset_name]) {
+        return match rollback_acquired_routing(chain_name, ipset_name, &[ipset_name], false) {
             Ok(()) => Err(error.context("Failed recording primary set acquisition")),
             Err(rollback) => Err(anyhow::anyhow!(
                 "Failed recording primary set acquisition: {error}; acquisition rollback failed: {rollback}"
             )),
         };
     }
+    require_acquisition_chain(chain_name, ipset_name, false)?;
     if let Err(error) = create_ipset(&temporary_name) {
-        return match rollback_acquired_routing(chain_name, ipset_name, &[ipset_name]) {
+        return match rollback_acquired_routing(chain_name, ipset_name, &[ipset_name], false) {
             Ok(()) => Err(error.context("Failed creating owned temporary set")),
             Err(rollback) => Err(anyhow::anyhow!(
                 "Failed creating owned temporary set: {error}; acquisition rollback failed: {rollback}"
@@ -1125,7 +1141,7 @@ pub fn prepare_owned_routing(
         };
     }
     if let Err(error) = record_acquisition(RoutingAcquisition::BothSets) {
-        return match rollback_acquired_routing(chain_name, ipset_name, &[ipset_name, &temporary_name]) {
+        return match rollback_acquired_routing(chain_name, ipset_name, &[ipset_name, &temporary_name], false) {
             Ok(()) => Err(error.context("Failed recording temporary set acquisition")),
             Err(rollback) => Err(anyhow::anyhow!(
                 "Failed recording temporary set acquisition: {error}; acquisition rollback failed: {rollback}"
@@ -1137,12 +1153,13 @@ pub fn prepare_owned_routing(
         ownership_rule(chain_name, ipset_name)
     );
     require_matching_backends()?;
+    require_acquisition_chain(chain_name, ipset_name, false)?;
     if let Err(error) = run_with_stdin("iptables-restore", &["--noflush", "--wait", "2"], &payload)
     {
         // Both sets were successfully acquired by this call. An ambiguous
         // final-marker outcome may leave either our pending or final marker;
         // rollback recognizes both without adopting any preexisting set.
-        return match rollback_acquired_routing(chain_name, ipset_name, &[ipset_name, &temporary_name]) {
+        return match rollback_acquired_routing(chain_name, ipset_name, &[ipset_name, &temporary_name], true) {
             Ok(()) => Err(error.context("Failed publishing routing ownership")),
             Err(rollback) => Err(anyhow::anyhow!(
                 "Failed publishing routing ownership: {error}; acquisition rollback failed: {rollback}"
@@ -1156,10 +1173,21 @@ fn rollback_acquired_routing(
     chain_name: &str,
     ipset_name: &str,
     acquired_sets: &[&str],
+    final_publication_attempted: bool,
 ) -> Result<()> {
     require_matching_backends()?;
+    // The checkpoint writer or final-marker command may have failed after an
+    // independent firewall change. Revalidate before the first set destruction.
+    require_acquisition_chain(chain_name, ipset_name, final_publication_attempted)?;
+    let mut present = Vec::new();
+    for &name in acquired_sets {
+        if let Some(snapshot) = read_ipset(name)? {
+            require_owned_set_shape(name, &snapshot)?;
+            present.push(name);
+        }
+    }
     let mut errors = Vec::new();
-    for name in acquired_sets {
+    for name in present {
         if let Err(error) = run("ipset", &["destroy", name]) {
             errors.push(format!(
                 "Failed rolling back acquired set '{name}': {error:#}"
@@ -1169,17 +1197,11 @@ fn rollback_acquired_routing(
     if !errors.is_empty() {
         bail!("{}", errors.join("; "));
     }
-    remove_acquired_chain(chain_name, ipset_name)
+    remove_acquired_chain(chain_name, ipset_name, final_publication_attempted)
 }
 
-fn remove_acquired_chain(chain_name: &str, ipset_name: &str) -> Result<()> {
-    let rules = read_chain_rules(chain_name)?
-        .with_context(|| format!("Acquired routing chain '{chain_name}' is missing"))?;
-    anyhow::ensure!(
-        has_unique_marker(chain_name, &ownership_marker(ipset_name), &rules)
-            || has_unique_marker(chain_name, &acquisition_marker(ipset_name), &rules),
-        "Refusing rollback of chain '{chain_name}': acquisition ownership is no longer identifiable"
-    );
+fn remove_acquired_chain(chain_name: &str, ipset_name: &str, allow_final: bool) -> Result<()> {
+    require_acquisition_chain(chain_name, ipset_name, allow_final)?;
     delete_chain_transaction(chain_name)
 }
 
@@ -1480,13 +1502,7 @@ pub(crate) fn inspect_rule_removal(
         // to OUTPUT. Extra rules are foreign changes, not recovery evidence.
         let marker = acquisition_marker(ipset_name);
         anyhow::ensure!(
-            rules
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .all(|line| {
-                    line.split_whitespace().eq(["-N", chain_name])
-                        || has_unique_marker(chain_name, &marker, line)
-                }),
+            has_only_marker(chain_name, &marker, &rules),
             "Refusing recovery of acquisition chain '{chain_name}' with unexpected rules"
         );
         anyhow::ensure!(
@@ -1554,7 +1570,7 @@ pub fn clear_recorded_rules(
         // Do not remove any OUTPUT jumps: startup never installed one. The
         // atomic delete refuses an unexpected reference while keeping the
         // marker intact, so a later retry retains its ownership evidence.
-        return remove_acquired_chain(chain_name, ipset_name)
+        return remove_acquired_chain(chain_name, ipset_name, false)
             .context("Failed removing recovered acquisition chain");
     }
     let mut errors = Vec::new();
@@ -1572,14 +1588,17 @@ pub fn clear_recorded_rules(
     {
         errors.push(format!("Failed detaching owned routing sets: {error:#}"));
     }
-    let mut commands = vec![("ipset", vec!["destroy", ipset_name])];
-    if ipset_name.len() <= 27 {
-        commands.push(("ipset", vec!["destroy", temporary_name.as_str()]));
-    }
-    for (program, args) in commands {
-        if let Err(err) = run(program, &args) {
-            if !is_missing(&err, program, false) {
-                errors.push(format!("{err:#}"));
+    // A previous attempt may already have released either name. A set that
+    // appears under it after inspection belongs to another creator.
+    for (name, present) in [
+        (ipset_name, removal.primary_present),
+        (temporary_name.as_str(), removal.temporary_present),
+    ] {
+        if present {
+            if let Err(err) = run("ipset", &["destroy", name]) {
+                if !is_missing(&err, "ipset", false) {
+                    errors.push(format!("{err:#}"));
+                }
             }
         }
     }
@@ -3761,6 +3780,7 @@ wait
                             "OWNED",
                             "owned_targets",
                             &["owned_targets", "owned_targets_tmp"],
+                            true,
                         ),
                         _ => unreachable!(),
                     })
@@ -4429,6 +4449,88 @@ wait
                         .iter()
                         .any(|command| { command.starts_with("ipset create owned_targets_tmp ") }));
                 }
+            });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn acquisition_preserves_changed_namespace_after_successful_or_failed_checkpoint() {
+        for checkpoint in [RoutingAcquisition::PrimarySet, RoutingAcquisition::BothSets] {
+            for fail_write in [false, true] {
+                FIREWALL_MODEL.with(|model| *model.borrow_mut() = model_fixture());
+                let after_change = RefCell::new(None);
+                let result = with_test_spawn(model_spawn, || {
+                    prepare_owned_routing("OWNED", "owned_targets", |stage| {
+                        if stage == checkpoint {
+                            FIREWALL_MODEL.with(|slot| {
+                                let mut model = slot.borrow_mut();
+                                model
+                                    .chains
+                                    .get_mut("OWNED")
+                                    .unwrap()
+                                    .push("-A OWNED -j ACCEPT".into());
+                                model
+                                    .sets
+                                    .insert("owned_targets".into(), set_of(&["203.0.113.77"]));
+                                *after_change.borrow_mut() = Some(model.clone());
+                            });
+                            anyhow::ensure!(!fail_write, "checkpoint write failed");
+                        }
+                        Ok(())
+                    })
+                });
+                let error = result.unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("ownership marker"),
+                    "{error:#}"
+                );
+                FIREWALL_MODEL.with(|model| {
+                    assert_eq!(&*model.borrow(), after_change.borrow().as_ref().unwrap())
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn teardown_does_not_destroy_a_new_set_under_a_released_name() -> Result<()> {
+        fn concurrent_set_creation(
+            program: &str,
+            args: &[&str],
+            payload: Option<&str>,
+        ) -> Result<String> {
+            let result = model_spawn(program, args, payload);
+            if program == "ipset" && args.first() == Some(&"list") && result.is_err() {
+                FIREWALL_MODEL.with(|slot| {
+                    slot.borrow_mut()
+                        .sets
+                        .insert(args[1].into(), set_of(&["203.0.113.77"]));
+                });
+            }
+            result
+        }
+        for (released, remaining) in [
+            ("owned_targets", "owned_targets_tmp"),
+            ("owned_targets_tmp", "owned_targets"),
+        ] {
+            let mut fixture = model_fixture();
+            fixture.chains.insert(
+                "OWNED".into(),
+                vec![ownership_rule("OWNED", "owned_targets")],
+            );
+            fixture.sets.insert(remaining.into(), HashSet::new());
+            FIREWALL_MODEL.with(|slot| *slot.borrow_mut() = fixture);
+            with_test_spawn(concurrent_set_creation, || {
+                clear_rules("OWNED", "owned_targets")
+            })?;
+            FIREWALL_MODEL.with(|slot| {
+                let model = slot.borrow();
+                let mut expected = model_fixture();
+                expected
+                    .sets
+                    .insert(released.into(), set_of(&["203.0.113.77"]));
+                assert_eq!(model.sets, expected.sets);
+                assert_eq!(model.chains, expected.chains);
             });
         }
         Ok(())
