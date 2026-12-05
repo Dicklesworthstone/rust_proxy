@@ -1575,15 +1575,20 @@ impl RuntimeState {
         })
     }
 
-    /// Check if enough time has passed for failback
-    pub async fn failback_delay_passed(&self, delay_secs: u64) -> bool {
-        let inner = self.inner.read().await;
-        inner
+    /// Monotonic deadline for this uninterrupted recovery window. An
+    /// unrepresentable delay cannot authorize a switch or arm a timer.
+    pub async fn failback_deadline(&self, delay_secs: u64) -> Option<Instant> {
+        self.inner
+            .read()
+            .await
             .recovery_detected_at
-            .map(|started| {
-                Instant::now().saturating_duration_since(started) >= Duration::from_secs(delay_secs)
-            })
-            .unwrap_or(false)
+            .and_then(|started| started.checked_add(Duration::from_secs(delay_secs)))
+    }
+
+    pub async fn failback_delay_passed(&self, delay_secs: u64) -> bool {
+        self.failback_deadline(delay_secs)
+            .await
+            .is_some_and(|deadline| deadline <= Instant::now())
     }
 
     /// Check if enough time has passed since last switch (flapping prevention)

@@ -871,7 +871,13 @@ async fn reconcile_health_routing(
 
     // Recovery can proceed as soon as the original's current probe succeeds,
     // but never from an older success while that probe is still pending.
-    if original_checked && check_and_perform_failback(config, state, runtime).await {
+    if original_checked {
+        publish_ready_failback(config, state, runtime).await;
+    }
+}
+
+async fn publish_ready_failback(config: &AppConfig, state: &StateStore, runtime: &RuntimeState) {
+    if check_and_perform_failback(config, state, runtime).await {
         let original = runtime.get_original_proxy().await;
         let effective = runtime.get_effective_proxy().await;
         tracing::info!(to = ?original, "Failback triggered - returning to original proxy");
@@ -1139,6 +1145,11 @@ impl<'a> HealthScheduler<'a> {
         next
     }
 
+    fn original_is_fresh(&self, now: Instant) -> bool {
+        self.original_index
+            .is_some_and(|i| self.schedules[i].observation(now) == Some(true))
+    }
+
     /// Advance the production scheduler through one published observation.
     /// None means this immutable configuration was superseded before commit.
     async fn step(&mut self) -> Option<usize> {
@@ -1146,7 +1157,25 @@ impl<'a> HealthScheduler<'a> {
             let now = Instant::now();
             let reserved = self.reserved_proxies(now).await;
             self.admit_due(&reserved, now);
-            let wake = self.next_wake(&reserved, now);
+            let mut wake = self.next_wake(&reserved, now);
+            if self.config.settings.auto_failback && self.original_is_fresh(now) {
+                let delay = self.config.settings.failback_delay_secs;
+                if let Some(deadline) = self.runtime.failback_deadline(delay).await {
+                    if deadline <= now {
+                        // Reload or the next probe can invalidate the evidence
+                        // while we wait for the generation's publication gate.
+                        let _generation = self.runtime.configuration_gate().write_owned().await;
+                        if !Arc::ptr_eq(self.config, &self.observed.borrow()) {
+                            return None;
+                        }
+                        if self.original_is_fresh(Instant::now()) {
+                            publish_ready_failback(self.config, self.state, self.runtime).await;
+                        }
+                        continue;
+                    }
+                    wake = Some(wake.map_or(deadline, |probe| probe.min(deadline)));
+                }
+            }
             let completed = tokio::select! {
                 result = self.checks.next(), if !self.checks.is_empty() => result,
                 _ = async {
@@ -2126,6 +2155,74 @@ mod tests {
             assert_eq!(runtime.get_effective_proxy().await.as_ref(), Some(expected));
             for server in servers {
                 server.await??;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failback_deadline_wakes_between_probes_and_rechecks_generation() -> Result<()> {
+        for reload_while_waiting in [false, true] {
+            let (primary_url, mut primary, primary_server) = pending_probe_server(1).await?;
+            let (backup, backup_server) =
+                response_server(b"HTTP/1.1 200 OK\r\n\r\n".to_vec()).await?;
+            let mut config = concurrent_probe_config(&primary_url, 2);
+            config.proxies[1].url = backup.url;
+            config.active_proxy = Some(config.proxies[0].id.clone());
+            config.settings.failback_delay_secs = 1;
+            let config = Arc::new(config);
+            let runtime = RuntimeState::new(config.active_proxy.clone());
+            runtime.failover_to(&config.proxies[1].id).await;
+            let (config_tx, config_rx) = watch::channel(config.clone());
+            let state = StateStore::new_for_testing();
+            let mut scheduler = HealthScheduler::new(&config, &config_rx, &state, &runtime).await;
+            assert_eq!(
+                timeout(Duration::from_secs(3), scheduler.step()).await?,
+                Some(1)
+            );
+            let recovered = tokio::spawn(async move {
+                let mut socket = primary.recv().await.context("original probe must start")?;
+                socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
+                Ok::<_, anyhow::Error>(())
+            });
+            assert_eq!(
+                timeout(Duration::from_secs(3), scheduler.step()).await?,
+                Some(0)
+            );
+            recovered.await??;
+            primary_server.await??;
+            backup_server.await??;
+            let deadline = runtime
+                .failback_deadline(1)
+                .await
+                .context("a successful original probe must arm recovery")?;
+
+            // Neither endpoint will be probed for another hour. Hold the
+            // gate across expiry to exercise the same wait as a real reload.
+            let gate = runtime.configuration_gate().write_owned().await;
+            let mut waiting = Box::pin(scheduler.step());
+            tokio::select! {
+                _ = &mut waiting => anyhow::bail!("unexpected probe before failback"),
+                _ = tokio::time::sleep_until(deadline + Duration::from_millis(20)) => {}
+            }
+            assert!(runtime.is_failed_over().await);
+            if reload_while_waiting {
+                config_tx.send_replace(Arc::new(config.as_ref().clone()));
+            }
+            drop(gate);
+            if reload_while_waiting {
+                assert_eq!(timeout(Duration::from_secs(2), waiting).await?, None);
+                assert!(runtime.is_failed_over().await);
+            } else {
+                tokio::select! {
+                    _ = waiting => anyhow::bail!("failback fabricated a probe result"),
+                    result = timeout(Duration::from_secs(2), async {
+                        while runtime.is_failed_over().await {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }) => result.context("failback waited for the hourly probe")?,
+                }
+                assert_eq!(runtime.get_effective_proxy().await, config.active_proxy);
             }
         }
         Ok(())
