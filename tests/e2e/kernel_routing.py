@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import platform
+import shlex
 import shutil
 import signal
 import socket
@@ -132,6 +133,94 @@ def service_credentials(caps=SERVICE_CAPS, ambient=True, uid=SERVICE_UID):
             f"--ambient-caps={selected if ambient else '-all'}", "--no-new-privs", "--"]
 
 
+def generated_post_stop(binary, env, scenario, uid=0):
+    """Execute the generated hook and identity, without pretending this is systemd."""
+    unit_path = WORK / f"{scenario}.service"
+    run(binary, "service", "generate", "--output", str(unit_path), "--user", str(uid),
+        "--group", str(uid), "--hardened", env=env)
+    directives = {}
+    for line in unit_path.read_text().splitlines():
+        if line and not line.startswith(("#", "[")):
+            name, value = line.split("=", 1)
+            directives.setdefault(name, []).append(value)
+    require(directives.get("User") == [str(uid)] and directives.get("Group") == [str(uid)],
+            "generated recovery hook changed the requested service identity")
+    for directive in ("ExecStartPre", "ExecStopPost"):
+        require(len(directives.get(directive, [])) == 1,
+                f"generated service must contain one {directive} command")
+    require(directives["ExecStopPost"][0]
+            == directives["ExecStartPre"][0] + " --recorded-only",
+            "post-stop must reuse pre-start's executable and restrict cleanup to receipts")
+    command = shlex.split(directives["ExecStopPost"][0])
+    # These fixture paths use the generator's quoted literal tokens, not shell
+    # evaluation. ':' disables environment expansion; '%%' represents one '%'.
+    require(command == [":" + binary.replace("%", "%%"), "cleanup-stale", "--recorded-only"],
+            f"post-stop command changed executable, arguments or failure handling: {command}")
+    command[0] = command[0][1:].replace("%%", "%")
+    post_env = {name: value for name, value in env.items()
+                if name not in ("RUST_PROXY_CONFIG", "RUST_PROXY_STATE_DIR", "XTABLES_LOCKFILE")}
+    for assignment in directives.get("Environment", []):
+        values = shlex.split(assignment)
+        require(len(values) == 1, "fixture expects one literal environment assignment")
+        name, value = values[0].split("=", 1)
+        post_env[name] = value.replace("%%", "%")
+    for name in ("RUST_PROXY_CONFIG", "RUST_PROXY_STATE_DIR"):
+        require(post_env.get(name) == env[name], f"post-stop lost the operator's {name}")
+    caps = " ".join("CAP_" + cap.upper() for cap in SERVICE_CAPS)
+    require(directives.get("AmbientCapabilities") == [caps]
+            and directives.get("CapabilityBoundingSet") == [caps]
+            and directives.get("NoNewPrivileges") == ["yes"],
+            "generated recovery permissions differ from the capability fixture")
+    return command, post_env
+
+
+def qualify_service_post_stop(binary, env, log, baseline, scenario, config_failure,
+                              command_prefix=(), expected_uid=0):
+    """A forced stop must restore direct traffic without starting another daemon."""
+    config = Path(env["RUST_PROXY_CONFIG"])
+    write_config(config, FIRST)
+    post_stop = generated_post_stop(binary, env, scenario, expected_uid)
+    qualify_daemon(binary, env, log, FIRST, baseline, signal.SIGKILL, scenario=scenario,
+                   command_prefix=command_prefix, expected_uid=expected_uid, post_stop=post_stop)
+    try:
+        with socket.create_connection(("selected.test", ORIGIN_PORT), timeout=2):
+            raise RuntimeError("SIGKILL control still reached the target through dead REDIRECT")
+    except OSError:
+        pass
+    print("PASS forced-stop control: retained REDIRECT blocks new target connections", flush=True)
+
+    # The receipt owns the old generation even if configuration disappeared or
+    # became invalid after startup. Preserve the input for later fixture stages.
+    saved_config = config.read_bytes()
+    if config_failure == "missing":
+        config.rename(config.with_name(f"{scenario}.saved.toml"))
+    else:
+        require(config_failure == "invalid", "unknown post-stop config failure")
+        config.write_text("[invalid configuration\n")
+    command, post_env = post_stop
+    previous_requests = log.read_bytes()
+    try:
+        result = json.loads(run(*command_prefix, *command, env=post_env))
+        require(result["cleared"] and result["ownership_source"] == "receipt",
+                f"post-stop did not recover the dead owner's receipt: {result}")
+        require(firewall() == baseline and not RECEIPT.exists() and not PID_FILE.exists(),
+                "post-stop changed foreign resources or left owned NAT/PID/receipt state")
+        exchange("selected.test", CLIENT, f"direct after {scenario} with {config_failure} config")
+        require(log.read_bytes() == previous_requests,
+                "post-stop direct control unexpectedly established a proxy tunnel")
+        repeated = json.loads(run(*command_prefix, *command, env=post_env))
+        require(not repeated["cleared"] and firewall() == baseline
+                and not RECEIPT.exists() and not PID_FILE.exists(),
+                "repeated post-stop without a receipt changed routing or failed idempotence")
+        print(f"PASS {scenario}: generated post-stop restored routing without restart; "
+              "missing receipt needs no valid config", flush=True)
+    finally:
+        config.write_bytes(saved_config)
+        if expected_uid != 0:
+            os.chown(config, OPERATOR_UID, OPERATOR_UID)
+            config.chmod(0o600)
+
+
 def operator_files(env, require_state=True):
     paths = [Path(env["RUST_PROXY_CONFIG"]), Path(env["RUST_PROXY_STATE_DIR"]) / "runtime.json"]
     state = Path(env["RUST_PROXY_STATE_DIR"]) / "state.json"
@@ -219,6 +308,9 @@ def qualify_capability_service(binary, original_env, log, baseline):
     operator_files(env)
     require(firewall() == baseline and not RECEIPT.exists() and not PID_FILE.exists(),
             "custom-user graceful shutdown left owned resources")
+    qualify_service_post_stop(binary, env, log, baseline, "post-stop-capability", "missing",
+                              command_prefix=credentials, expected_uid=SERVICE_UID)
+    operator_files(env)
     installation = subprocess.run([*credentials, binary, "service", "install"], env=env,
                                   text=True, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, timeout=10)
@@ -368,6 +460,15 @@ def qualify_foreign_acquisition(binary, env, config, baseline, mode):
         require(not RECEIPT.exists(), "preexisting foreign chain acquired an ownership receipt")
     receipt_bytes = RECEIPT.read_bytes() if RECEIPT.exists() else None
     require(firewall() == expected, f"{mode} acquisition changed foreign firewall state")
+    if receipt_bytes is not None:
+        command, post_env = generated_post_stop(binary, env, f"foreign-post-stop-{mode}")
+        rejected = subprocess.run(command, env=post_env, text=True, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, timeout=15)
+        require(rejected.returncode > 0 and firewall() == expected
+                and RECEIPT.read_bytes() == receipt_bytes,
+                f"generated post-stop accepted or changed a foreign chain: {rejected.stdout}")
+        print("PASS generated post-stop preserves foreign acquisition and reports failure",
+              flush=True)
     rejected_command(binary, env, "cleanup-stale", f"{mode} foreign-chain cleanup")
     require(firewall() == expected
             and (RECEIPT.read_bytes() if RECEIPT.exists() else None) == receipt_bytes,
@@ -647,6 +748,7 @@ def isolated(binary, namespace_fds):
             exchange("selected.test", CLIENT, "direct after shutdown")
             print("PASS clean teardown with foreign firewall rules and members preserved")
 
+            qualify_service_post_stop(binary, env, log, baseline, "post-stop-root", "invalid")
             qualify_capability_service(binary, env, log, baseline)
 
             for failure in ("invalid", "missing"):
@@ -851,7 +953,7 @@ def qualify_target_withdrawal(binary, daemon, env, log, ipset, expected):
 
 def qualify_daemon(binary, env, log, resources, baseline, stop_signal,
                    scenario=None, output_drift=None, verify_target_withdrawal=False,
-                   command_prefix=(), expected_uid=0, verify_operator=False):
+                   command_prefix=(), expected_uid=0, verify_operator=False, post_stop=None):
     chain, ipset, listen_port = resources
     scenario = scenario or chain
     # Exercise normal custom-domain onboarding, including the canonical name
@@ -915,6 +1017,17 @@ def qualify_daemon(binary, env, log, resources, baseline, stop_signal,
                         and Path(receipt["config_path"]) == Path(env["RUST_PROXY_CONFIG"])
                         and (receipt["chain_name"], receipt["ipset_name"], receipt["listen_port"])
                         == resources, "PID or firewall receipt disagrees with running generation")
+                if post_stop is not None:
+                    command, post_env = post_stop
+                    rejected = subprocess.run([*command_prefix, *command], env=post_env,
+                                              text=True, stdout=subprocess.PIPE,
+                                              stderr=subprocess.STDOUT, timeout=10)
+                    require(rejected.returncode > 0 and RECEIPT.read_bytes() == receipt_bytes
+                            and int(PID_FILE.read_text()) == daemon.pid
+                            and firewall() == (rules, members),
+                            "generated post-stop altered a live daemon's ownership or routing")
+                    print("PASS generated post-stop refuses a live owner without mutation",
+                          flush=True)
                 if expected_uid != 0:
                     credentials = dict(line.split(":", 1) for line in
                                        Path(f"/proc/{daemon.pid}/status").read_text().splitlines())

@@ -417,6 +417,14 @@ Missing ownership evidence and removal failures are reported instead of claiming
 success. Invoked automatically by the systemd unit's `ExecStartPre`; safe to run
 manually.
 
+`cleanup-stale --recorded-only` recovers only resources named by a valid private
+firewall ownership record. When no record exists, it succeeds without loading
+configuration, interpreting a legacy pidfile, or probing the firewall. It still
+holds the ownership lock and refuses live owners, corrupt records, and foreign
+resources. A recorded cleanup failure remains an error and retains evidence for
+retry. This mode is used by the service's post-stop recovery hook; manual and
+pre-start cleanup retain legacy configuration-based recovery.
+
 Before its first firewall mutation, the daemon records its chain, ipset, listener
 port, configuration path, and process/boot identity in
 `/run/rust_proxy.firewall.json`. Initial publication cannot replace an existing
@@ -833,6 +841,14 @@ time; already admitted connections retain their captured configuration.
 ## Running as a systemd Service
 
 For production deployments, run rust_proxy as a systemd service for automatic startup and restart on failure.
+
+Generated and bundled units run `cleanup-stale --recorded-only` in `ExecStopPost`.
+This removes recorded redirects after a crash, forced stop, stop timeout, or
+partially failed startup even when no restart follows. Recovery shares the
+daemon's executable, paths, and permissions, and reports failures to systemd.
+Existing installations need the updated unit: rerun `service install --replace`
+with the same config and state paths, or regenerate your custom unit and reload
+systemd.
 
 ### Installation
 

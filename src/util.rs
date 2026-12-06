@@ -1222,6 +1222,8 @@ Type=notify
 NotifyAccess=main
 ExecStart={binary} daemon
 ExecStartPre={binary} cleanup-stale
+# Recover owned routing after a crash or forced stop, even without a restart.
+ExecStopPost={binary} cleanup-stale --recorded-only
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
@@ -1230,7 +1232,7 @@ TimeoutStopSec=30
 User={user}
 Group={group}
 
-# Config file read by the daemon and cleanup command
+# Config/state identity shared by the daemon and recovery commands
 Environment={config}
 Environment={state}
 # Optional credentials used by --username-env and --password-env
@@ -2299,6 +2301,7 @@ mod tests {
             "Type=notify",
             "NotifyAccess=main",
             "ExecStartPre=\":/usr/local/bin/rust_proxy\" cleanup-stale",
+            "ExecStopPost=\":/usr/local/bin/rust_proxy\" cleanup-stale --recorded-only",
             "ExecStart=\":/usr/local/bin/rust_proxy\" daemon",
             "ExecReload=/bin/kill -HUP $MAINPID",
             "EnvironmentFile=-/etc/rust_proxy.env",
@@ -2398,6 +2401,20 @@ mod tests {
         // The shipped root service and generated hardened service need the
         // same permissions. Prevent either installation path from drifting.
         let shipped = include_str!("../rust_proxy.service");
+        for unit in [&service[..], shipped] {
+            let start_recovery = unit
+                .lines()
+                .find_map(|line| line.strip_prefix("ExecStartPre="))
+                .context("Service lacks pre-start recovery")?;
+            let stop_recovery: Vec<_> = unit
+                .lines()
+                .filter_map(|line| line.strip_prefix("ExecStopPost="))
+                .collect();
+            assert_eq!(stop_recovery, [format!("{start_recovery} --recorded-only")]);
+            assert!(!start_recovery.contains("-:/"));
+            assert!(!start_recovery.starts_with('-'));
+            assert!(!start_recovery.starts_with("\"-"));
+        }
         for directive in [
             "Type=",
             "NotifyAccess=",
@@ -2438,6 +2455,7 @@ mod tests {
                     "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE CAP_CHOWN",
                     "NoNewPrivileges=yes",
                     "Environment=\"RUST_PROXY_CONFIG=/etc/rust_proxy/custom.toml\"",
+                    "ExecStopPost=\":/opt/rust_proxy/bin/rust_proxy\" cleanup-stale --recorded-only",
                 ] {
                     assert_eq!(
                         service.lines().filter(|line| *line == required).count(),
@@ -2483,6 +2501,11 @@ mod tests {
         assert!(service
             .lines()
             .any(|line| line == format!("ExecStartPre=\":{}\" cleanup-stale", binary.display())));
+        assert!(service.lines().any(|line| line
+            == format!(
+                "ExecStopPost=\":{}\" cleanup-stale --recorded-only",
+                binary.display()
+            )));
         Ok(())
     }
 
@@ -2502,6 +2525,7 @@ mod tests {
         for required in [
             r#"ExecStart=":/opt/rust proxy/$HOME/%%i;tool" daemon"#,
             r#"ExecStartPre=":/opt/rust proxy/$HOME/%%i;tool" cleanup-stale"#,
+            r#"ExecStopPost=":/opt/rust proxy/$HOME/%%i;tool" cleanup-stale --recorded-only"#,
             r#"Environment="RUST_PROXY_CONFIG=/etc/proxy \"quoted\"\\$HOME/%%i/config.toml""#,
             r#"ReadWritePaths="/etc/proxy \"quoted\"\\$HOME/%%i""#,
             r#"Environment="XTABLES_LOCKFILE=/run/xtables.lock""#,

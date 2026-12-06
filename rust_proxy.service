@@ -19,6 +19,9 @@ ExecStart=/usr/local/bin/rust_proxy daemon
 # Post-crash recovery: clear stale rules/pidfile before starting (idempotent;
 # refuses while a live daemon holds the pidfile).
 ExecStartPre=/usr/local/bin/rust_proxy cleanup-stale
+# Recover only recorded ownership after crashes, stop timeouts or failed startup.
+# Run even when there is no restart; preserve cleanup failures in service status.
+ExecStopPost=/usr/local/bin/rust_proxy cleanup-stale --recorded-only
 ExecReload=/bin/kill -HUP $MAINPID
 
 # Retry a failed daemon after five seconds.
