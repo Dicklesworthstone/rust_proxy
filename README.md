@@ -436,8 +436,10 @@ also permits cleanup when the configuration is missing or invalid. Direct daemon
 startup performs this recovery before watching or validating the requested
 configuration and before connecting to systemd's readiness socket. Errors in
 these admission steps do not prevent recovery of the predecessor's recorded
-redirects. Failed removal keeps the record and pidfile for a later
-retry. Reused PIDs and unreaped
+redirects. Cleanup finalizes kernel resources first, then verifies and removes
+the owned pidfile, and releases the record last. A changed, malformed, symlinked,
+or unreadable pidfile stops finalization and preserves the record for a safe
+retry, even if kernel teardown already succeeded. Reused PIDs and unreaped
 exited processes do not count as live owners; a record from a previous boot
 does not authorize changing the current boot's kernel objects.
 

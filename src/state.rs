@@ -18,13 +18,18 @@ const MAX_STATE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// without blocking on a FIFO or reading an unbounded device. The byte limit
 /// also covers files that grow after the metadata check.
 fn read_persisted_bytes(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
 
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY)
         .open(path)?;
+    read_persisted_file(file, limit)
+}
+
+fn read_persisted_file(file: fs::File, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(std::io::Error::new(
@@ -1914,7 +1919,11 @@ where
 /// "no usable record").
 pub fn read_pidfile(path: &std::path::Path) -> Option<u32> {
     let bytes = read_persisted_bytes(path, 64).ok()?;
-    let content = std::str::from_utf8(&bytes).ok()?;
+    parse_pidfile(&bytes)
+}
+
+fn parse_pidfile(bytes: &[u8]) -> Option<u32> {
+    let content = std::str::from_utf8(bytes).ok()?;
     content
         .trim()
         .parse::<u32>()
@@ -1955,6 +1964,39 @@ pub fn remove_pidfile(path: &std::path::Path) -> Result<()> {
             Err(error).with_context(|| format!("Failed removing daemon pidfile {}", path.display()))
         }
     }
+}
+
+/// Finalize only the expected PID while holding the daemon ownership lock.
+/// An absent file is already clean; invalid or changed evidence must prevent
+/// release of the firewall receipt so a later cleanup can retry safely.
+pub fn remove_owned_pidfile(path: &std::path::Path, expected_pid: u32) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let inspect = || {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY)
+            .open(path)?;
+        read_persisted_file(file, 64)
+    };
+    let bytes = match inspect() {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "Cannot verify daemon pidfile {} before removal",
+                    path.display()
+                )
+            });
+        }
+    };
+    anyhow::ensure!(
+        parse_pidfile(&bytes) == Some(expected_pid),
+        "Daemon pidfile {} no longer identifies expected owner {expected_pid}; preserving it and recovery evidence",
+        path.display()
+    );
+    remove_pidfile(path)
 }
 
 /// True when `pid` refers to a live process. `kill(pid, 0)` returns EPERM
@@ -4425,6 +4467,61 @@ mod tests {
         fs::create_dir(&not_a_file)?;
         assert!(remove_pidfile(&not_a_file).is_err());
         assert!(not_a_file.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn owned_pidfile_cleanup_is_strict_and_idempotent() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let work = tempfile::tempdir()?;
+        let owned = work.path().join("owned.pid");
+        remove_owned_pidfile(&owned, 4242)?;
+        write_pidfile(&owned, 4242)?;
+        remove_owned_pidfile(&owned, 4242)?;
+        assert!(!owned.exists());
+        remove_owned_pidfile(&owned, 4242)?;
+
+        let oversized = [b'1'; 65];
+        let cases: [(&str, &[u8]); 7] = [
+            ("changed", b"4243\n"),
+            ("malformed", b"not-a-pid\n"),
+            ("zero", b"0\n"),
+            ("negative", b"-1\n"),
+            ("out-of-range", b"2147483648\n"),
+            ("invalid-utf8", &[0xff, b'\n']),
+            ("oversized", &oversized),
+        ];
+        for (case, bytes) in cases {
+            let path = work.path().join(format!("{case}.pid"));
+            fs::write(&path, bytes)?;
+            assert!(remove_owned_pidfile(&path, 4242).is_err(), "{case}");
+            assert_eq!(
+                fs::read(&path)?,
+                bytes,
+                "{case}: changed evidence was removed"
+            );
+        }
+
+        let directory = work.path().join("directory.pid");
+        fs::create_dir(&directory)?;
+        assert!(remove_owned_pidfile(&directory, 4242).is_err());
+        assert!(directory.is_dir());
+
+        // Neither a matching target nor an absent target makes a replaced
+        // PID symlink safe to remove. Ordinary state-file aliases still work.
+        let target = work.path().join("target.pid");
+        write_pidfile(&target, 4242)?;
+        for (name, destination) in [
+            ("matching-link.pid", target.clone()),
+            ("dangling-link.pid", work.path().join("missing.pid")),
+        ] {
+            let path = work.path().join(name);
+            symlink(&destination, &path)?;
+            assert!(remove_owned_pidfile(&path, 4242).is_err(), "{name}");
+            assert_eq!(fs::read_link(&path)?, destination);
+        }
+        assert_eq!(read_pidfile(&target), Some(4242));
         Ok(())
     }
 

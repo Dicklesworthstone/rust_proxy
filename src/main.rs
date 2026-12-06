@@ -1982,14 +1982,14 @@ fn cleanup_stale_locked(
                     receipt.as_ref().and_then(|receipt| receipt.acquisition),
                 )?;
             }
-            // Keep the receipt and PID intact after any failed kernel cleanup.
-            // A later retry must still know the old names, including when the
-            // operator has selected an entirely different configuration file.
+            // Release the receipt last. If the PID changed or cannot be
+            // removed after kernel teardown, retain the names and owner needed
+            // for a receipt-only retry with missing or invalid configuration.
+            if let Some(pid) = pidfile_pid.or(owner_pid) {
+                state::remove_owned_pidfile(pid_path, pid)?;
+            }
             if let Some(receipt) = &receipt {
                 receipt.remove(receipt_path, ownership)?;
-            }
-            if pidfile_pid.is_some() {
-                state::remove_pidfile(pid_path)?;
             }
             tracing::info!(chain_name, ipset_name, "Recovered stale firewall ownership");
             emit(serde_json::json!({
@@ -5355,7 +5355,8 @@ impl DaemonResources {
         // potentially slow cleanup. Its on-disk receipt survives every error
         // until a later owner successfully removes the recorded resources.
         let pid_written = std::mem::take(&mut self.pid_written);
-        if let Some(receipt) = self.firewall.take() {
+        let receipt = self.firewall.take();
+        if let Some(receipt) = &receipt {
             anyhow::ensure!(
                 std::mem::take(&mut self.firewall_started),
                 "Firewall preparation did not establish ownership; retaining receipt {} and PID file {} for inspection and cleanup-stale recovery",
@@ -5363,14 +5364,19 @@ impl DaemonResources {
                 self.pid_path.display()
             );
             iptables::clear_rules(&receipt.chain_name, &receipt.ipset_name)?;
+        }
+        if pid_written {
+            state::remove_owned_pidfile(&self.pid_path, std::process::id())?;
+        }
+        // Keep recovery evidence until every owned resource is finalized.
+        // Both in-memory fields were already consumed, so Drop cannot repeat
+        // a failed cleanup while the next owner retains an on-disk receipt.
+        if let Some(receipt) = receipt {
             let ownership = self
                 .ownership
                 .as_ref()
                 .context("Missing firewall ownership lock")?;
             receipt.remove(&self.receipt_path, ownership)?;
-        }
-        if pid_written && state::read_pidfile(&self.pid_path) == Some(std::process::id()) {
-            state::remove_pidfile(&self.pid_path)?;
         }
         Ok(())
     }
@@ -10575,6 +10581,8 @@ mod tests {
         static CLEANUP_FAIL_DESTROY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static CLEANUP_JUMP_PRESENT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
         static CLEANUP_PAYLOADS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        static PID_FINALIZATION_OBSTRUCTION: std::cell::RefCell<Option<(PathBuf, PathBuf)>> = const { std::cell::RefCell::new(None) };
+        static PID_FINALIZATION_KERNEL_CLEARED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     struct CleanupReceiptFixture {
@@ -10991,6 +10999,132 @@ mod tests {
         fixture.cleanup(None)?;
         assert!(!fixture.receipt_path.exists());
         assert!(!fixture.pid_path.exists());
+        Ok(())
+    }
+
+    fn pid_finalization_failure_backend(
+        program: &str,
+        args: &[&str],
+        payload: Option<&str>,
+    ) -> Result<String> {
+        if PID_FINALIZATION_KERNEL_CLEARED.with(|cleared| cleared.get()) {
+            // The failed PID finalization occurs after complete kernel
+            // teardown. A later retry must observe absence, not destroy a
+            // second pretend copy of the previous routing generation.
+            return match (program, args) {
+                ("iptables", ["-t", "nat", "-S", "RECORDED_CHAIN"]) => {
+                    receipt_cleanup_backend(program, args, payload)?;
+                    Err(iptables::test_command_failure(
+                        "iptables",
+                        1,
+                        "No chain/target/match by that name",
+                    ))
+                }
+                ("ipset", ["list", "recorded_targets" | "recorded_targets_tmp"]) => {
+                    receipt_cleanup_backend(program, args, payload)?;
+                    Err(iptables::test_command_failure(
+                        "ipset",
+                        1,
+                        "The set with the given name does not exist",
+                    ))
+                }
+                _ => bail!("cleanup retried a completed kernel mutation: {program} {args:?}"),
+            };
+        }
+        let result = receipt_cleanup_backend(program, args, payload)?;
+        if program == "iptables-restore"
+            && payload == Some("*nat\n-F RECORDED_CHAIN\n-X RECORDED_CHAIN\nCOMMIT\n")
+        {
+            PID_FINALIZATION_KERNEL_CLEARED.with(|cleared| cleared.set(true));
+            let (pid_path, saved_pid) = PID_FINALIZATION_OBSTRUCTION
+                .with(|obstruction| obstruction.borrow_mut().take())
+                .context("Missing PID finalization failure injection")?;
+            // Keep the actual PID bytes. A directory at the just-inspected
+            // path makes finalization fail deterministically even as root.
+            std::fs::rename(&pid_path, &saved_pid)?;
+            std::fs::create_dir(&pid_path)?;
+        }
+        Ok(result)
+    }
+
+    #[test]
+    fn failed_pid_finalization_retains_receipt_and_retries_after_kernel_teardown() -> Result<()> {
+        for daemon_resources in [false, true] {
+            let mut fixture = CleanupReceiptFixture::new()?;
+            // A standalone retry represents the exited owner's identity;
+            // the PID bytes remain this process's PID for the resource guard.
+            fixture.receipt.identity.start_ticks += 1;
+            fixture.publish(true)?;
+            std::fs::write(&fixture.receipt.config_path, "[invalid configuration\n")?;
+            fixture.prepare_backend(false);
+            let original_receipt = std::fs::read(&fixture.receipt_path)?;
+            let original_pid = std::fs::read(&fixture.pid_path)?;
+            let saved_pid = fixture.pid_path.with_extension("saved");
+            let obstruction = fixture.pid_path.with_extension("obstruction");
+            PID_FINALIZATION_KERNEL_CLEARED.with(|cleared| cleared.set(false));
+            PID_FINALIZATION_OBSTRUCTION.with(|path| {
+                *path.borrow_mut() = Some((fixture.pid_path.clone(), saved_pid.clone()));
+            });
+            let recover = || {
+                cleanup_stale_owned(
+                    None,
+                    &fixture.pid_path,
+                    &fixture.lock_path,
+                    &fixture.receipt_path,
+                    true,
+                    &OutputDispatcher::from_flags(true, false, None),
+                )
+            };
+            let failure = iptables::with_test_spawn(pid_finalization_failure_backend, || {
+                if !daemon_resources {
+                    return recover();
+                }
+                let mut resources = fixture.startup_resources()?;
+                resources.firewall = Some(fixture.receipt.clone());
+                resources.firewall_started = true;
+                resources.pid_written = true;
+                let result = resources.cleanup();
+                let commands_before_drop =
+                    CLEANUP_COMMANDS.with(|commands| commands.borrow().len());
+                drop(resources);
+                CLEANUP_COMMANDS.with(|commands| {
+                    assert_eq!(
+                        commands.borrow().len(),
+                        commands_before_drop,
+                        "Drop repeated a failed cleanup"
+                    );
+                });
+                result
+            })
+            .unwrap_err();
+            assert!(
+                format!("{failure:#}").contains("Cannot verify daemon pidfile"),
+                "daemon_resources={daemon_resources}: {failure:#}"
+            );
+            assert!(fixture.pid_path.is_dir());
+            assert_eq!(std::fs::read(&saved_pid)?, original_pid);
+            assert_eq!(std::fs::read(&fixture.receipt_path)?, original_receipt);
+            assert!(state::DaemonOwnership::acquire(&fixture.lock_path).is_ok());
+            assert!(PID_FINALIZATION_KERNEL_CLEARED.with(|cleared| cleared.get()));
+
+            std::fs::rename(&fixture.pid_path, &obstruction)?;
+            std::fs::rename(&saved_pid, &fixture.pid_path)?;
+            CLEANUP_COMMANDS.with(|commands| commands.borrow_mut().clear());
+            CLEANUP_PAYLOADS.with(|payloads| payloads.borrow_mut().clear());
+            iptables::with_test_spawn(pid_finalization_failure_backend, recover)?;
+
+            assert!(!fixture.receipt_path.exists());
+            assert!(!fixture.pid_path.exists());
+            assert!(obstruction.is_dir());
+            CLEANUP_PAYLOADS.with(|payloads| assert!(payloads.borrow().is_empty()));
+            CLEANUP_COMMANDS.with(|commands| {
+                assert!(!commands.borrow().is_empty());
+                assert!(commands.borrow().iter().all(|(program, args)| {
+                    program == "iptables" && args == &["-t", "nat", "-S", "RECORDED_CHAIN"]
+                        || program == "ipset" && args.first().is_some_and(|arg| arg == "list")
+                }));
+            });
+        }
         Ok(())
     }
 
