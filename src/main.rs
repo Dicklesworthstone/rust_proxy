@@ -445,9 +445,11 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     let result = runtime.block_on(async_main());
-    // Native DNS and filesystem work can outlive an async timeout. These
-    // blocking workers must not hold process exit forever after shutdown.
-    runtime.shutdown_timeout(Duration::from_secs(3));
+    // Each command awaits its required work. In particular, the daemon has
+    // already drained tunnels, cleaned up routing and awaited its final flush.
+    // A native read abandoned at its deadline can never contribute a result;
+    // waiting for it here adds a second grace period to the stop signal.
+    runtime.shutdown_background();
     result
 }
 
@@ -6025,7 +6027,7 @@ async fn run_daemon() -> Result<()> {
     }
     // A cancelled flush caller leaves its owned persistence worker intact.
     // Bound shutdown even if that worker is stuck in native filesystem I/O;
-    // runtime shutdown below main's block_on bounds the remaining wait for it.
+    // main exits after the final publication without waiting for detached I/O.
     let flush_result = match tokio::time::timeout(Duration::from_secs(3), state.flush()).await {
         Ok(result) => result,
         Err(error) => {

@@ -636,7 +636,7 @@ fn shutdown_with_signal(child: &mut Child, signal: &str) -> Result<std::process:
             Ok(None) => {
                 if std::time::Instant::now() > deadline {
                     let _ = child.kill();
-                    anyhow::bail!("daemon did not shut down within 5s of SIGTERM");
+                    anyhow::bail!("daemon did not shut down within 5s of {signal}");
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -1057,7 +1057,6 @@ async fn stalled_config_reload_preserves_traffic_and_cancels_before_cleanup() ->
                 .await
                 .context("applied upstream stopped forwarding during stalled config reload")??;
             anyhow::ensure!(echoed == PAYLOAD, "stalled reload changed tunnel bytes");
-            drop(client);
             anyhow::ensure!(
                 applied.get_requests().len() > before && requested.get_requests().is_empty(),
                 "unread configuration reached forwarding before publication"
@@ -1072,6 +1071,13 @@ async fn stalled_config_reload_preserves_traffic_and_cancels_before_cleanup() ->
                 anyhow::ensure!(hup.status.success(), "repeat reload signal failed");
             }
             shutdown_with_signal(&mut child, if locked_recheck { "-INT" } else { "-TERM" })?;
+            // Keep an established tunnel open across the signal so the
+            // native read and the tunnel drain always exercise the same stop.
+            let mut byte = [0];
+            anyhow::ensure!(
+                tokio::time::timeout(Duration::from_secs(1), client.read(&mut byte)).await?? == 0,
+                "daemon left the established tunnel open after shutdown"
+            );
             anyhow::ensure!(
                 read_stderr(&stderr_path).contains("test mode: skipping iptables cleanup"),
                 "configuration I/O prevented the daemon from reaching owned cleanup"
