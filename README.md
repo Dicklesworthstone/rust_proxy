@@ -635,11 +635,13 @@ rotation. Round-robin and weighted probes make an independent diagnostic choice
 from observed eligible proxies; they do not predict the daemon's next scheduler
 turn or alter its scheduling state.
 
-TCP connection, CONNECT writes and responses, and TLS negotiation each use the
-configured health-check timeout, capped at ten seconds. TLS trust loading shares
-the asynchronous health-check loader, so stalled certificate I/O cannot bypass
-the TLS deadline. This is an explicit upstream probe, not proof that the kernel
-would intercept the destination; use `test` for routing evidence.
+For a proxy with several DNS addresses, `trace` tries each eligible address
+through TCP, proxy TLS (when configured), and the CONNECT response. Those
+attempts share the configured health-check timeout, capped at ten seconds.
+The reported peer and phase timings belong to the address that established
+the tunnel. An HTTP 407 ends the attempt for that proxy. With `--tls`, the
+origin handshake runs inside the established tunnel with its own timeout.
+Use `test` to inspect whether the machine's routing rules cover the destination.
 
 ### `rust_proxy check --validate-health-target`
 

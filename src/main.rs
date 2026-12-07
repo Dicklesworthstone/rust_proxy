@@ -4090,7 +4090,11 @@ fn trace_connect_steps(
                 "Sent CONNECT for {}:{}{}",
                 target.host,
                 target.port,
-                if upstream.username.is_some() { " (with auth)" } else { "" }
+                if upstream.username.is_some() {
+                    " (with auth)"
+                } else {
+                    ""
+                }
             ),
         ),
         (
@@ -4362,39 +4366,72 @@ async fn trace_cmd(target: &str, tls: bool, output: &OutputDispatcher) -> Result
     };
     let result = proxy::probe_upstream_addresses(&upstream, started + timeout, |socket| {
         race.attempt(socket)
-    }).await;
+    })
+    .await;
     let (upstream_socket, early_bytes) = match result {
         Ok((socket, early, status, progress)) => {
-            trace_connect_steps(&mut steps, started, TraceConnectObservation {
-                progress, ended: Instant::now(), error: None, auth_rejected: false,
-            }, Some(status), &target, &upstream);
+            trace_connect_steps(
+                &mut steps,
+                started,
+                TraceConnectObservation {
+                    progress,
+                    ended: Instant::now(),
+                    error: None,
+                    auth_rejected: false,
+                },
+                Some(status),
+                &target,
+                &upstream,
+            );
             (socket, early)
         }
         Err(error) => {
             let now = Instant::now();
-            let mut observed = race.observation.into_inner().unwrap_or(TraceConnectObservation {
-                progress: TraceConnectProgress::default(), ended: now, error: None, auth_rejected: false,
-            });
+            let mut observed = race
+                .observation
+                .into_inner()
+                .unwrap_or(TraceConnectObservation {
+                    progress: TraceConnectProgress::default(),
+                    ended: now,
+                    error: None,
+                    auth_rejected: false,
+                });
             if observed.error.is_none() {
                 observed.ended = now;
                 let detail = if observed.progress.address.is_none() {
                     error.to_string()
                 } else if proxy::is_timeout(&error) {
-                    "Timed out waiting for a usable CONNECT tunnel across the proxy's addresses".to_owned()
+                    "Timed out waiting for a usable CONNECT tunnel across the proxy's addresses"
+                        .to_owned()
                 } else {
                     "No address completed CONNECT; this was the furthest observed phase".to_owned()
                 };
                 observed.error = Some(detail);
             }
             trace_connect_steps(&mut steps, started, observed, None, &target, &upstream);
-            push_trace_skip(&mut steps, "TLS handshake", "Skipped due to CONNECT failure");
-            return finish_trace_report(&TraceReport {
-                success: false,
-                input: target.input.clone(),
-                target: TraceTargetInfo { host: target.host.clone(), port: target.port, scheme: target.scheme.clone() },
-                resolved_ips, dns_error, selection, proxy: Some(proxy_info), steps,
-                total_ms: overall_start.elapsed().as_millis() as u64,
-            }, output);
+            push_trace_skip(
+                &mut steps,
+                "TLS handshake",
+                "Skipped due to CONNECT failure",
+            );
+            return finish_trace_report(
+                &TraceReport {
+                    success: false,
+                    input: target.input.clone(),
+                    target: TraceTargetInfo {
+                        host: target.host.clone(),
+                        port: target.port,
+                        scheme: target.scheme.clone(),
+                    },
+                    resolved_ips,
+                    dns_error,
+                    selection,
+                    proxy: Some(proxy_info),
+                    steps,
+                    total_ms: overall_start.elapsed().as_millis() as u64,
+                },
+                output,
+            );
         }
     };
 
@@ -7449,7 +7486,11 @@ mod tests {
             let responding = TcpListener::bind("127.0.0.1:0").await?;
             let untouched = TcpListener::bind("127.0.0.1:0").await?;
             let responding_address = responding.local_addr()?;
-            let addresses = vec![silent.local_addr()?, responding_address, untouched.local_addr()?];
+            let addresses = vec![
+                silent.local_addr()?,
+                responding_address,
+                untouched.local_addr()?,
+            ];
             let target = parse_trace_target("https://example.test:8443")?;
             let upstream = proxy::UpstreamProxy {
                 id: "trace-fixture".into(),
@@ -7469,7 +7510,11 @@ mod tests {
                 let (mut socket, _) = silent.accept().await?;
                 let mut bytes = Vec::new();
                 socket.read_to_end(&mut bytes).await?;
-                assert_eq!(bytes, race.request.as_bytes(), "losing address received application data");
+                assert_eq!(
+                    bytes,
+                    race.request.as_bytes(),
+                    "losing address received application data"
+                );
                 Ok::<_, anyhow::Error>(())
             };
             let responding_peer = async {
@@ -7490,22 +7535,31 @@ mod tests {
                 started + Duration::from_secs(2),
                 |socket| race.attempt(socket),
             );
-            let (silent_result, responding_result, outcome) = tokio::time::timeout(
-                Duration::from_secs(3),
-                async { tokio::join!(silent_peer, responding_peer, probe) },
-            )
-            .await?;
+            let (silent_result, responding_result, outcome) =
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    tokio::join!(silent_peer, responding_peer, probe)
+                })
+                .await?;
             silent_result?;
             responding_result?;
             let mut steps = Vec::new();
             if rejected {
-                assert!(outcome.unwrap_err().is::<proxy::ProxyAuthenticationRejected>());
-                let observed = race.observation.into_inner().context("missing trace failure")?;
+                assert!(outcome
+                    .unwrap_err()
+                    .is::<proxy::ProxyAuthenticationRejected>());
+                let observed = race
+                    .observation
+                    .into_inner()
+                    .context("missing trace failure")?;
                 assert_eq!(observed.progress.address, Some(responding_address));
                 trace_connect_steps(&mut steps, started, observed, None, &target, &upstream);
                 assert!(matches!(steps[2].status, TraceStatus::Failed));
                 assert!(steps[2].detail.as_deref().unwrap().contains("407"));
-                assert!(!steps[2].detail.as_deref().unwrap().contains("ignored-secret"));
+                assert!(!steps[2]
+                    .detail
+                    .as_deref()
+                    .unwrap()
+                    .contains("ignored-secret"));
             } else {
                 let (mut socket, mut early, status, progress) = outcome?;
                 socket.read_to_end(&mut early).await?;
@@ -7529,7 +7583,11 @@ mod tests {
             }
             assert!(matches!(steps[0].status, TraceStatus::Ok));
             assert!(matches!(steps[1].status, TraceStatus::Ok));
-            assert!(tokio::time::timeout(Duration::from_millis(40), untouched.accept()).await.is_err());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), untouched.accept())
+                    .await
+                    .is_err()
+            );
         }
         Ok(())
     }

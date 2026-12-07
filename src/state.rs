@@ -508,7 +508,10 @@ pub fn publish_runtime_snapshot(path: &Path, snapshot: &LiveRuntimeSnapshot) -> 
         let existing = match fs::metadata(&routes_target) {
             Ok(metadata) => {
                 use std::os::unix::fs::MetadataExt;
-                anyhow::ensure!(metadata.is_file(), "Routing inventory must be a regular file");
+                anyhow::ensure!(
+                    metadata.is_file(),
+                    "Routing inventory must be a regular file"
+                );
                 if metadata.nlink() > 1 && path.try_exists()? {
                     let heartbeat = fs::metadata(path)?;
                     anyhow::ensure!(
@@ -4892,7 +4895,11 @@ mod tests {
         let routes = routing_inventory_path(&path);
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let mut snapshot = snapshot_with_inventory(
-            live_fixture(&dir.path().join("config.toml"), listener.local_addr()?.port()).await?,
+            live_fixture(
+                &dir.path().join("config.toml"),
+                listener.local_addr()?.port(),
+            )
+            .await?,
             &["192.0.2.7"],
         );
         publish_runtime_snapshot(&path, &snapshot)?;
