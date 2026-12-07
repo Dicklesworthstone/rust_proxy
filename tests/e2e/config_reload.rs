@@ -1900,6 +1900,42 @@ async fn incomplete_proxy_selections_retain_traffic_until_repaired_or_disabled()
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keep_rules_preserves_a_startable_route_for_single_and_balanced_modes() -> Result<()> {
+    require_non_root();
+    let upstream = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    for strategy in ["single", "round_robin"] {
+        let port = free_listen_port();
+        let home = write_test_config(upstream.port, port, "kept")?;
+        let original = std::fs::read_to_string(&home.config_path)?;
+        let mut config: toml::Value = toml::from_str(&original)?;
+        config["settings"]["load_balance_strategy"] = strategy.into();
+        std::fs::write(&home.config_path, toml::to_string(&config)?)?;
+        let kept = Command::new(env!("CARGO_BIN_EXE_rust_proxy"))
+            .args(["deactivate", "--keep-rules"])
+            .env("RUST_PROXY_CONFIG", &home.config_path)
+            .env(
+                "RUST_PROXY_STATE_DIR",
+                home.temp.path().join(".state/rust_proxy"),
+            )
+            .output()?;
+        anyhow::ensure!(
+            kept.status.success(),
+            "{}",
+            String::from_utf8_lossy(&kept.stderr)
+        );
+        let saved: toml::Value = toml::from_str(&std::fs::read_to_string(&home.config_path)?)?;
+        assert_eq!(
+            saved.get("active_proxy").and_then(|p| p.as_str()),
+            (strategy == "single").then_some("kept")
+        );
+        let mut daemon = reload_fields_spawn(&home)?;
+        reload_fields_wait(&home, &mut daemon, |_| true).await?;
+        reload_fields_traffic(([127, 0, 0, 1], port).into(), &[(&upstream, 1)], strategy).await?;
+    }
+    Ok(())
+}
+
 fn remove_proxy_with_cli(home: &ReloadHome, id: &str) -> Result<toml::Value> {
     let output = Command::new(env!("CARGO_BIN_EXE_rust_proxy"))
         .args(["proxy", "remove", id])

@@ -726,14 +726,14 @@ pub struct PersistenceLock {
 #[derive(Clone)]
 pub(crate) struct LockedDirectoryPath {
     directory: std::sync::Arc<std::fs::File>,
+    io_path: PathBuf,
     path: PathBuf,
-    selected: PathBuf,
 }
 
 impl LockedDirectoryPath {
     pub(crate) fn verify_selected_directory(&self) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
-        let parent = nonempty_parent(&self.selected);
+        let parent = nonempty_parent(&self.path);
         let current = std::fs::metadata(parent).with_context(|| {
             format!("Cannot verify the selected directory {}", parent.display())
         })?;
@@ -749,7 +749,7 @@ impl LockedDirectoryPath {
 
 impl AsRef<Path> for LockedDirectoryPath {
     fn as_ref(&self) -> &Path {
-        &self.path
+        &self.io_path
     }
 }
 
@@ -802,14 +802,14 @@ impl PersistenceLock {
         Ok(Self {
             target: LockedDirectoryPath {
                 directory: std::sync::Arc::new(directory),
-                path: io_path,
-                selected: path,
+                io_path,
+                path,
             },
         })
     }
 
     pub fn path(&self) -> &Path {
-        &self.target.selected
+        &self.target.path
     }
 
     pub(crate) fn verify_selected_directory(&self) -> Result<()> {

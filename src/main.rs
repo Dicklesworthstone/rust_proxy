@@ -97,6 +97,7 @@ enum Commands {
     },
     /// Deactivate proxy routing (requires firewall privileges to clear rules)
     Deactivate {
+        /// Keep routing enabled as configured and preserve the selection required by Single mode
         #[arg(long)]
         keep_rules: bool,
         /// Inspect the selected configuration and owned firewall resources without modifying them
@@ -1561,6 +1562,7 @@ fn deactivate_cmd(keep_rules: bool, dry_run: bool, output: &OutputDispatcher) ->
     let mutation = util::PersistenceLock::acquire(&config_path)?;
     let mut config = AppConfig::load_from_location(mutation.io_path(), mutation.path())?;
     mutation.verify_selected_directory()?;
+    let previous_proxy = config.active_proxy.clone();
     let (action, chain_name, ipset_name) = deactivate_config_routing(
         &mut config,
         mutation.path(),
@@ -1588,8 +1590,12 @@ fn deactivate_cmd(keep_rules: bool, dry_run: bool, output: &OutputDispatcher) ->
             std::process::exit(1);
         }
         DeactivateAction::NoteKept => {
-            config.save(&mutation)?;
-            println!("Proxy routing deactivated (rules intentionally kept).");
+            if config.active_proxy != previous_proxy {
+                config.save(&mutation)?;
+                println!("Cleared the preferred proxy. Firewall rules and routing mode were kept.");
+            } else {
+                println!("Kept the current routing configuration and firewall rules.");
+            }
         }
     }
 
@@ -1678,8 +1684,14 @@ impl DeactivationPlan {
     fn intent_after(&self, config: &AppConfig) -> (Option<String>, bool) {
         match self.action {
             DeactivateAction::ProceedClear => (None, false),
-            DeactivateAction::NoteKept => (None, config.settings.routing_enabled),
-            DeactivateAction::WarnRemains => {
+            DeactivateAction::NoteKept
+                if !config.settings.routing_enabled
+                    || config.settings.load_balance_strategy
+                        != config::LoadBalanceStrategy::Single =>
+            {
+                (None, config.settings.routing_enabled)
+            }
+            DeactivateAction::NoteKept | DeactivateAction::WarnRemains => {
                 (config.active_proxy.clone(), config.settings.routing_enabled)
             }
         }
@@ -1687,6 +1699,11 @@ impl DeactivationPlan {
 
     fn print_preview(&self, config: &AppConfig, path: &std::path::Path, output: &OutputDispatcher) {
         let (active_after, routing_after) = self.intent_after(config);
+        let would_save_config = match self.action {
+            DeactivateAction::ProceedClear => true,
+            DeactivateAction::WarnRemains => false,
+            DeactivateAction::NoteKept => config.active_proxy != active_after,
+        };
         let mut actions = Vec::new();
         if self.action == DeactivateAction::WarnRemains {
             actions.push(
@@ -1710,10 +1727,14 @@ impl DeactivationPlan {
             } else {
                 actions.push("No selected firewall resources are present.".into());
             }
-            actions.push(format!(
-                "Save {} with active_proxy unset and routing_enabled = {routing_after}.",
-                path.display()
-            ));
+            if would_save_config {
+                actions.push(format!(
+                    "Save {} with active_proxy unset and routing_enabled = {routing_after}.",
+                    path.display()
+                ));
+            } else {
+                actions.push("Keep the current routing configuration.".into());
+            }
         }
 
         if output.mode().is_json() {
@@ -1733,7 +1754,7 @@ impl DeactivationPlan {
             output.print_json(&serde_json::json!({
                 "dry_run": true,
                 "blocked_by_privileges": self.action == DeactivateAction::WarnRemains,
-                "would_save_config": self.action != DeactivateAction::WarnRemains,
+                "would_save_config": would_save_config,
                 "config_path": path,
                 "before": {"active_proxy": config.active_proxy, "routing_enabled": config.settings.routing_enabled},
                 "after": {"active_proxy": active_after, "routing_enabled": routing_after},

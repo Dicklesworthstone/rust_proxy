@@ -2454,8 +2454,15 @@ async fn deactivate_reports_permission_failure_and_accepts_confirmed_absence() -
     assert_eq!(kept["dry_run"], true);
     assert!(kept["firewall"].is_null());
     assert_eq!(kept["before"]["active_proxy"], "upstream");
-    assert!(kept["after"]["active_proxy"].is_null());
+    assert_eq!(kept["after"]["active_proxy"], "upstream");
     assert_eq!(kept["after"]["routing_enabled"], true);
+    assert_eq!(kept["would_save_config"], false);
+    let keep = run(&["--keep-rules"])?;
+    assert!(
+        keep.status.success(),
+        "{}",
+        String::from_utf8_lossy(&keep.stderr)
+    );
     assert_eq!(std::fs::read(&harness.config_path)?, before);
 
     // Preview may read firewall state. A denied probe cannot be presented as

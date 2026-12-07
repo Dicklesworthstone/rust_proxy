@@ -339,8 +339,10 @@ sudo rust_proxy daemon
 
 Successful deactivation clears `settings.routing_enabled` and the daemon shuts
 down normally after draining its tunnels and flushing stats. `activate` enables
-routing again. `--keep-rules` preserves routing intent and the existing rules.
-Disable routing (clears iptables/ipset when root).
+routing again. `--keep-rules` leaves the firewall rules and the routing-enabled
+setting in place. An enabled `single` strategy keeps its selected upstream so
+the daemon can reload and restart. Balanced strategies can run without a
+preferred upstream, so this option clears their preference.
 
 ```bash
 sudo rust_proxy deactivate
