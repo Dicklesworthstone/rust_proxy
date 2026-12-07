@@ -6068,14 +6068,23 @@ async fn run_daemon() -> Result<()> {
         );
         // Never report READY while the required observation is unpublished,
         // and never let its native writer postpone stop signals or rollback.
-        tokio::select! {
+        let stopped = tokio::select! {
+            biased;
+            _ = sigint.recv() => true,
+            _ = sigterm.recv() => true,
             result = tokio::time::timeout(Duration::from_secs(10), publication) => {
                 result
                     .context("Initial service status exceeded its ten-second startup budget")?
                     .context("Could not publish initial service status")?;
+                false
             }
-            _ = sigint.recv() => return Ok(()),
-            _ = sigterm.recv() => return Ok(()),
+        };
+        if stopped {
+            // Routing is already committed. Report a failed rollback to the
+            // caller and keep the receipt for the next recovery attempt.
+            return resources
+                .cleanup()
+                .context("Interrupted service startup could not finish cleanup");
         }
     }
     let observation_config_path = watch_config_path.clone();

@@ -2,6 +2,7 @@
 """Run the production daemon and real IPv4 NAT in disposable Linux namespaces."""
 
 import asyncio
+import fcntl
 import hashlib
 import json
 import os
@@ -814,6 +815,7 @@ def isolated(binary, namespace_fds):
 
             qualify_service_post_stop(binary, env, log, baseline, "post-stop-root", "invalid")
             qualify_capability_service(binary, env, log, baseline)
+            qualify_interrupted_service_startup(binary, env, config, baseline)
 
             for failure in ("invalid", "missing"):
                 write_config(config, FIRST)
@@ -885,6 +887,69 @@ def qualify_direct_recovery(binary, daemon, env, log, chain, expected):
     exchange("selected.test", UPSTREAM, "recovered upstream carries new target traffic")
     require(log.read_text().splitlines() == before_requests + [expected],
             "recovery did not establish exactly one target tunnel")
+
+
+def qualify_interrupted_service_startup(binary, env, config, baseline):
+    for stop in (signal.SIGTERM, signal.SIGINT):
+        work = WORK / f"interrupt-startup-{stop.name}"
+        state = work / "state"
+        blocked = work / "publication"
+        state.mkdir(parents=True)
+        blocked.mkdir()
+        (blocked / "runtime.json").write_text("{}")
+        (state / "runtime.json").symlink_to(blocked / "runtime.json")
+        write_config(config, FIRST)
+        run(binary, "targets", "add", "selected.test", env=env)
+        notify = str(work / "notify")
+        local_env = dict(env, RUST_PROXY_STATE_DIR=str(state), NOTIFY_SOCKET=notify)
+        directory = os.open(blocked, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as manager:
+                manager.bind(notify)
+                manager.setblocking(False)
+                process = subprocess.Popen([binary, "daemon"], env=local_env, text=True,
+                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                try:
+                    # State uses a different directory. Only the first service
+                    # snapshot opens this held directory after applying NAT.
+                    def publishing():
+                        descriptors = Path(f"/proc/{process.pid}/fd").iterdir()
+                        return any(os.path.realpath(fd) == str(blocked) for fd in descriptors)
+
+                    wait_for(process, "blocked post-routing service publication", publishing)
+                    require(f"-A OUTPUT -j {FIRST[0]}" in firewall()[0].splitlines(),
+                            "service cancellation control never installed live routing")
+                    receipt = RECEIPT.read_bytes()
+                    pid = PID_FILE.read_bytes()
+                    require(int(pid) == process.pid, "unexpected startup PID evidence")
+                    PID_FILE.write_text("invalid\n")
+                    process.send_signal(stop)
+                    output, _ = process.communicate(timeout=8)
+                    require(process.returncode > 0 and
+                            "Interrupted service startup could not finish cleanup" in output,
+                            f"{stop.name} hid the rollback failure: {process.returncode}, {output}")
+                    try:
+                        manager.recv(64)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        raise RuntimeError("interrupted service sent readiness before publication")
+                    require(firewall() == baseline and RECEIPT.read_bytes() == receipt
+                            and PID_FILE.read_text() == "invalid\n",
+                            "failed PID finalization changed evidence or left live routing")
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=5)
+            PID_FILE.write_bytes(pid)
+            run(binary, "cleanup-stale", "--recorded-only", env=env)
+            require(not RECEIPT.exists() and not PID_FILE.exists() and firewall() == baseline,
+                    "retry after correcting the PID failed to finalize ownership")
+            print(f"PASS {stop.name} during service publication reports failed cleanup and "
+                  "preserves recoverable evidence", flush=True)
+        finally:
+            os.close(directory)
 
 
 def qualify_failed_restart(binary, env, config, baseline, failure):
