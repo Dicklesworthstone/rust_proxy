@@ -105,6 +105,7 @@ pub async fn connect_daemon_tcp(host: &str, port: u16) -> Result<TcpStream> {
 
 /// Keep health and diagnostic DNS work out of the capacity reserved for tunnels,
 /// while retaining exactly the daemon's socket marks and routing exclusions.
+#[cfg(test)]
 pub(crate) async fn connect_probe_tcp(host: &str, port: u16) -> Result<TcpStream> {
     connect_daemon_tcp_for(host, port, ConnectionPurpose::Probe).await
 }
@@ -1727,7 +1728,11 @@ where
     .await
 }
 
-fn connect_request(upstream: &UpstreamProxy, target_host: &str, target_port: u16) -> String {
+pub(crate) fn connect_request(
+    upstream: &UpstreamProxy,
+    target_host: &str,
+    target_port: u16,
+) -> String {
     let auth_header = upstream.auth_header();
 
     // CONNECT needs an authority even when a health target supplies bare IPv6.
@@ -1794,13 +1799,18 @@ async fn finish_connect_handshake(
     socket.write_all(request).await?;
     socket.flush().await?;
     let (status, trailer) = read_response_head(&mut socket).await?;
+    require_connect_success(status)?;
+    Ok((socket, trailer))
+}
+
+pub(crate) fn require_connect_success(status: u16) -> Result<()> {
     if status == 407 {
         return Err(ProxyAuthenticationRejected.into());
     }
     if !(200..300).contains(&status) {
         return Err(ConnectResponseRejected(status).into());
     }
-    Ok((socket, trailer))
+    Ok(())
 }
 
 fn pending_upstream_attempt<'a, T, F, Fut>(
