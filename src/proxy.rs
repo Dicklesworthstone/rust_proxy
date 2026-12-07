@@ -138,7 +138,7 @@ async fn connect_daemon_tcp_for(
     purpose: ConnectionPurpose,
 ) -> Result<TcpStream> {
     let (addresses, policy) = resolve_daemon_endpoint(host, port, purpose).await?;
-    connect_approved_addresses(addresses.into_iter(), &policy).await
+    connect_approved_addresses(addresses, &policy).await
 }
 
 /// Preserve the same DNS and firewall generation after the first TCP success.
@@ -220,23 +220,20 @@ async fn connect_approved_upstream(
     addresses: Vec<SocketAddr>,
     policy: &DaemonSocketPolicy,
 ) -> Result<ConnectedUpstream> {
-    let socket = connect_approved_addresses(addresses.iter().copied(), policy).await?;
-    let canonical = |address: SocketAddr| match address {
-        SocketAddr::V6(ipv6) => ipv6
-            .ip()
-            .to_ipv4_mapped()
-            .map_or(address, |ipv4| SocketAddr::from((ipv4, ipv6.port()))),
-        _ => address,
+    let candidates = approved_endpoints(addresses, policy)?;
+    let socket = connect_resolved(&candidates, policy.mark).await?;
+    let alternatives = if candidates.len() == 1 {
+        VecDeque::new()
+    } else {
+        let selected = canonical_endpoint(socket.peer_addr()?);
+        let remaining = candidates
+            .into_iter()
+            .filter(|address| canonical_endpoint(*address) != selected);
+        // Continue alternating from the actual TCP winner's family.
+        let mut ordered = interleave_addresses(selected, remaining);
+        ordered.pop_front();
+        ordered
     };
-    let selected = canonical(socket.peer_addr()?);
-    let mut seen = HashSet::from([selected]);
-    let remaining = addresses
-        .into_iter()
-        .filter(|address| policy.permits(*address) && seen.insert(canonical(*address)));
-    // The TCP winner can belong to either family. Continue alternating from
-    // that actual socket rather than restoring the original grouped DNS order.
-    let mut alternatives = interleave_addresses(selected, remaining);
-    alternatives.pop_front();
     Ok(ConnectedUpstream {
         socket,
         alternatives,
@@ -248,27 +245,45 @@ async fn connect_approved_upstream(
 /// sharing the probe resolver quota and address fallback behavior.
 pub(crate) async fn connect_direct_tcp(host: &str, port: u16) -> Result<TcpStream> {
     let addresses = crate::dns::lookup_probe_socket_addrs(host, port).await?;
-    connect_approved_addresses(addresses.into_iter(), &DaemonSocketPolicy::default()).await
+    connect_approved_addresses(addresses, &DaemonSocketPolicy::default()).await
 }
 
 async fn connect_approved_addresses(
-    addresses: impl Iterator<Item = SocketAddr>,
+    addresses: Vec<SocketAddr>,
     policy: &DaemonSocketPolicy,
 ) -> Result<TcpStream> {
-    let mut addresses = addresses.peekable();
+    let candidates = approved_endpoints(addresses, policy)?;
+    connect_resolved(&candidates, policy.mark).await
+}
+
+fn canonical_endpoint(address: SocketAddr) -> SocketAddr {
+    match address {
+        SocketAddr::V6(ipv6) => ipv6
+            .ip()
+            .to_ipv4_mapped()
+            .map_or(address, |ipv4| SocketAddr::from((ipv4, ipv6.port()))),
+        _ => address,
+    }
+}
+
+fn approved_endpoints(
+    mut addresses: Vec<SocketAddr>,
+    policy: &DaemonSocketPolicy,
+) -> Result<Vec<SocketAddr>> {
     anyhow::ensure!(
-        addresses.peek().is_some(),
+        !addresses.is_empty(),
         "Upstream resolved to no socket addresses"
     );
-    let mut addresses = addresses.filter(|address| policy.permits(*address));
-    let first = addresses
-        .next()
-        .context("Upstream DNS addresses are not covered by the applied firewall exclusions; refusing an unmarked connection until a safe routing generation is applied")?;
-    let Some(second) = addresses.next() else {
-        return dial_address(first, policy.mark).await;
-    };
-    let candidates = interleave_addresses(first, std::iter::once(second).chain(addresses));
-    connect_resolved(candidates, policy.mark).await
+    addresses.retain(|address| policy.permits(*address));
+    anyhow::ensure!(!addresses.is_empty(), "Upstream DNS addresses are not covered by the applied firewall exclusions; refusing an unmarked connection until a safe routing generation is applied");
+    // Duplicate answers, including mapped IPv4 aliases, would otherwise occupy
+    // staggered TCP attempts and can exhaust the deadline before a usable peer.
+    // Keep the resolver's first socket representation and native IPv6 scope.
+    if addresses.len() > 1 {
+        let mut seen = HashSet::new();
+        addresses.retain(|address| seen.insert(canonical_endpoint(*address)));
+    }
+    Ok(addresses)
 }
 
 async fn dial_address(address: SocketAddr, mark: u32) -> Result<TcpStream> {
@@ -312,9 +327,16 @@ fn interleave_addresses(
 // success wins *before* any CONNECT, authentication, or application bytes
 // are sent. Dropping these futures closes losing sockets on success or on
 // cancellation by the caller's existing overall deadline.
-async fn connect_resolved(mut candidates: VecDeque<SocketAddr>, mark: u32) -> Result<TcpStream> {
+async fn connect_resolved(addresses: &[SocketAddr], mark: u32) -> Result<TcpStream> {
     const ADDRESS_DELAY: Duration = Duration::from_millis(250);
     const MAX_PARALLEL_ADDRESSES: usize = 4;
+    let (&first, remaining) = addresses
+        .split_first()
+        .context("Upstream resolved to no socket addresses")?;
+    if remaining.is_empty() {
+        return dial_address(first, mark).await;
+    }
+    let mut candidates = interleave_addresses(first, remaining.iter().copied());
     let mut pending: VecDeque<(
         SocketAddr,
         futures::future::BoxFuture<'static, Result<TcpStream>>,
@@ -4255,7 +4277,7 @@ mod tests {
         for address in [changed_address, mapped_address] {
             let error = tokio::time::timeout(
                 Duration::from_secs(1),
-                connect_approved_addresses(std::iter::once(address), &old_policy),
+                connect_approved_addresses(vec![address], &old_policy),
             )
             .await?
             .unwrap_err();
@@ -4272,7 +4294,7 @@ mod tests {
         let client = tokio::time::timeout(
             Duration::from_secs(1),
             connect_approved_addresses(
-                [changed_address, mapped_address, retained_address].into_iter(),
+                vec![changed_address, mapped_address, retained_address],
                 &old_policy,
             ),
         )
@@ -4297,13 +4319,13 @@ mod tests {
         )?;
         let captured_policy = old_policy.clone();
         assert!(
-            connect_approved_addresses(std::iter::once(changed_address), &captured_policy)
+            connect_approved_addresses(vec![changed_address], &captured_policy)
                 .await
                 .is_err()
         );
         let client = tokio::time::timeout(
             Duration::from_secs(1),
-            connect_approved_addresses(std::iter::once(mapped_address), &new_policy),
+            connect_approved_addresses(vec![mapped_address], &new_policy),
         )
         .await??;
         assert_approved_socket_relays(client, &changed, b"new published route").await?;
@@ -4316,7 +4338,7 @@ mod tests {
         let standalone = DaemonSocketPolicy::default();
         let client = tokio::time::timeout(
             Duration::from_secs(1),
-            connect_approved_addresses(std::iter::once(ipv4.local_addr()?), &standalone),
+            connect_approved_addresses(vec![ipv4.local_addr()?], &standalone),
         )
         .await??;
         assert_approved_socket_relays(client, &ipv4, b"standalone CLI probe").await?;
@@ -4325,7 +4347,7 @@ mod tests {
         let unmarked_daemon = DaemonSocketPolicy::for_firewall(None, &HashSet::new())?;
         let client = tokio::time::timeout(
             Duration::from_secs(1),
-            connect_approved_addresses(std::iter::once(ipv6.local_addr()?), &unmarked_daemon),
+            connect_approved_addresses(vec![ipv6.local_addr()?], &unmarked_daemon),
         )
         .await??;
         assert_approved_socket_relays(client, &ipv6, b"native IPv6 upstream").await?;
@@ -4355,9 +4377,10 @@ mod tests {
         let (_full_listener, _queued, stalled) = saturated_listener().await;
         let working = TcpListener::bind("127.0.0.1:0").await?;
         // Every slot is stalled before the usable address gets a turn.
-        let candidates = [stalled, stalled, stalled, stalled, working.local_addr()?].into();
+        let candidates = [stalled, stalled, stalled, stalled, working.local_addr()?];
         let mut client =
-            tokio::time::timeout(Duration::from_secs(4), connect_resolved(candidates, 0)).await??;
+            tokio::time::timeout(Duration::from_secs(4), connect_resolved(&candidates, 0))
+                .await??;
         assert_eq!(client.peer_addr()?, working.local_addr()?);
         client.write_all(b"working").await?;
         let (mut server, _) = working.accept().await?;
@@ -4365,6 +4388,25 @@ mod tests {
         server.read_exact(&mut received).await?;
         assert_eq!(&received, b"working");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeated_stalled_dns_answers_leave_time_for_a_usable_peer() -> Result<()> {
+        let (_full_listener, _queued, stalled) = saturated_listener().await;
+        let port = stalled.port();
+        let mapped = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), port));
+        let working = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), port)).await?;
+        let mut answers = [mapped, stalled].repeat(12);
+        answers.push(working.local_addr()?);
+        let connected = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_approved_upstream(answers, &DaemonSocketPolicy::default()),
+        )
+        .await
+        .context("duplicate TCP attempts exhausted the connection budget")??;
+        assert_eq!(connected.socket.peer_addr()?, working.local_addr()?);
+        assert_eq!(connected.alternatives, VecDeque::from([mapped]));
+        assert_approved_socket_relays(connected.socket, &working, b"reachable backend").await
     }
 
     #[tokio::test]
@@ -4421,7 +4463,7 @@ mod tests {
         let dial = async {
             let connected = tokio::time::timeout(
                 Duration::from_secs(5),
-                connect_approved_addresses(candidates.into_iter(), &policy),
+                connect_approved_addresses(candidates, &policy),
             )
             .await
             .with_context(|| format!("TCP attempt lost its connect budget: {phase}"))??;

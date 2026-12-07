@@ -6774,8 +6774,18 @@ where
                 .unwrap_or_else(|_| target.domain().to_string())
         })
         .collect();
+    // Each source gets one DNS answer per generation, even when several
+    // target specifications canonicalize to the same domain. Preserve the
+    // requested order both for lookup admission and for returned outcomes.
+    let mut seen = HashSet::new();
+    let lookups = domains
+        .iter()
+        .map(String::as_str)
+        .filter(|&domain| seen.insert(domain))
+        .map(str::to_owned)
+        .collect();
     let (report, aws, cloudflare, google) = tokio::join!(
-        resolver(domains.clone()),
+        resolver(lookups),
         async {
             if config.settings.include_aws_ip_ranges {
                 Some(ip_ranges::fetch_aws_ipv4().await)
@@ -8490,7 +8500,14 @@ mod tests {
         };
         let hosts = domains.iter().map(|host| (*host).to_string()).collect();
         let upstreams = upstream_outcomes_from_report(hosts, &report);
-        let targets = target_source_outcomes_with_resolver(&config, |_| async { report }).await;
+        let targets = target_source_outcomes_with_resolver(&config, |lookups| async move {
+            assert_eq!(
+                lookups,
+                ["mapped.test", "empty.test", "missing.test", "failed.test"]
+            );
+            report
+        })
+        .await;
         for (index, name) in domains.iter().enumerate() {
             assert_eq!(upstreams[index].0, RouteSource::Upstream((*name).into()));
             assert_eq!(targets[index].0, RouteSource::Domain((*name).into()));
