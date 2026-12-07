@@ -505,16 +505,27 @@ async fn service_readiness_backpressure_preserves_traffic_and_bounds_startup() -
         let home = write_test_config(upstream.port, port)?;
         let notify_path = home._temp.path().join("manager.socket");
         let receiver = tokio::net::UnixDatagram::bind(&notify_path)?;
-        let filler = UnixDatagram::unbound()?;
-        filler.set_nonblocking(true)?;
-        filler.connect(&notify_path)?;
         let mut queued = 0;
+        let mut senders = Vec::new();
         loop {
-            match filler.send(b"busy") {
-                Ok(4) => queued += 1,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                other => anyhow::bail!("could not fill manager queue: {other:?}"),
+            // One sender can exhaust its own send buffer before the manager
+            // reaches max_dgram_qlen. Only a fresh sender failing on its very
+            // first datagram proves the daemon will encounter backpressure.
+            let filler = UnixDatagram::unbound()?;
+            filler.set_nonblocking(true)?;
+            filler.connect(&notify_path)?;
+            let before = queued;
+            loop {
+                match filler.send(b"busy") {
+                    Ok(4) => queued += 1,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    other => anyhow::bail!("could not fill manager queue: {other:?}"),
+                }
             }
+            if queued == before {
+                break;
+            }
+            senders.push(filler);
         }
         anyhow::ensure!(queued > 0, "manager queue started full");
         let stderr_path = home._temp.path().join("daemon.stderr");
@@ -578,10 +589,14 @@ async fn service_readiness_backpressure_preserves_traffic_and_bounds_startup() -
                 anyhow::ensure!(&buf[..size] == b"READY=1", "unexpected notification");
                 graceful_shutdown(&mut child)?;
             }
-            anyhow::ensure!(
-                receiver.try_recv(&mut buf).unwrap_err().kind() == std::io::ErrorKind::WouldBlock,
-                "daemon delivered a late or duplicate notification"
-            );
+            match receiver.try_recv(&mut buf) {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error.into()),
+                Ok(size) => anyhow::bail!(
+                    "{outcome}: late or duplicate notification after {queued} filler packets from {} senders: {:?}",
+                    senders.len(), &buf[..size]
+                ),
+            }
             anyhow::ensure!(
                 TcpStream::connect(("127.0.0.1", port)).await.is_err(),
                 "service stop left the listener open"
