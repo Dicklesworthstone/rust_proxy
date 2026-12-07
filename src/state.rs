@@ -1528,18 +1528,22 @@ impl RuntimeState {
         }
     }
 
-    /// Update degradation state based on healthy proxy list and delay.
-    ///
-    /// Returns true if degradation_active changed during this call.
+    #[cfg(test)]
     pub async fn update_degradation_state(
         &self,
         healthy_proxies: &[String],
         delay_secs: u64,
     ) -> bool {
+        self.update_degradation_availability(!healthy_proxies.is_empty(), delay_secs)
+            .await
+    }
+
+    /// Update the grace period when normal routing loses or regains an eligible proxy.
+    pub async fn update_degradation_availability(&self, available: bool, delay_secs: u64) -> bool {
         let mut inner = self.inner.write().await;
         let previous = inner.degradation_active;
 
-        if healthy_proxies.is_empty() {
+        if !available {
             if inner.degradation_started_at.is_none() {
                 inner.all_unhealthy_since = Some(Utc::now());
                 inner.degradation_started_at = Some(Instant::now());

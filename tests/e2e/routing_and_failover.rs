@@ -686,6 +686,72 @@ async fn degradation_deadline_is_cancelled_when_reload_disables_health_checks() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strict_single_degrades_and_recovers_with_a_healthy_standby() -> Result<()> {
+    require_non_root();
+    let primary = MockProxy::new(
+        0,
+        MockBehavior::Failing {
+            error: MockError::AuthRequired,
+        },
+    )
+    .await?;
+    let standby = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let home = failover_config(primary.port, standby.port, port)?;
+    let path = runtime_config_path(&home);
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
+    let settings = config["settings"]
+        .as_table_mut()
+        .context("settings fixture")?;
+    settings.insert("auto_failover".into(), false.into());
+    settings.insert("consecutive_failures_threshold".into(), 1.into());
+    settings.insert("degradation_policy".into(), "use_last".into());
+    settings.insert("degradation_delay_secs".into(), 0.into());
+    std::fs::write(&path, toml::to_string(&config)?)?;
+    let mut daemon = spawn_runtime_daemon(&home)?;
+    wait_runtime(&home, &mut daemon, |status| {
+        let health = &status["daemon"]["snapshot"]["proxy_health"];
+        health["primary"]["health_status"] == "unhealthy"
+            && health["secondary"]["health_status"] == "healthy"
+    })
+    .await?;
+    let failed = runtime_cli(&home, &["status", "--json"])?;
+    assert_eq!(
+        failed["daemon"]["snapshot"]["runtime"]["degradation_active"],
+        true
+    );
+    assert_eq!(failed["effective_proxy"], "primary");
+    assert_runtime_tunnels(address, &standby, &primary).await?;
+
+    // The same healthy standby is eligible for ordinary round-robin routing.
+    // Switching back must restart degradation while the pinned peer is down.
+    for (strategy, degraded) in [("round_robin", false), ("single", true)] {
+        config["settings"]["load_balance_strategy"] = strategy.into();
+        std::fs::write(&path, toml::to_string(&config)?)?;
+        runtime_signal(&daemon, "-HUP")?;
+        wait_runtime(&home, &mut daemon, |status| {
+            let snapshot = &status["daemon"]["snapshot"];
+            snapshot["applied"]["config"]["settings"]["load_balance_strategy"] == strategy
+                && snapshot["runtime"]["degradation_active"] == degraded
+        })
+        .await?;
+        assert_runtime_tunnels(address, &standby, &primary).await?;
+    }
+
+    primary.set_behavior(MockBehavior::TunnelEcho);
+    wait_runtime(&home, &mut daemon, |status| {
+        let snapshot = &status["daemon"]["snapshot"];
+        snapshot["proxy_health"]["primary"]["health_status"] == "healthy"
+            && snapshot["runtime"]["all_unhealthy_since"].is_null()
+    })
+    .await?;
+    assert_runtime_tunnels(address, &primary, &standby).await?;
+    assert!(graceful_shutdown(&mut daemon.0)?.success());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failover_commits_while_an_unrelated_lower_priority_probe_is_still_pending() -> Result<()> {
     require_non_root();
     let primary = MockProxy::new(0, MockBehavior::TunnelEcho).await?;

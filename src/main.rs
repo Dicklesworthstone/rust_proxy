@@ -5306,9 +5306,16 @@ async fn routing_owner_loop(
             }
             if cfg.settings.health_check_enabled {
                 let available = health::available_proxy_ids(&cfg, &context.state).await;
+                let available = health::normal_route_available(
+                    &cfg,
+                    &context.state,
+                    &context.runtime,
+                    !available.is_empty(),
+                )
+                .await;
                 context
                     .runtime
-                    .update_degradation_state(&available, cfg.settings.degradation_delay_secs)
+                    .update_degradation_availability(available, cfg.settings.degradation_delay_secs)
                     .await;
             }
             metrics::set_effective_proxy(old.proxies.iter().map(|proxy| proxy.id.as_str()), None);

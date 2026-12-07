@@ -850,6 +850,11 @@ expires, new connections use the configured degradation policy even if the next
 health round is still far away. Routing decisions and status use the same
 monotonic deadline, so wall-clock corrections cannot change the grace period.
 Healthy recovery or disabling health checks clears the pending transition.
+With `single` and `auto_failover = false`, the effective proxy is the only
+normal route. If it becomes unhealthy, the grace period starts even when a
+standby is healthy. Afterward, an explicitly configured `try_all` or
+`use_last` policy can serve a tunnel through a standby while the effective
+proxy stays pinned. Recovery of the effective proxy restores normal routing.
 Changing the delay on reload measures the new delay from the original failure
 time; already admitted connections retain their captured configuration.
 

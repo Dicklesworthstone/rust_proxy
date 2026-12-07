@@ -859,6 +859,25 @@ pub async fn available_proxy_ids(config: &AppConfig, state: &StateStore) -> Vec<
     available
 }
 
+/// Strict Single admission cannot route through a healthy standby. Keep its
+/// degradation clock tied to the effective endpoint, including after failback.
+pub(crate) async fn normal_route_available(
+    config: &AppConfig,
+    state: &StateStore,
+    runtime: &RuntimeState,
+    pool_available: bool,
+) -> bool {
+    if pool_available
+        && config.settings.load_balance_strategy == crate::config::LoadBalanceStrategy::Single
+        && !config.settings.auto_failover
+    {
+        if let Some(id) = runtime.get_effective_proxy().await {
+            return state.get_health_status(&id).await != HealthStatus::Unhealthy;
+        }
+    }
+    pool_available
+}
+
 pub async fn health_check_loop(
     mut config_rx: watch::Receiver<std::sync::Arc<crate::AppConfig>>,
     state: Arc<StateStore>,
@@ -992,7 +1011,7 @@ struct HealthScheduler<'a> {
     priority_capacity: usize,
     original_index: Option<usize>,
     available: HashSet<String>,
-    availability_published: bool,
+    last_available: Option<bool>,
     exclude_zero_weight: bool,
 }
 
@@ -1037,7 +1056,7 @@ impl<'a> HealthScheduler<'a> {
                 .await
                 .into_iter()
                 .collect(),
-            availability_published: false,
+            last_available: None,
             exclude_zero_weight: excludes_zero_weight(
                 config.settings.load_balance_strategy,
                 &config.proxies,
@@ -1197,6 +1216,25 @@ impl<'a> HealthScheduler<'a> {
             .is_some_and(|i| self.schedules[i].observation(now) == Some(true))
     }
 
+    async fn publish_availability(&mut self) {
+        let available = normal_route_available(
+            self.config,
+            self.state,
+            self.runtime,
+            !self.available.is_empty(),
+        )
+        .await;
+        if self.last_available != Some(available) {
+            self.runtime
+                .update_degradation_availability(
+                    available,
+                    self.config.settings.degradation_delay_secs,
+                )
+                .await;
+            self.last_available = Some(available);
+        }
+    }
+
     /// Advance the production scheduler through one published observation.
     /// None means this immutable configuration was superseded before commit.
     async fn step(&mut self) -> Option<usize> {
@@ -1217,6 +1255,7 @@ impl<'a> HealthScheduler<'a> {
                         }
                         if self.original_is_fresh(Instant::now()) {
                             publish_ready_failback(self.config, self.state, self.runtime).await;
+                            self.publish_availability().await;
                         }
                         continue;
                     }
@@ -1276,6 +1315,7 @@ impl<'a> HealthScheduler<'a> {
                 .original_index
                 .is_some_and(|i| observations[i] == Some(true));
             reconcile_health_routing(config, state, runtime, &observations, original_checked).await;
+            self.publish_availability().await;
             return true;
         }
         let success = result.success();
@@ -1328,7 +1368,6 @@ impl<'a> HealthScheduler<'a> {
                 "Proxy health check failed"
             );
         }
-        let previously_available = !self.available.is_empty();
         if (self.exclude_zero_weight && proxy.weight == 0)
             || state.get_health_status(&proxy.id).await == HealthStatus::Unhealthy
         {
@@ -1336,22 +1375,12 @@ impl<'a> HealthScheduler<'a> {
         } else {
             self.available.insert(proxy.id.clone());
         }
-        let now_available = !self.available.is_empty();
-        if !self.availability_published || previously_available != now_available {
-            // The delay is fixed within this generation. Update on the first
-            // result and availability transitions; its monotonic deadline is
-            // evaluated by consumers between probes without rescanning peers.
-            let available: Vec<_> = self.available.iter().cloned().collect();
-            runtime
-                .update_degradation_state(&available, config.settings.degradation_delay_secs)
-                .await;
-            self.availability_published = true;
-        }
         let observations = self.observations(Instant::now());
         let original_checked = self
             .original_index
             .is_some_and(|i| observations[i] == Some(true));
         reconcile_health_routing(config, state, runtime, &observations, original_checked).await;
+        self.publish_availability().await;
         drop(generation);
         true
     }
