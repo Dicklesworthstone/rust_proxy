@@ -5125,6 +5125,7 @@ struct RoutingOwnerContext {
     state: Arc<StateStore>,
     runtime: RuntimeState,
     self_exempt: Option<iptables::SelfExemption>,
+    firewall_backend: Option<iptables::FirewallBackend>,
     test_mode: bool,
     config_reader: DaemonConfigReader,
 }
@@ -5392,14 +5393,20 @@ async fn routing_owner_loop(
                     continue;
                 }
             };
-            if let Err(error) = commit_owned_routing_generation(
-                &cfg,
-                &mut targets,
-                &mut upstreams,
-                target_outcomes,
-                upstream_outcomes,
-                context.self_exempt,
-            ) {
+            let backend = context
+                .firewall_backend
+                .context("Missing acquired firewall backend")?;
+            if let Err(error) = on_acquired_firewall(backend, |budget| {
+                commit_owned_routing_generation_with_budget(
+                    &cfg,
+                    &mut targets,
+                    &mut upstreams,
+                    target_outcomes,
+                    upstream_outcomes,
+                    context.self_exempt,
+                    budget,
+                )
+            }) {
                 if reload {
                     metrics::record_config_reload(false);
                     context.runtime.record_reload_rejected().await;
@@ -5564,7 +5571,10 @@ struct DaemonResources {
 }
 
 impl DaemonResources {
-    fn prepare_firewall(&mut self, mut receipt: state::FirewallReceipt) -> Result<()> {
+    fn prepare_firewall(
+        &mut self,
+        mut receipt: state::FirewallReceipt,
+    ) -> Result<iptables::FirewallBackend> {
         // Matching configured names are not ownership. Preparation refuses
         // foreign objects and rolls back its own partial acquisition before
         // this guard is allowed to clean anything up.
@@ -5591,7 +5601,10 @@ impl DaemonResources {
             Ok(())
         })?;
         self.firewall_started = true;
-        Ok(())
+        self.firewall
+            .as_ref()
+            .and_then(|receipt| receipt.firewall_backend)
+            .context("Acquired firewall receipt is missing its backend")
     }
 
     fn cleanup(&mut self) -> Result<()> {
@@ -5967,30 +5980,32 @@ async fn run_daemon() -> Result<()> {
         return Ok(());
     };
     let mut target_inventory = RouteInventory::default();
-    if test_mode {
+    let firewall_backend = if test_mode {
         tracing::info!("test mode: skipping firewall mutations (ipset/iptables)");
+        None
     } else {
         state::write_pidfile(&resources.pid_path, std::process::id())?;
         resources.pid_written = true;
         let receipt = state::FirewallReceipt::new(&watch_config_path, &config.settings)?;
-        resources.prepare_firewall(receipt)?;
-
-        commit_target_outcomes(
-            &config,
-            &mut target_inventory,
-            target_outcomes.context("Target outcomes missing during firewall publication")?,
-        )?;
-
-        install_verified_startup_rules(
-            &config,
-            &target_inventory.entries(),
-            &upstream_excludes,
-            routing_self_exempt,
-        )?;
+        let backend = resources.prepare_firewall(receipt)?;
+        on_acquired_firewall(backend, |_| {
+            commit_target_outcomes(
+                &config,
+                &mut target_inventory,
+                target_outcomes.context("Target outcomes missing during firewall publication")?,
+            )?;
+            install_verified_startup_rules(
+                &config,
+                &target_inventory.entries(),
+                &upstream_excludes,
+                routing_self_exempt,
+            )
+        })?;
         runtime_state.set_firewall_context(true, bypass_mark).await;
         proxy::set_daemon_firewall_context(bypass_mark, &upstream_excludes)?;
         upstream_inventory.publish_metrics(&RouteInventory::default());
-    }
+        Some(backend)
+    };
     let initial_sources = target_inventory
         .snapshot_sources()
         .into_iter()
@@ -6052,6 +6067,7 @@ async fn run_daemon() -> Result<()> {
             state: state.clone(),
             runtime: runtime_state.clone(),
             self_exempt: routing_self_exempt,
+            firewall_backend,
             test_mode,
             config_reader,
         },
@@ -6717,6 +6733,32 @@ impl std::fmt::Display for RoutingCommitFatal {
 }
 impl std::error::Error for RoutingCommitFatal {}
 
+/// Both alternatives may switch together while unqualified command names
+/// continue to report a matching pair. A lookalike chain on the new backend
+/// cannot authorize writes to its rules or to the shared kernel ipsets.
+fn on_acquired_firewall<T>(
+    backend: iptables::FirewallBackend,
+    operation: impl FnOnce(&mut iptables::RoutingTransactionBudget) -> Result<T>,
+) -> Result<T> {
+    let mut budget = iptables::RoutingTransactionBudget::new();
+    let guard = iptables::RecordedBackendGuard::enter(Some(backend))
+        .map_err(|error| RoutingCommitFatal(format!("Cannot use acquired firewall: {error}")))?;
+    let result = operation(&mut budget);
+    if let Err(cause) = &result {
+        // An ordinary rejection may keep the old generation only if its
+        // backend is still selected. Otherwise the owner must stop.
+        budget.begin_recovery();
+        guard.verify().map_err(|error| {
+            RoutingCommitFatal(format!(
+                "Cannot retain routing on acquired firewall after {cause:#}: {error}"
+            ))
+        })?;
+    }
+    // Successful publication already verified the backend in the final
+    // generation read, before updating the applied inventory and metrics.
+    result
+}
+
 /// Publishing an applied generation requires its complete live kernel state,
 /// even when DNS returned the same addresses and no NAT command was needed.
 /// Unknown drift is fatal: the supervisor must clean up and recover through
@@ -6777,6 +6819,7 @@ fn install_verified_startup_rules(
         .context("Initial firewall generation failed verification before daemon readiness")
 }
 
+#[cfg(test)]
 fn commit_owned_routing_generation(
     config: &AppConfig,
     targets: &mut RouteInventory,
@@ -6785,19 +6828,17 @@ fn commit_owned_routing_generation(
     upstream_outcomes: Vec<SourceOutcome>,
     self_exempt: Option<iptables::SelfExemption>,
 ) -> Result<()> {
-    // This synchronous owner must finish before shutdown can join it. Share
-    // ten seconds across the entire publication and reserve at most three
-    // more for read-back/rollback, leaving teardown its own separate budget.
-    let mut budget = iptables::RoutingTransactionBudget::new();
-    commit_owned_routing_generation_with_budget(
-        config,
-        targets,
-        upstreams,
-        target_outcomes,
-        upstream_outcomes,
-        self_exempt,
-        &mut budget,
-    )
+    on_acquired_firewall(iptables::FirewallBackend::Legacy, |budget| {
+        commit_owned_routing_generation_with_budget(
+            config,
+            targets,
+            upstreams,
+            target_outcomes,
+            upstream_outcomes,
+            self_exempt,
+            budget,
+        )
+    })
 }
 
 fn commit_owned_routing_generation_with_budget(
@@ -7543,10 +7584,12 @@ mod tests {
         Exclusions,
         Members,
         TemporarySet,
+        BothBackends,
     }
 
     #[derive(Default)]
     struct RoutingBackend {
+        nft_selected: bool,
         members: HashSet<String>,
         chains: Vec<String>,
         chain_rules: String,
@@ -7599,6 +7642,9 @@ mod tests {
                 }
                 RoutingDrift::Members => self.members = route_set(&["203.0.113.99"]),
                 RoutingDrift::TemporarySet => self.missing_temporary = true,
+                // The alternate backend deliberately exposes a lookalike
+                // chain; the shared ipset and every rule still read back.
+                RoutingDrift::BothBackends => self.nft_selected = true,
             }
         }
     }
@@ -7608,7 +7654,14 @@ mod tests {
 
     fn routing_backend(program: &str, args: &[&str], stdin: Option<&str>) -> Result<String> {
         if matches!(program, "iptables" | "iptables-restore") && args == ["--version"] {
-            return Ok(format!("{program} v1.8.11 (legacy)"));
+            let selected = ROUTING_BACKEND.with(|backend| {
+                if backend.borrow().nft_selected {
+                    "nf_tables"
+                } else {
+                    "legacy"
+                }
+            });
+            return Ok(format!("{program} v1.8.11 ({selected})"));
         }
         ROUTING_BACKEND.with(|backend| {
             let mut backend = backend.borrow_mut();
@@ -7776,16 +7829,19 @@ mod tests {
             Some(RoutingDrift::Exclusions),
             Some(RoutingDrift::Members),
             Some(RoutingDrift::TemporarySet),
+            Some(RoutingDrift::BothBackends),
         ] {
             let (config, targets, upstreams) = owner_fixture();
             ROUTING_BACKEND.with(|backend| backend.borrow_mut().drift_after_chain = fault);
             let result = iptables::with_test_spawn(routing_backend, || {
-                install_verified_startup_rules(
-                    &config,
-                    &targets.entries(),
-                    &upstreams.entries(),
-                    Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
-                )
+                on_acquired_firewall(iptables::FirewallBackend::Legacy, |_| {
+                    install_verified_startup_rules(
+                        &config,
+                        &targets.entries(),
+                        &upstreams.entries(),
+                        Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+                    )
+                })
             });
             ROUTING_BACKEND.with(|backend| {
                 let backend = backend.borrow();
@@ -7811,6 +7867,7 @@ mod tests {
             RoutingDrift::Exclusions,
             RoutingDrift::Members,
             RoutingDrift::TemporarySet,
+            RoutingDrift::BothBackends,
         ] {
             for changed_targets in [false, true] {
                 let (config, mut targets, mut upstreams) = owner_fixture();
@@ -7873,6 +7930,7 @@ mod tests {
             RoutingDrift::Exclusions,
             RoutingDrift::Members,
             RoutingDrift::TemporarySet,
+            RoutingDrift::BothBackends,
         ] {
             for changed_exclusions in [false, true] {
                 let (config, mut targets, mut upstreams) = owner_fixture();
@@ -10330,6 +10388,7 @@ mod tests {
                 state: Arc::new(StateStore::new_for_testing()),
                 runtime,
                 self_exempt: None,
+                firewall_backend: None,
                 test_mode: true,
                 config_reader: config_reader.clone(),
             },

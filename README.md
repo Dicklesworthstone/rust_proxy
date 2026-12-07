@@ -500,6 +500,13 @@ the entry point; detected drift causes a failure exit and cleanup of owned
 resources so a supervisor can restart from a verified generation. Foreign
 rules remain untouched, including a rule that caused the drift.
 
+The daemon records whether it acquired routing through the legacy or
+nf_tables iptables backend. Startup publication and subsequent refreshes
+check that backend through the final kernel readback. Switching both
+iptables alternatives while the daemon runs can trigger a failure exit,
+even if the new backend contains identical-looking rules. Restore the
+recorded alternatives before running `cleanup-stale` or restarting.
+
 A startup rejected during read-only ownership checks leaves no new recovery
 receipt, so correcting the configured names allows a retry. Once acquisition
 can change kernel resources, its receipt is published first and retained after

@@ -721,7 +721,7 @@ thread_local! {
     static RECORDED_BACKEND: Cell<Option<FirewallBackend>> = const { Cell::new(None) };
 }
 
-/// A synchronous recovery operation must use the recorded firewall throughout.
+/// A synchronous routing operation must use the recorded firewall throughout.
 /// Nested helpers already recheck alternatives before their write transactions.
 pub(crate) struct RecordedBackendGuard {
     previous: Option<FirewallBackend>,
@@ -744,11 +744,15 @@ impl RecordedBackendGuard {
     }
 
     pub(crate) fn verify(&self) -> Result<()> {
-        if RECORDED_BACKEND.get().is_some() {
-            require_matching_backends()?;
-        }
-        Ok(())
+        verify_recorded_backend()
     }
+}
+
+fn verify_recorded_backend() -> Result<()> {
+    if RECORDED_BACKEND.get().is_some() {
+        require_matching_backends()?;
+    }
+    Ok(())
 }
 
 impl Drop for RecordedBackendGuard {
@@ -1844,6 +1848,7 @@ fn read_owned_routing_generation(
     let _deadline = OperationDeadline::within(COMMAND_TIMEOUT);
     validate_chain_name(chain)?;
     validate_ipset_name(ipset)?;
+    verify_recorded_backend()?;
     let Some(rules) = read_chain_rules(chain)? else {
         return Ok(None);
     };
@@ -1865,6 +1870,10 @@ fn read_owned_routing_generation(
     if !output_jump_active(chain)? {
         return Ok(None);
     }
+    // A coordinated alternatives switch can expose an identically shaped
+    // chain in another firewall while both IPv4 backends share the same
+    // ipsets. Require the acquired backend through the final OUTPUT read.
+    verify_recorded_backend()?;
     Ok(Some(OwnedRoutingGeneration {
         upstream_exclusions: excluded,
         target_entries,
