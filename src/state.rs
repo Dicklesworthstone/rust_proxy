@@ -404,6 +404,31 @@ pub struct LiveRuntimeSnapshot {
     // Heartbeats and per-connection snapshots never clone the CIDR strings.
     #[serde(skip)]
     pub routing_inventory: Option<Arc<crate::routing::AppliedRouteInventory>>,
+    // Private on-disk cache validation, omitted from operator status output.
+    #[serde(default, skip_serializing)]
+    routing_inventory_file: Option<InventoryFile>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct InventoryFile {
+    device: u64,
+    inode: u64,
+    bytes: u64,
+    changed_secs: i64,
+    changed_nanos: i64,
+}
+
+impl From<&fs::Metadata> for InventoryFile {
+    fn from(metadata: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            bytes: metadata.len(),
+            changed_secs: metadata.ctime(),
+            changed_nanos: metadata.ctime_nsec(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -466,22 +491,54 @@ pub fn publish_runtime_snapshot(path: &Path, snapshot: &LiveRuntimeSnapshot) -> 
         }
     }
 
-    let snapshot_bytes = serialize_persisted_json(snapshot)?;
+    #[derive(Serialize)]
+    struct Publication<'a> {
+        #[serde(flatten)]
+        snapshot: &'a LiveRuntimeSnapshot,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        routing_inventory_file: Option<InventoryFile>,
+    }
+    let mut publication = Publication {
+        snapshot,
+        routing_inventory_file: None,
+    };
     if snapshot.applied.route_inventory_available {
         let routes_path = routing_inventory_path(path);
+        let routes_target = transaction.sibling_target(&routes_path)?;
+        let existing = match fs::metadata(&routes_target) {
+            Ok(metadata) => {
+                use std::os::unix::fs::MetadataExt;
+                anyhow::ensure!(metadata.is_file(), "Routing inventory must be a regular file");
+                if metadata.nlink() > 1 && path.try_exists()? {
+                    let heartbeat = fs::metadata(path)?;
+                    anyhow::ensure!(
+                        (metadata.dev(), metadata.ino()) != (heartbeat.dev(), heartbeat.ino()),
+                        "Routing inventory must target a separate file in the same persistence directory"
+                    );
+                }
+                Some(InventoryFile::from(&metadata))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("Cannot inspect routing inventory"),
+        };
         let same_generation = previous.as_ref().is_some_and(|previous| {
             previous.identity == snapshot.identity
                 && previous.config_path == snapshot.config_path
                 && previous.applied.config_generation == snapshot.applied.config_generation
                 && previous.applied.routing_generation == snapshot.applied.routing_generation
                 && previous.applied.route_inventory_available
+                && existing.is_some()
+                && previous.routing_inventory_file == existing
         });
-        if !same_generation || !routes_path.is_file() {
+        publication.routing_inventory_file = existing;
+        if !same_generation {
+            // Check the bounded heartbeat before changing its sidecar.
+            serialize_persisted_json(&publication)?;
             let routes = snapshot
                 .routing_inventory
                 .as_ref()
                 .context("Applied routing inventory is missing from publication")?;
-            let publication = PublishedRoutingInventory {
+            let inventory = PublishedRoutingInventory {
                 schema_version: 1,
                 identity: snapshot.identity.clone(),
                 config_path: snapshot.config_path.clone(),
@@ -492,22 +549,14 @@ pub fn publish_runtime_snapshot(path: &Path, snapshot: &LiveRuntimeSnapshot) -> 
             };
             // Publish the inventory before the small heartbeat under the same
             // directory lock. A racing reader refuses mismatched generations.
-            let routes_target = transaction.sibling_target(&routes_path)?;
-            match fs::metadata(&routes_target) {
-                Ok(metadata) => anyhow::ensure!(
-                    metadata.is_file(),
-                    "Routing inventory must be a regular file"
-                ),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error).context("Cannot inspect routing inventory"),
-            }
-            crate::util::atomic_write_resolved(
+            let file = crate::util::atomic_write_resolved(
                 &routes_target,
-                &serialize_persisted_json(&publication)?,
+                &serialize_persisted_json(&inventory)?,
             )?;
+            publication.routing_inventory_file = Some(InventoryFile::from(&file.metadata()?));
         }
     }
-    transaction.write(&snapshot_bytes)
+    transaction.write(&serialize_persisted_json(&publication)?)
 }
 
 pub fn observe_routing_inventory(runtime: &RuntimeObservation) -> RoutingInventoryObservation {
@@ -1395,6 +1444,7 @@ impl RuntimeState {
             routing_latency_ms,
             selections,
             routing_inventory: inner.routing_inventory.clone(),
+            routing_inventory_file: None,
         })
     }
 
@@ -4828,6 +4878,67 @@ mod tests {
             }
             assert!(fs::symlink_metadata(&routes_path)?.file_type().is_symlink());
             assert_eq!(fs::read_link(&routes_path)?, target);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn heartbeat_repairs_a_changed_inventory_and_refuses_foreign_aliases() -> Result<()> {
+        use std::os::unix::fs::{symlink, MetadataExt};
+
+        let dir = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let path = dir.path().join("runtime.json");
+        let routes = routing_inventory_path(&path);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let mut snapshot = snapshot_with_inventory(
+            live_fixture(&dir.path().join("config.toml"), listener.local_addr()?.port()).await?,
+            &["192.0.2.7"],
+        );
+        publish_runtime_snapshot(&path, &snapshot)?;
+        for fault in ["replacement", "truncated", "old_heartbeat"] {
+            match fault {
+                "replacement" => {
+                    let replacement = dir.path().join("replacement");
+                    fs::write(&replacement, b"unrelated old inventory")?;
+                    fs::rename(replacement, &routes)?;
+                }
+                "truncated" => fs::write(&routes, b"")?,
+                _ => {
+                    // A pre-upgrade heartbeat carries no cached file identity.
+                    let prior: LiveRuntimeSnapshot = serde_json::from_slice(&fs::read(&path)?)?;
+                    fs::write(&path, serde_json::to_vec(&prior)?)?;
+                }
+            }
+            let damaged = fs::metadata(&routes)?.ino();
+            snapshot.sequence += 1;
+            publish_runtime_snapshot(&path, &snapshot)?;
+            let inventory: PublishedRoutingInventory = serde_json::from_slice(&fs::read(&routes)?)?;
+            assert_eq!(inventory.routes.sources[0].entries, vec!["192.0.2.7"]);
+            let repaired = fs::metadata(&routes)?.ino();
+            assert_ne!(damaged, repaired, "{fault}");
+
+            snapshot.sequence += 1;
+            publish_runtime_snapshot(&path, &snapshot)?;
+            assert_eq!(fs::metadata(&routes)?.ino(), repaired);
+        }
+        let heartbeat = fs::read(&path)?;
+        let foreign = other.path().join("routes");
+        fs::write(&foreign, b"unrelated old inventory")?;
+        for collision in ["outside", "heartbeat", "hardlink"] {
+            fs::rename(&routes, dir.path().join(format!("preserved-{collision}")))?;
+            match collision {
+                "outside" => symlink(&foreign, &routes)?,
+                "heartbeat" => symlink(&path, &routes)?,
+                _ => fs::hard_link(&path, &routes)?,
+            }
+            snapshot.sequence += 1;
+            let error = publish_runtime_snapshot(&path, &snapshot).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("separate file in the same persistence directory")
+            );
+            assert_eq!(fs::read(&foreign)?, b"unrelated old inventory");
+            assert_eq!(fs::read(&path)?, heartbeat);
         }
         Ok(())
     }

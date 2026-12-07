@@ -825,7 +825,7 @@ impl PersistenceLock {
     }
 
     pub fn write(&self, content: &[u8]) -> Result<()> {
-        atomic_write_resolved(self.io_path(), content)
+        atomic_write_resolved(self.io_path(), content).map(drop)
     }
 
     /// A CLI config save claims to affect the selected configuration. An
@@ -918,19 +918,19 @@ pub(crate) fn unique_sibling(path: &Path, kind: &str) -> PathBuf {
 /// An error after linking may leave the complete receipt visible; callers must
 /// stop acquisition and retain that evidence for recovery.
 pub(crate) fn atomic_create_durable(path: &Path, content: &[u8]) -> Result<()> {
-    atomic_publish(path, content, PublicationMode::CreateDurable)
+    atomic_publish(path, content, PublicationMode::CreateDurable).map(drop)
 }
 
 /// Replace an already validated private receipt under the lifetime owner lock.
 /// Unlike ordinary delta persistence, an unconfirmed directory sync is fatal.
 /// The final path is literal: ownership records never follow file symlinks.
 pub(crate) fn atomic_write_durable(path: &Path, content: &[u8]) -> Result<()> {
-    atomic_publish(path, content, PublicationMode::ReplaceDurable)
+    atomic_publish(path, content, PublicationMode::ReplaceDurable).map(drop)
 }
 
 /// Rename is the commit point; an error before it leaves the old file intact.
 /// The caller has already resolved and locked the publication target.
-pub(crate) fn atomic_write_resolved(path: &Path, content: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write_resolved(path: &Path, content: &[u8]) -> Result<std::fs::File> {
     atomic_publish(path, content, PublicationMode::Replace)
 }
 
@@ -1002,7 +1002,7 @@ fn sync_publication(
     file.sync_all()
 }
 
-fn atomic_publish(path: &Path, content: &[u8], mode: PublicationMode) -> Result<()> {
+fn atomic_publish(path: &Path, content: &[u8], mode: PublicationMode) -> Result<std::fs::File> {
     use std::io::Write;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -1128,7 +1128,7 @@ fn atomic_publish(path: &Path, content: &[u8], mode: PublicationMode) -> Result<
         }
         tracing::warn!(path = %path.display(), %error, "Persistence committed but directory durability sync failed");
     }
-    Ok(())
+    Ok(file)
 }
 
 #[derive(Clone)]
