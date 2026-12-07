@@ -123,7 +123,8 @@ pub struct State {
 }
 
 impl State {
-    pub fn load(path: &Path) -> Result<Self> {
+    /// Observe historical counters without entering a repair transaction.
+    pub fn read_only(path: &Path) -> Result<Self> {
         let bytes = match read_persisted_bytes(path, MAX_STATE_FILE_BYTES) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -131,8 +132,13 @@ impl State {
             }
             Err(error) => return Err(error).context("Failed reading persisted state"),
         };
-        if let Ok(state) = serde_json::from_slice(&bytes) {
-            return Ok(state);
+        serde_json::from_slice(&bytes).context("Failed parsing persisted state")
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        match Self::read_only(path) {
+            Err(error) if error.is::<serde_json::Error>() => {}
+            result => return result,
         }
         // A good publication may have replaced what this reader saw. Re-read
         // under the writer lock before quarantining any canonical file.

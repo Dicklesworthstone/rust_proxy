@@ -1073,7 +1073,28 @@ fn status_cmd(output: &OutputDispatcher) -> Result<()> {
         .map(|snapshot| snapshot.applied.config.clone())
         .or_else(|| configured.clone());
     let state_path = state::state_path()?;
-    let state = State::load(&state_path)?;
+    // The daemon publishes its observation independently of historical
+    // counters. Never take a repair lock or discard that observation because
+    // its separate history file cannot be read.
+    let history = if observed.snapshot.is_some() {
+        State::read_only(&state_path)
+    } else {
+        Ok(State::load(&state_path)?)
+    };
+    let history_error = history.as_ref().err().map(|error| {
+        // Invalid JSON fields can contain operator data. Report the location
+        // without including their values in diagnostics.
+        if let Some(parse) = error.downcast_ref::<serde_json::Error>() {
+            format!(
+                "Invalid persisted statistics at line {} column {}",
+                parse.line(),
+                parse.column()
+            )
+        } else {
+            format!("{error:#}")
+        }
+    });
+    let history = history.ok();
     let inspected = observed
         .snapshot
         .as_ref()
@@ -1108,7 +1129,8 @@ fn status_cmd(output: &OutputDispatcher) -> Result<()> {
                 "rules_active": rules_active,
                 "targets": null,
                 "proxy_health": [],
-                "stats": state,
+                "stats": history,
+                "stats_error": history_error,
             }));
         } else {
             println!(
@@ -1116,6 +1138,9 @@ fn status_cmd(output: &OutputDispatcher) -> Result<()> {
                 configured_error.as_deref().unwrap_or("not initialized")
             );
             print_daemon_observation(&observed);
+            if let Some(error) = &history_error {
+                println!("Persisted statistics unavailable: {error}");
+            }
             println!(
                 "Rules active: {}",
                 match rules_active {
@@ -1130,7 +1155,16 @@ fn status_cmd(output: &OutputDispatcher) -> Result<()> {
 
     // Missing observations in a ready daemon are unknown for this generation.
     // Persisted health describes a previous observation of the same proxy ID.
-    let health = live.map_or(&state.proxies, |snapshot| &snapshot.proxy_health);
+    let health = live
+        .map(|snapshot| &snapshot.proxy_health)
+        .or_else(|| history.as_ref().map(|state| &state.proxies));
+    let health_source = if live.is_some() {
+        "live_runtime"
+    } else if history.is_some() {
+        "persisted_history"
+    } else {
+        "unavailable"
+    };
 
     if output.mode().is_json() {
         // Build health info for JSON output
@@ -1138,7 +1172,7 @@ fn status_cmd(output: &OutputDispatcher) -> Result<()> {
             .proxies
             .iter()
             .map(|p| {
-                let stats = health.get(&p.id);
+                let stats = health.and_then(|health| health.get(&p.id));
                 serde_json::json!({
                     "id": p.id,
                     "status": stats.map(|s| s.health_status.to_string()).unwrap_or_else(|| "unknown".to_string()),
@@ -1146,7 +1180,7 @@ fn status_cmd(output: &OutputDispatcher) -> Result<()> {
                     "weight": p.weight,
                     "latency_ms": stats.and_then(|s| s.ping_avg_ms),
                     "last_check": stats.and_then(|s| s.last_health_check),
-                    "consecutive_failures": stats.map(|s| s.consecutive_failures).unwrap_or(0),
+                    "consecutive_failures": health.map(|_| stats.map_or(0, |s| s.consecutive_failures)),
                     "last_healthy": stats.and_then(|s| s.last_healthy),
                     "last_failure_reason": stats.and_then(|s| s.last_failure_reason.clone()),
                 })
@@ -1154,7 +1188,7 @@ fn status_cmd(output: &OutputDispatcher) -> Result<()> {
             .collect();
 
         let active_health = config.active_proxy.as_ref().and_then(|id| {
-            health.get(id).map(|stats| {
+            health.and_then(|health| health.get(id)).map(|stats| {
                 serde_json::json!({
                     "status": stats.health_status.to_string(),
                     "last_check": stats.last_health_check,
@@ -1188,7 +1222,7 @@ fn status_cmd(output: &OutputDispatcher) -> Result<()> {
             "daemon_running": observed.ready(),
             "daemon": observed,
             "active_proxy_health": active_health,
-            "proxy_health_source": if live.is_some() { "live_runtime" } else { "persisted_history" },
+            "proxy_health_source": health_source,
             "rules_active": rules_active,
             "health_check_enabled": config.settings.health_check_enabled,
             "auto_failover": config.settings.auto_failover,
@@ -1197,7 +1231,8 @@ fn status_cmd(output: &OutputDispatcher) -> Result<()> {
             "load_balancing": load_balancing,
             "degradation": degradation,
             "proxy_health": proxy_health,
-            "stats": state,
+            "stats": history,
+            "stats_error": history_error,
         });
         output.print_json(&payload);
         return Ok(());
@@ -1259,16 +1294,23 @@ fn status_cmd(output: &OutputDispatcher) -> Result<()> {
     if let Some(error) = configured_error {
         println!("Configured file unavailable: {error}");
     }
+    if let Some(error) = history_error {
+        println!("Persisted statistics unavailable: {error}");
+    }
 
     println!(
         "Proxy health source: {}",
-        if live.is_some() {
-            "running daemon"
-        } else {
-            "persisted history"
+        match health_source {
+            "live_runtime" => "running daemon",
+            "persisted_history" => "persisted history",
+            _ => "unavailable",
         }
     );
-    if let Some(stats) = config.active_proxy.as_ref().and_then(|id| health.get(id)) {
+    if let Some(stats) = config
+        .active_proxy
+        .as_ref()
+        .and_then(|id| health.and_then(|health| health.get(id)))
+    {
         let health_str = format_health_status(stats.health_status);
         let last_check = format_time_ago(stats.last_health_check);
         let latency = stats
@@ -1343,7 +1385,7 @@ fn status_cmd(output: &OutputDispatcher) -> Result<()> {
             );
         }
         for proxy in &config.proxies {
-            let stats = health.get(&proxy.id);
+            let stats = health.and_then(|health| health.get(&proxy.id));
             let status = stats
                 .map(|s| format_health_status(s.health_status))
                 .unwrap_or_else(|| "? Unknown".dimmed().to_string());
@@ -1359,7 +1401,10 @@ fn status_cmd(output: &OutputDispatcher) -> Result<()> {
                 .and_then(|s| s.last_health_check)
                 .map(|t| format_time_ago(Some(t)))
                 .unwrap_or_else(|| "never".to_string());
-            let failures = stats.map(|s| s.consecutive_failures).unwrap_or(0);
+            let failures = health.map_or_else(
+                || "-".to_owned(),
+                |_| stats.map_or(0, |s| s.consecutive_failures).to_string(),
+            );
 
             if show_weight {
                 println!(

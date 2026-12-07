@@ -449,6 +449,72 @@ fn assert_runtime_not_ready(home: &TestHome, expected: &str) -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_preserves_daemon_observations_when_history_is_unreadable() -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    require_non_root();
+    let alpha = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let beta = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let home = activation_config("beta", alpha.port, beta.port, free_listen_port())?;
+    let mut daemon = spawn_runtime_daemon(&home)?;
+    wait_runtime(&home, &mut daemon, |status| {
+        status["daemon_running"] == true
+    })
+    .await?;
+
+    let history = runtime_snapshot_path(&home).with_file_name("state.json");
+    if history.try_exists()? {
+        std::fs::rename(&history, history.with_extension("original"))?;
+    }
+    std::fs::create_dir(&history)?;
+    let live = runtime_cli(&home, &["status", "--json"])?;
+    assert_eq!(live["daemon"]["status"], "ready");
+    assert_eq!(live["daemon"]["snapshot"]["identity"]["pid"], daemon.0.id());
+    assert_eq!(live["effective_proxy"], "beta");
+    assert_eq!(live["proxy_health_source"], "live_runtime");
+    assert!(live["stats"].is_null());
+    assert!(live["stats_error"]
+        .as_str()
+        .unwrap()
+        .contains("regular file"));
+    assert!(history.is_dir());
+
+    daemon.0.kill()?;
+    daemon.0.wait()?;
+    std::fs::rename(&history, history.with_extension("directory"))?;
+    let invalid = br#"{"proxies":{"beta":{"bytes_sent":"runtime-password-secret"}}}"#;
+    std::fs::write(&history, invalid)?;
+    let directory = std::fs::File::open(history.parent().context("state directory")?)?;
+    // SAFETY: this live directory descriptor belongs to the test. The daemon
+    // has exited, so another process cannot be repairing this history file.
+    anyhow::ensure!(
+        unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+        "cannot gate historical-state repair"
+    );
+    let dead = runtime_cli(&home, &["status", "--format", "toon"])?;
+    assert_eq!(dead["daemon"]["status"], "dead");
+    assert_eq!(dead["daemon_running"], false);
+    assert!(dead["effective_proxy"].is_null());
+    assert_eq!(dead["proxy_health_source"], "unavailable");
+    assert!(dead["proxy_health"][0]["consecutive_failures"].is_null());
+    assert!(dead["stats"].is_null());
+    assert!(dead["stats_error"]
+        .as_str()
+        .unwrap()
+        .contains("Invalid persisted statistics"));
+    assert_eq!(std::fs::read(&history)?, invalid);
+    drop(directory);
+
+    std::fs::write(&history, br#"{"proxies":{}}"#)?;
+    let recovered = runtime_cli(&home, &["status", "--json"])?;
+    assert_eq!(recovered["daemon"]["status"], "dead");
+    assert_eq!(recovered["proxy_health_source"], "persisted_history");
+    assert_eq!(recovered["stats"], serde_json::json!({"proxies": {}}));
+    assert!(recovered["stats_error"].is_null());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn degradation_deadline_activates_try_all_before_the_next_health_probe() -> Result<()> {
     require_non_root();
     let upstream = MockProxy::new(

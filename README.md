@@ -536,6 +536,10 @@ estimates used by least-latency routing, in milliseconds. These estimates share
 the heartbeat's health observation and exclude proxies without a current usable
 measurement. They are separate from the cumulative averages in `proxy_health`.
 An invalid file does not hide the running daemon's last applied configuration.
+When a matching daemon snapshot exists, unreadable or invalid historical
+statistics leave the daemon observation available. In machine output, `stats`
+is null and `stats_error` gives the reason. Verified live health still comes
+from the daemon.
 Offline output still shows available configuration and historical statistics.
 `rules_active` requires a complete owned routing generation: both reserved IPv4
 sets, the first unique OUTPUT jump, and the exact ordered exclusions and REDIRECT.
