@@ -1922,7 +1922,24 @@ impl FirewallReceipt {
 }
 
 pub struct DaemonOwnership {
-    _lock: fs::File,
+    lock: fs::File,
+    owner_pid: u32,
+}
+
+impl Drop for DaemonOwnership {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+
+        // A helper between fork and exec still holds the same open file
+        // description. Closing our copy alone can delay the next daemon.
+        // Only the acquiring process may release ownership explicitly.
+        if self.owner_pid == std::process::id() {
+            // SAFETY: the file is open for the duration of this call.
+            if unsafe { libc::flock(self.lock.as_raw_fd(), libc::LOCK_UN) } != 0 {
+                tracing::warn!(error = %std::io::Error::last_os_error(), "Failed releasing daemon ownership");
+            }
+        }
+    }
 }
 
 impl DaemonOwnership {
@@ -1949,7 +1966,10 @@ impl DaemonOwnership {
                 )
             });
         }
-        Ok(Self { _lock: lock })
+        Ok(Self {
+            lock,
+            owner_pid: std::process::id(),
+        })
     }
 }
 
@@ -4680,9 +4700,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("daemon.lock");
         let first = DaemonOwnership::acquire(&path).unwrap();
+        // dup and fork both reference the original open file description.
+        let inherited = first.lock.try_clone().unwrap();
         assert!(DaemonOwnership::acquire(&path).is_err());
         drop(first);
         let second = DaemonOwnership::acquire(&path).unwrap();
+        drop(inherited);
         assert!(DaemonOwnership::acquire(&path).is_err());
         drop(second);
         assert!(path.exists(), "the ownership inode must never be unlinked");
