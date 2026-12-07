@@ -2067,7 +2067,7 @@ async fn handle_connection(
 }
 
 /// Context wrappers must not hide transport timeouts in generic failures.
-fn is_timeout(error: &anyhow::Error) -> bool {
+pub(crate) fn is_timeout(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause.is::<tokio::time::error::Elapsed>()
             || cause

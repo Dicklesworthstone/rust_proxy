@@ -2537,41 +2537,45 @@ async fn check_proxy_connectivity(config: &AppConfig) -> Vec<DoctorCheck> {
 
     for proxy in &config.proxies {
         let result =
-            health::check_proxy_health(proxy, timeout_ms, &config.settings.health_check_target)
-                .await;
-
-        if result.success {
-            checks.push(DoctorCheck::ok(
-                format!("Proxy '{}'", proxy.id),
-                format!("Reachable ({}ms)", result.latency_ms as u64),
-            ));
-        } else {
-            let reason = result
-                .failure_reason
-                .unwrap_or_else(|| "Unknown".to_string());
-            if reason.contains("timeout") {
-                checks.push(DoctorCheck::warning(
-                    format!("Proxy '{}'", proxy.id),
-                    format!("Timeout after {}ms", timeout_ms),
-                    "Check proxy URL and network connectivity",
-                ));
-            } else if reason.contains("407") {
-                checks.push(DoctorCheck::warning(
-                    format!("Proxy '{}'", proxy.id),
-                    "Authentication required (407)",
-                    "Configure proxy credentials with --username/--password",
-                ));
-            } else {
-                checks.push(DoctorCheck::error(
-                    format!("Proxy '{}'", proxy.id),
-                    format!("Connection failed: {}", reason),
-                    "Verify proxy URL and that the proxy is running",
-                ));
-            }
-        }
+            test_proxy_connectivity(proxy, timeout_ms, &config.settings.health_check_target).await;
+        checks.push(doctor_proxy_result(&result, timeout_ms));
     }
 
     checks
+}
+
+fn doctor_proxy_result(result: &ConnectivityResult, timeout_ms: u64) -> DoctorCheck {
+    use health::ProbeOutcome;
+    let name = format!("Proxy '{}'", result.proxy_id);
+    match result.status {
+        ProbeOutcome::Success => DoctorCheck::ok(
+            name,
+            format!("Reachable ({}ms)", result.latency_ms.unwrap_or(0)),
+        ),
+        ProbeOutcome::Timeout => DoctorCheck::warning(
+            name,
+            format!("Timeout after {}ms", timeout_ms.min(10_000)),
+            "Check proxy URL and network connectivity",
+        ),
+        ProbeOutcome::AuthRequired => DoctorCheck::error(
+            name,
+            "Authentication required (407)",
+            "Configure proxy credentials with --username/--password",
+        ),
+        ProbeOutcome::Deferred => DoctorCheck::warning(
+            name,
+            "Local DNS capacity is occupied; proxy probe deferred",
+            "Retry after existing resolver work completes",
+        ),
+        ProbeOutcome::ConnectFailure => DoctorCheck::error(
+            name,
+            format!(
+                "Connection failed: {}",
+                result.error.as_deref().unwrap_or("Unknown")
+            ),
+            "Verify the proxy URL, proxy service and configured health target",
+        ),
+    }
 }
 
 async fn check_dns_resolution() -> DoctorCheck {
@@ -2621,9 +2625,20 @@ async fn check_dns_resolution() -> DoctorCheck {
 #[derive(Debug, Clone, serde::Serialize)]
 struct ConnectivityResult {
     proxy_id: String,
-    status: String, // "success", "dns_failure", "connect_failure", "timeout", "auth_required"
+    status: health::ProbeOutcome,
     latency_ms: Option<u64>,
     error: Option<String>,
+}
+
+impl ConnectivityResult {
+    fn from_probe(id: &str, result: health::HealthCheckResult) -> Self {
+        Self {
+            proxy_id: id.to_owned(),
+            status: result.outcome,
+            latency_ms: result.success().then_some(result.latency_ms as u64),
+            error: result.failure_reason,
+        }
+    }
 }
 
 /// Test connectivity to a single proxy
@@ -2636,32 +2651,7 @@ async fn test_proxy_connectivity(
 
     let result = check_proxy_health(proxy, timeout_ms, target).await;
 
-    ConnectivityResult {
-        proxy_id: proxy.id.clone(),
-        status: if result.success {
-            "success".to_string()
-        } else if result
-            .failure_reason
-            .as_ref()
-            .is_some_and(|r| r.contains("timeout"))
-        {
-            "timeout".to_string()
-        } else if result
-            .failure_reason
-            .as_ref()
-            .is_some_and(|r| r.contains("407"))
-        {
-            "auth_required".to_string()
-        } else {
-            "connect_failure".to_string()
-        },
-        latency_ms: if result.success {
-            Some(result.latency_ms as u64)
-        } else {
-            None
-        },
-        error: result.failure_reason,
-    }
+    ConnectivityResult::from_probe(&proxy.id, result)
 }
 
 async fn check_cmd(
@@ -2747,7 +2737,7 @@ async fn check_cmd(
     let (connectivity_results, target_probe) = tokio::join!(proxy_checks, direct_check);
     let successful_proxies = connectivity_results
         .iter()
-        .filter(|result| result.status == "success")
+        .filter(|result| result.status == health::ProbeOutcome::Success)
         .count();
     if validate_health_target && !report.has_errors() {
         if config.proxies.is_empty() {
@@ -2760,7 +2750,16 @@ async fn check_cmd(
             );
         }
         for result in &connectivity_results {
-            if result.status != "success" {
+            if result.status == health::ProbeOutcome::Deferred {
+                report.results.push(
+                    ValidationResult::warning(
+                        "health_target",
+                        "Local DNS capacity deferred the proxy probe",
+                    )
+                    .with_id(&result.proxy_id)
+                    .with_suggestion("Retry after existing resolver work completes"),
+                );
+            } else if result.status != health::ProbeOutcome::Success {
                 report.results.push(
                     ValidationResult::warning(
                         "health_target",
@@ -2771,7 +2770,11 @@ async fn check_cmd(
                     )
                     .with_id(&result.proxy_id)
                     .with_suggestion(
-                        "Check proxy credentials and choose a health target this proxy can reach",
+                        if result.status == health::ProbeOutcome::AuthRequired {
+                            "Check the credentials configured for this proxy"
+                        } else {
+                            "Choose a health target this proxy can reach and serve"
+                        },
                     ),
                 );
             }
@@ -2834,7 +2837,17 @@ async fn check_cmd(
         }
 
         if validate_health_target {
-            let reachable = (!connectivity_results.is_empty()).then_some(successful_proxies > 0);
+            let reachable = if successful_proxies > 0 {
+                Some(true)
+            } else if connectivity_results.is_empty()
+                || connectivity_results
+                    .iter()
+                    .any(|result| result.status == health::ProbeOutcome::Deferred)
+            {
+                None
+            } else {
+                Some(false)
+            };
             let mut target_report = serde_json::json!({
                 "reachable_through_proxy": reachable,
                 "tested_proxies": connectivity_results.len(),
@@ -2843,7 +2856,8 @@ async fn check_cmd(
                 "direct_probe_kind": "tcp_only_default_target",
             });
             if let Some(probe) = &target_probe {
-                target_report["directly_reachable"] = serde_json::json!(probe.success);
+                target_report["directly_reachable"] =
+                    serde_json::json!((!probe.deferred()).then_some(probe.success()));
                 target_report["latency_ms"] = serde_json::json!(probe.latency_ms);
                 target_report["error"] = serde_json::json!(probe.failure_reason);
             }
@@ -2869,11 +2883,14 @@ async fn check_cmd(
             }
         }
         for result in &connectivity_results {
-            if test_connectivity && !validate_health_target && result.status != "success" {
+            if test_connectivity
+                && !validate_health_target
+                && result.status != health::ProbeOutcome::Success
+            {
                 println!(
                     "proxy [{}]: {} ({})",
                     result.proxy_id,
-                    result.status,
+                    result.status.label(),
                     result.error.as_deref().unwrap_or("probe failed")
                 );
             }
@@ -2946,17 +2963,21 @@ async fn check_cmd(
                 println!("Connectivity Tests:");
             }
             for result in &connectivity_results {
-                let (prefix, status_text) = match result.status.as_str() {
-                    "success" => (
+                let (prefix, status_text) = match result.status {
+                    health::ProbeOutcome::Success => (
                         "✓".green().to_string(),
                         format!("reachable ({}ms)", result.latency_ms.unwrap_or(0)),
                     ),
-                    "auth_required" => (
+                    health::ProbeOutcome::AuthRequired => (
                         "⚠".yellow().to_string(),
                         "unusable (authentication failed, 407)".to_string(),
                     ),
-                    "timeout" => ("✗".red().to_string(), "timeout".to_string()),
-                    _ => (
+                    health::ProbeOutcome::Timeout => ("✗".red().to_string(), "timeout".to_string()),
+                    health::ProbeOutcome::Deferred => (
+                        "⚠".yellow().to_string(),
+                        "deferred (local DNS capacity)".to_string(),
+                    ),
+                    health::ProbeOutcome::ConnectFailure => (
                         "✗".red().to_string(),
                         result
                             .error
@@ -2981,12 +3002,14 @@ async fn check_cmd(
         // Direct TCP reachability is informational, never proxy validation.
         if let Some(probe) = &target_probe {
             println!("Default Target Direct TCP Probe:");
-            if probe.success {
+            if probe.success() {
                 println!(
                     "  {} directly reachable ({}ms)",
                     "✓".green(),
                     probe.latency_ms as u64
                 );
+            } else if probe.deferred() {
+                println!("  Direct probe deferred: local DNS capacity is occupied");
             } else {
                 println!(
                     "  {} Not directly reachable from this machine ({}); \
@@ -4532,7 +4555,7 @@ async fn ping_cmd(
         let result =
             health::check_proxy_health(proxy_cfg, timeout_ms, &config.settings.health_check_target)
                 .await;
-        if result.success {
+        if result.success() {
             latencies.push(result.latency_ms);
             results.push(PingAttempt {
                 seq,

@@ -72,14 +72,78 @@ pub(crate) async fn native_tls_config() -> Result<Arc<tokio_rustls::rustls::Clie
     HEALTH_TLS_CONFIG.clone().await.map_err(anyhow::Error::msg)
 }
 
+/// Classify the underlying observation before formatting its diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    Success,
+    AuthRequired,
+    Timeout,
+    /// Local resolver capacity prevented an endpoint observation.
+    Deferred,
+    ConnectFailure,
+}
+
+impl ProbeOutcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::AuthRequired => "auth_required",
+            Self::Timeout => "timeout",
+            Self::Deferred => "deferred",
+            Self::ConnectFailure => "connect_failure",
+        }
+    }
+
+    fn from_error(error: &anyhow::Error) -> Self {
+        if error.is::<ProxyAuthenticationRejected>() {
+            Self::AuthRequired
+        } else if error.is::<crate::dns::ProbeDnsCapacityUnavailable>() {
+            Self::Deferred
+        } else if crate::proxy::is_timeout(error) {
+            Self::Timeout
+        } else {
+            Self::ConnectFailure
+        }
+    }
+}
+
+impl serde::Serialize for ProbeOutcome {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.label())
+    }
+}
+
 /// Result of a health check
 pub struct HealthCheckResult {
-    pub success: bool,
-    /// Local resource contention prevented an endpoint observation.
-    /// A deferred check is neither a success nor a remote health failure.
-    pub deferred: bool,
+    pub outcome: ProbeOutcome,
     pub latency_ms: f64,
     pub failure_reason: Option<String>,
+}
+
+impl HealthCheckResult {
+    fn proxy_error(error: anyhow::Error, latency_ms: f64) -> Self {
+        let outcome = ProbeOutcome::from_error(&error);
+        Self {
+            outcome,
+            latency_ms,
+            failure_reason: Some(if outcome == ProbeOutcome::Timeout {
+                "Connection timeout".to_owned()
+            } else {
+                format!("{error:#}")
+            }),
+        }
+    }
+
+    pub fn success(&self) -> bool {
+        self.outcome == ProbeOutcome::Success
+    }
+
+    pub fn deferred(&self) -> bool {
+        self.outcome == ProbeOutcome::Deferred
+    }
 }
 
 /// Perform a health check on a single proxy by testing TCP connectivity
@@ -98,8 +162,7 @@ pub async fn check_proxy_health(
         Ok(upstream) => upstream,
         Err(e) => {
             return HealthCheckResult {
-                success: false,
-                deferred: false,
+                outcome: ProbeOutcome::ConnectFailure,
                 latency_ms: start.elapsed().as_millis() as f64,
                 failure_reason: Some(e.to_string()),
             };
@@ -110,8 +173,7 @@ pub async fn check_proxy_health(
         Ok(target) => target,
         Err(e) => {
             return HealthCheckResult {
-                success: false,
-                deferred: false,
+                outcome: ProbeOutcome::ConnectFailure,
                 latency_ms: start.elapsed().as_millis() as f64,
                 failure_reason: Some(e.to_string()),
             }
@@ -126,24 +188,13 @@ pub async fn check_proxy_health(
 
     match result {
         Ok(Ok(())) => HealthCheckResult {
-            success: true,
-            deferred: false,
+            outcome: ProbeOutcome::Success,
             latency_ms,
             failure_reason: None,
         },
-        Ok(Err(e)) => HealthCheckResult {
-            success: false,
-            deferred: e.is::<crate::dns::ProbeDnsCapacityUnavailable>(),
-            latency_ms,
-            failure_reason: Some(if e.is::<tokio::time::error::Elapsed>() {
-                "Connection timeout".to_owned()
-            } else {
-                format!("{e:#}")
-            }),
-        },
+        Ok(Err(e)) => HealthCheckResult::proxy_error(e, latency_ms),
         Err(_) => HealthCheckResult {
-            success: false,
-            deferred: false,
+            outcome: ProbeOutcome::Timeout,
             latency_ms,
             failure_reason: Some("Connection timeout".to_string()),
         },
@@ -173,8 +224,7 @@ pub async fn check_target_reachable(
             Ok(endpoint) => endpoint,
             Err(e) => {
                 return HealthCheckResult {
-                    success: false,
-                    deferred: false,
+                    outcome: ProbeOutcome::ConnectFailure,
                     latency_ms: start.elapsed().as_millis() as f64,
                     failure_reason: Some(e.to_string()),
                 };
@@ -200,20 +250,17 @@ pub async fn check_target_reachable(
     let latency_ms = start.elapsed().as_millis() as f64;
     match result {
         Ok(Ok(_)) => HealthCheckResult {
-            success: true,
-            deferred: false,
+            outcome: ProbeOutcome::Success,
             latency_ms,
             failure_reason: None,
         },
         Ok(Err(e)) => HealthCheckResult {
-            success: false,
-            deferred: e.is::<crate::dns::ProbeDnsCapacityUnavailable>(),
+            outcome: ProbeOutcome::from_error(&e),
             latency_ms,
             failure_reason: Some(format!("Direct connect to {addr}: {e:#}")),
         },
         Err(_) => HealthCheckResult {
-            success: false,
-            deferred: false,
+            outcome: ProbeOutcome::Timeout,
             latency_ms,
             failure_reason: Some(format!("Direct connect to {addr} timed out")),
         },
@@ -1205,7 +1252,7 @@ impl<'a> HealthScheduler<'a> {
         let runtime = self.runtime;
         let proxy = &config.proxies[index];
         let now = Instant::now();
-        if result.deferred {
+        if result.deferred() {
             self.schedules[index] = ProbeSchedule {
                 next_due: now.checked_add(DEFERRED_HEALTH_RETRY),
                 in_flight: false,
@@ -1231,6 +1278,7 @@ impl<'a> HealthScheduler<'a> {
             reconcile_health_routing(config, state, runtime, &observations, original_checked).await;
             return true;
         }
+        let success = result.success();
         self.schedules[index] = ProbeSchedule {
             // An unrepresentably large interval means no timed repeat, not
             // an Instant overflow panic. Reload/shutdown still interrupt it.
@@ -1238,13 +1286,13 @@ impl<'a> HealthScheduler<'a> {
                 config.settings.health_check_interval_secs,
             )),
             in_flight: false,
-            latest: Some(result.success),
+            latest: Some(success),
             deferred: false,
         };
 
         tracing::debug!(
             proxy_id = %proxy.id,
-            success = result.success,
+            success = success,
             latency_ms = result.latency_ms,
             failure_reason = ?result.failure_reason,
             "Health check completed"
@@ -1252,13 +1300,13 @@ impl<'a> HealthScheduler<'a> {
 
         // Record metrics for this health check
         let latency_secs = result.latency_ms / 1000.0;
-        metrics::record_health_check(&proxy.id, result.success, latency_secs);
+        metrics::record_health_check(&proxy.id, success, latency_secs);
 
         state
             .record_health_check(
                 &proxy.id,
-                result.success,
-                if result.success {
+                success,
+                if success {
                     Some(result.latency_ms)
                 } else {
                     None
@@ -1268,7 +1316,7 @@ impl<'a> HealthScheduler<'a> {
             )
             .await;
 
-        if !result.success {
+        if !success {
             // Clear the recovery window as soon as the failed observation is
             // published. A reload can cancel the round before its failback
             // decision, and a later successful round must not reuse that window.
@@ -1373,8 +1421,11 @@ mod tests {
         }
 
         let observation = |success| HealthCheckResult {
-            success,
-            deferred: false,
+            outcome: if success {
+                ProbeOutcome::Success
+            } else {
+                ProbeOutcome::ConnectFailure
+            },
             latency_ms: 1.0,
             failure_reason: (!success).then(|| "fixture outage".into()),
         };
@@ -1494,8 +1545,7 @@ mod tests {
                     .publish(
                         0,
                         HealthCheckResult {
-                            success: false,
-                            deferred: true,
+                            outcome: ProbeOutcome::Deferred,
                             latency_ms: 0.0,
                             failure_reason: Some("Local DNS capacity is occupied".into()),
                         },
@@ -1547,13 +1597,13 @@ mod tests {
             let failed_result =
                 check_proxy_health(&failed, 2000, &HealthCheckTarget::default()).await;
             timeout(Duration::from_secs(2), failed_server).await???;
-            assert!(!failed_result.success && !failed_result.deferred);
+            assert!(!failed_result.success() && !failed_result.deferred());
             let (backup, backup_server) =
                 response_server(b"HTTP/1.1 200 Established\r\n\r\n".to_vec()).await?;
             let backup_result =
                 check_proxy_health(&backup, 2000, &HealthCheckTarget::default()).await;
             timeout(Duration::from_secs(2), backup_server).await???;
-            assert!(backup_result.success && !backup_result.deferred);
+            assert!(backup_result.success() && !backup_result.deferred());
             let (preferred, preferred_server) =
                 response_server(b"HTTP/1.1 200 Established\r\n\r\n".to_vec()).await?;
 
@@ -1590,8 +1640,7 @@ mod tests {
             }
             scheduler.schedules[1].latest = previously_observed.then_some(true);
             let deferred = || HealthCheckResult {
-                success: false,
-                deferred: true,
+                outcome: ProbeOutcome::Deferred,
                 latency_ms: 0.0,
                 failure_reason: Some("Local DNS capacity is occupied".into()),
             };
@@ -1656,7 +1705,7 @@ mod tests {
             // can satisfy failback. Merely retrying the prior observation cannot.
             let recovered =
                 check_proxy_health(&config.proxies[1], 2000, &HealthCheckTarget::default()).await;
-            assert!(recovered.success && !recovered.deferred);
+            assert!(recovered.success() && !recovered.deferred());
             timeout(Duration::from_secs(2), preferred_server).await???;
             assert!(scheduler.publish(1, recovered).await);
             assert!(!scheduler.schedules[1].deferred);
@@ -2964,7 +3013,7 @@ mod tests {
             }
             let result = check_proxy_health(&proxy, 1000, &HealthCheckTarget::default()).await;
             assert!(
-                result.success,
+                result.success(),
                 "source {source}: {:?}",
                 result.failure_reason
             );
@@ -3021,7 +3070,7 @@ mod tests {
             .await?;
             let request = request?;
             assert!(
-                result.success,
+                result.success(),
                 "target {configured}: {:?}; received {request:?}",
                 result.failure_reason
             );
@@ -3046,8 +3095,8 @@ mod tests {
         for (response, expected) in cases {
             let (proxy, task) = response_server(response).await?;
             let result = check_proxy_health(&proxy, 2000, &HealthCheckTarget::default()).await;
-            assert_eq!(result.success, expected, "exact status/header decision");
-            assert!(!result.deferred, "admitted CONNECT result was deferred");
+            assert_eq!(result.success(), expected, "exact status/header decision");
+            assert!(!result.deferred(), "admitted CONNECT result was deferred");
             assert!(
                 !result
                     .failure_reason
@@ -3081,7 +3130,7 @@ mod tests {
         });
         let started = Instant::now();
         let result = check_proxy_health(&proxy, 200, &HealthCheckTarget::default()).await;
-        assert!(!result.success);
+        assert!(!result.success());
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(timeout(Duration::from_secs(1), server).await???, 0);
         proxy.auth.username = Some("only-one".into());
@@ -3107,7 +3156,7 @@ mod tests {
             proxy.auth.password = Some("get-pass".into());
             proxy.health_check_url = Some(target.into());
             let result = check_proxy_health(&proxy, 1000, &HealthCheckTarget::default()).await;
-            assert!(result.success, "{:?}", result.failure_reason);
+            assert!(result.success(), "{:?}", result.failure_reason);
             let request = task.await??;
             assert!(
                 request.starts_with(&format!("GET {target} HTTP/1.1\r\n")),
@@ -3120,7 +3169,7 @@ mod tests {
         assert!(
             !check_proxy_health(&proxy, 1000, &HealthCheckTarget::default())
                 .await
-                .success
+                .success()
         );
         task.await??;
         Ok(())
@@ -3142,7 +3191,7 @@ mod tests {
             let (mut proxy, server) = response_server(response.to_vec()).await?;
             proxy.health_check_url = Some("http://body.invalid/health".into());
             let result = check_proxy_health(&proxy, 2000, &HealthCheckTarget::default()).await;
-            assert!(result.success, "{:?}", result.failure_reason);
+            assert!(result.success(), "{:?}", result.failure_reason);
             assert!(server.await??.starts_with("GET http://body.invalid/health HTTP/1.1"));
         }
         Ok(())
@@ -3182,7 +3231,7 @@ mod tests {
             let (mut proxy, server) = response_server(response.to_vec()).await?;
             proxy.health_check_url = Some("http://body.invalid/health".into());
             let result = check_proxy_health(&proxy, 2000, &HealthCheckTarget::default()).await;
-            assert!(!result.success, "incomplete/malformed GET was reported healthy");
+            assert!(!result.success(), "incomplete/malformed GET was reported healthy");
             assert!(!result.failure_reason.unwrap_or_default().contains("redaction-body-token"));
             server.await??;
         }
@@ -3247,7 +3296,7 @@ mod tests {
         ] {
             let (proxy, server) = get_body_server(response.to_vec(), true, false).await?;
             let result = check_proxy_health(&proxy, 1000, &HealthCheckTarget::default()).await;
-            assert_eq!(result.success, expected, "{:?}", result.failure_reason);
+            assert_eq!(result.success(), expected, "{:?}", result.failure_reason);
             assert_ne!(result.failure_reason.as_deref(), Some("Connection timeout"));
             timeout(Duration::from_secs(1), server).await???;
         }
@@ -3268,9 +3317,9 @@ mod tests {
             let (proxy, server) = get_body_server(response.to_vec(), true, false).await?;
             let start = Instant::now();
             let result = check_proxy_health(&proxy, 200, &HealthCheckTarget::default()).await;
-            assert!(!result.success, "headers alone passed a stalled GET");
+            assert!(!result.success(), "headers alone passed a stalled GET");
             assert!(
-                !result.deferred,
+                !result.deferred(),
                 "remote I/O deadline was treated as local contention"
             );
             assert_eq!(result.failure_reason.as_deref(), Some("Connection timeout"));
@@ -3288,7 +3337,7 @@ mod tests {
         complete.extend(std::iter::repeat_n(b'x', MAX_HEALTH_BODY_BYTES as usize));
         let (proxy, server) = get_body_server(complete, true, false).await?;
         let result = check_proxy_health(&proxy, 2000, &HealthCheckTarget::default()).await;
-        assert!(result.success, "body at the exact byte limit must pass");
+        assert!(result.success(), "body at the exact byte limit must pass");
         timeout(Duration::from_secs(1), server).await???;
 
         let mut excessive_close = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
@@ -3316,7 +3365,7 @@ mod tests {
         ] {
             let (proxy, server) = get_body_server(response, false, true).await?;
             let result = check_proxy_health(&proxy, 2000, &HealthCheckTarget::default()).await;
-            assert!(!result.success);
+            assert!(!result.success());
             assert!(result
                 .failure_reason
                 .as_deref()
@@ -3848,13 +3897,35 @@ mod tests {
                     .await;
                     match mode {
                         "complete" => result?,
-                        "proxy_407" => {
-                            assert!(result.unwrap_err().is::<ProxyAuthenticationRejected>())
-                        }
-                        "origin_407" => {
+                        "proxy_407" | "origin_407" => {
                             let error = result.unwrap_err();
-                            assert!(!error.is::<ProxyAuthenticationRejected>());
+                            assert_eq!(
+                                error.is::<ProxyAuthenticationRejected>(),
+                                mode == "proxy_407"
+                            );
                             assert!(error.to_string().contains("407"));
+                            let report = crate::ConnectivityResult::from_probe(
+                                "upstream",
+                                HealthCheckResult::proxy_error(error, 1.0),
+                            );
+                            let json = serde_json::to_value(&report)?;
+                            let doctor = crate::doctor_proxy_result(&report, 500);
+                            if mode == "proxy_407" {
+                                assert_eq!(json["status"], "auth_required");
+                                assert_eq!(doctor.status, crate::DoctorStatus::Error);
+                                assert!(doctor.message.contains("Authentication required"));
+                                assert!(doctor
+                                    .suggestion
+                                    .unwrap_or_default()
+                                    .contains("credentials"));
+                            } else {
+                                assert_eq!(json["status"], "connect_failure");
+                                assert_eq!(doctor.status, crate::DoctorStatus::Error);
+                                assert!(doctor.message.contains("Health GET failed"));
+                                let advice = doctor.suggestion.unwrap_or_default();
+                                assert!(advice.contains("health target"));
+                                assert!(!advice.contains("credentials"));
+                            }
                         }
                         "wrong_origin" => assert!(result.unwrap_err().to_string().contains("TLS")),
                         _ => unreachable!(),
@@ -4258,7 +4329,7 @@ mod tests {
         };
         let result = check_target_reachable(1000, &target).await;
         assert!(
-            result.success,
+            result.success(),
             "expected success, got {:?}",
             result.failure_reason
         );
@@ -4280,7 +4351,7 @@ mod tests {
         for target in targets {
             let result = check_target_reachable(1000, &target).await;
             assert!(
-                result.success,
+                result.success(),
                 "direct IPv6 target {target:?}: {:?}",
                 result.failure_reason
             );
@@ -4307,7 +4378,7 @@ mod tests {
             port: address.port(),
         };
         let result = check_target_reachable(1000, &target).await;
-        assert!(result.success, "{:?}", result.failure_reason);
+        assert!(result.success(), "{:?}", result.failure_reason);
         let (mut accepted, _) = timeout(Duration::from_secs(1), listener.accept()).await??;
         let mut byte = [0];
         assert_eq!(
@@ -4322,7 +4393,7 @@ mod tests {
         };
         let result = check_target_reachable(1000, &target).await;
         assert!(
-            !result.success,
+            !result.success(),
             "a closed target cannot be reported reachable"
         );
         assert!(result

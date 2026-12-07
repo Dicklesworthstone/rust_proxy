@@ -1006,8 +1006,12 @@ mod tests {
                     reply_to_connect(listener, false),
                 );
                 server?;
-                assert!(health.success, "probe failed: {:?}", health.failure_reason);
-                assert!(!health.deferred);
+                assert!(
+                    health.success(),
+                    "probe failed: {:?}",
+                    health.failure_reason
+                );
+                assert!(!health.deferred());
                 Ok::<_, anyhow::Error>(())
             })
             .await?
@@ -1088,8 +1092,15 @@ mod tests {
                 crate::health::check_proxy_health(&proxy, 5000, &target),
             )
             .await?;
-            assert!(!health.success);
-            assert!(health.deferred, "{:?}", health.failure_reason);
+            assert!(!health.success());
+            assert!(health.deferred(), "{:?}", health.failure_reason);
+            let report = crate::ConnectivityResult::from_probe(&proxy.id, health);
+            let json = serde_json::to_value(&report)?;
+            assert_eq!(json["status"], "deferred");
+            assert!(json["latency_ms"].is_null());
+            let doctor = crate::doctor_proxy_result(&report, 5000);
+            assert_eq!(doctor.status, crate::DoctorStatus::Warning);
+            assert!(doctor.message.contains("probe deferred"));
             assert!(
                 tokio::time::timeout(Duration::from_millis(30), listener.accept())
                     .await
@@ -1101,8 +1112,8 @@ mod tests {
             port,
         };
         let direct = crate::health::check_target_reachable(100, &direct_target).await;
-        assert!(!direct.success);
-        assert!(direct.deferred);
+        assert!(!direct.success());
+        assert!(direct.deferred());
         let probe_error = tokio::time::timeout(
             Duration::from_millis(100),
             crate::proxy::connect_probe_tcp("localhost", port),
