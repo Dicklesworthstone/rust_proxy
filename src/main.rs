@@ -1768,6 +1768,7 @@ fn deactivation_firewall_names(
         receipt.is_current_boot()?,
         "Firewall ownership record belongs to another boot; run cleanup-stale before deactivating current rules"
     );
+    receipt.require_network_namespace()?;
     let canonical_config = std::fs::canonicalize(config_path)
         .context("Failed resolving the configuration selected for deactivation")?;
     // A watched symlink may have been retargeted after startup. Only a fresh,
@@ -1953,6 +1954,12 @@ fn cleanup_stale_locked(
     };
     let (chain_name, ipset_name, owner_pid, owner_alive, inspect_kernel) =
         if let Some(receipt) = &receipt {
+            let current_boot = receipt.is_current_boot()?;
+            if current_boot {
+                // Absence in a sibling network namespace says nothing about
+                // the owner's redirects. Keep its receipt and PID for retry.
+                receipt.require_network_namespace()?;
+            }
             // A recycled PID does not turn a crashed predecessor into a live
             // owner. Conversely, a receipt must not hide a disagreeing live
             // legacy pidfile while an operator investigates ownership.
@@ -1967,7 +1974,7 @@ fn cleanup_stale_locked(
                 receipt.ipset_name.as_str(),
                 Some(receipt.identity.pid),
                 receipt.owner_is_live()?,
-                receipt.is_current_boot()?,
+                current_boot,
             )
         } else {
             // Upgrade recovery for older daemons, which recorded only a PID.
@@ -11283,6 +11290,56 @@ mod tests {
         );
         assert!(!fixture.pid_path.exists());
         assert!(state::DaemonOwnership::acquire(&fixture.lock_path).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn foreign_network_namespace_preserves_recovery_and_deactivation_intent() -> Result<()> {
+        let mut fixture = CleanupReceiptFixture::new()?;
+        fixture.receipt.identity.start_ticks += 1;
+        fixture.publish(true)?;
+        let mut record = serde_json::to_value(&fixture.receipt)?;
+        let namespace = &mut record["network_namespace"];
+        namespace["inode"] = (namespace["inode"].as_u64().unwrap() + 1).into();
+        let receipt_bytes = serde_json::to_vec(&record)?;
+        std::fs::write(&fixture.receipt_path, &receipt_bytes)?;
+        let pid = std::fs::read(&fixture.pid_path)?;
+        fixture.prepare_backend(false);
+
+        let mut config = AppConfig::load_from(&fixture.receipt.config_path)?;
+        let intent = (config.active_proxy.clone(), config.settings.routing_enabled);
+        let deactivate = iptables::with_test_spawn(receipt_cleanup_backend, || {
+            deactivate_config_routing(
+                &mut config,
+                &fixture.receipt.config_path,
+                &fixture.receipt_path,
+                false,
+                true,
+            )
+        });
+        for error in [
+            deactivate.unwrap_err(),
+            fixture.cleanup_recorded().unwrap_err(),
+            fixture.cleanup(None).unwrap_err(),
+        ] {
+            assert!(
+                format!("{error:#}").contains("owning network namespace"),
+                "{error:#}"
+            );
+        }
+        let resources = fixture.startup_resources()?;
+        let error = iptables::with_test_spawn(receipt_cleanup_backend, || {
+            recover_startup_receipt(&resources)
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("owning network namespace"));
+        assert_eq!(std::fs::read(&fixture.receipt_path)?, receipt_bytes);
+        assert_eq!(std::fs::read(&fixture.pid_path)?, pid);
+        assert_eq!(
+            (config.active_proxy, config.settings.routing_enabled),
+            intent
+        );
+        CLEANUP_COMMANDS.with(|commands| assert!(commands.borrow().is_empty()));
         Ok(())
     }
 

@@ -1712,6 +1712,27 @@ pub const DEFAULT_LOCK_PATH: &str = "/run/rust_proxy.lock";
 /// restart must recover these names even if the configuration has changed.
 pub const DEFAULT_FIREWALL_RECEIPT_PATH: &str = "/run/rust_proxy.firewall.json";
 
+/// Linux network namespaces can share both the boot ID and the /run mount.
+/// The nsfs device and inode together identify the firewall we operated on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct NetworkNamespace {
+    device: u64,
+    inode: u64,
+}
+
+impl NetworkNamespace {
+    fn current() -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = fs::metadata("/proc/thread-self/ns/net")
+            .context("Cannot identify the current Linux network namespace")?;
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirewallReceipt {
     pub schema_version: u32,
@@ -1720,6 +1741,8 @@ pub struct FirewallReceipt {
     pub chain_name: String,
     pub ipset_name: String,
     pub listen_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    network_namespace: Option<NetworkNamespace>,
     /// Older receipts omit this field and cannot establish ownership of
     /// partially acquired sets. A final kernel marker remains sufficient.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1729,8 +1752,9 @@ pub struct FirewallReceipt {
 impl FirewallReceipt {
     pub fn new(config_path: &Path, settings: &crate::config::Settings) -> Result<Self> {
         let receipt = Self {
-            schema_version: 1,
+            schema_version: 2,
             identity: ProcessIdentity::current()?,
+            network_namespace: Some(NetworkNamespace::current()?),
             config_path: std::fs::canonicalize(config_path)
                 .context("Failed resolving firewall owner's configuration path")?,
             chain_name: settings.chain_name.clone(),
@@ -1744,8 +1768,16 @@ impl FirewallReceipt {
 
     fn validate(&self) -> Result<()> {
         anyhow::ensure!(
-            self.schema_version == 1,
+            matches!(self.schema_version, 1 | 2),
             "Unsupported firewall ownership record version"
+        );
+        anyhow::ensure!(
+            match (self.schema_version, self.network_namespace) {
+                (1, None) => true,
+                (2, Some(namespace)) => namespace.inode != 0,
+                _ => false,
+            },
+            "Invalid network namespace in firewall ownership record"
         );
         anyhow::ensure!(
             self.identity.pid > 0
@@ -1770,6 +1802,18 @@ impl FirewallReceipt {
     /// must not authorize deletion of unrelated rules with the same names.
     pub fn is_current_boot(&self) -> Result<bool> {
         Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim() == self.identity.boot_id)
+    }
+
+    pub fn require_network_namespace(&self) -> Result<()> {
+        if let Some(owner) = self.network_namespace {
+            let current = NetworkNamespace::current()?;
+            anyhow::ensure!(
+                current == owner,
+                "Recorded firewall belongs to network namespace {}:{}; current namespace is {}:{}. Retry in the owning network namespace",
+                owner.device, owner.inode, current.device, current.inode
+            );
+        }
+        Ok(())
     }
 
     pub fn load(path: &Path) -> Result<Option<Self>> {
@@ -4353,11 +4397,14 @@ mod tests {
         // A receipt written before checkpoints existed remains readable, but
         // supplies no additional authority to delete partially acquired sets.
         let mut legacy = serde_json::to_value(&receipt)?;
+        legacy["schema_version"] = 1.into();
+        legacy.as_object_mut().unwrap().remove("network_namespace");
         legacy.as_object_mut().unwrap().remove("acquisition");
         fs::write(&receipt_path, serde_json::to_vec(&legacy)?)?;
         let legacy = FirewallReceipt::load(&receipt_path)?.unwrap();
         assert_eq!(legacy.acquisition, None);
         assert_eq!(legacy.identity, receipt.identity);
+        legacy.require_network_namespace()?;
         Ok(())
     }
 
@@ -4386,11 +4433,17 @@ mod tests {
         unsupported.schema_version += 1;
         let mut builtin = receipt.clone();
         builtin.chain_name = "OUTPUT".into();
+        let mut absent_namespace = receipt.clone();
+        absent_namespace.network_namespace = None;
+        let mut invalid_namespace = receipt.clone();
+        invalid_namespace.network_namespace.as_mut().unwrap().inode = 0;
         for invalid in [
             b"{ incomplete".to_vec(),
             vec![b' '; 16 * 1024 + 1],
             serde_json::to_vec(&unsupported)?,
             serde_json::to_vec(&builtin)?,
+            serde_json::to_vec(&absent_namespace)?,
+            serde_json::to_vec(&invalid_namespace)?,
         ] {
             fs::write(&receipt_path, &invalid)?;
             assert!(FirewallReceipt::load(&receipt_path).is_err());

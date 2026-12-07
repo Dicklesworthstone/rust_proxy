@@ -200,6 +200,17 @@ def qualify_service_post_stop(binary, env, log, baseline, scenario, config_failu
     command, post_env = post_stop
     previous_requests = log.read_bytes()
     try:
+        if expected_uid == 0:
+            # Share the stale owner's /run and PID namespace, but give recovery
+            # a real network namespace with none of its chains or ipsets.
+            before = firewall(), RECEIPT.read_bytes(), PID_FILE.read_bytes()
+            foreign = subprocess.run(["unshare", "--net", "--", *command], env=post_env,
+                                     text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     timeout=15)
+            require(foreign.returncode != 0 and "owning network namespace" in foreign.stdout,
+                    f"post-stop in another network namespace did not refuse: {foreign.stdout}")
+            require(before == (firewall(), RECEIPT.read_bytes(), PID_FILE.read_bytes()),
+                    "wrong-namespace post-stop changed routing or released recovery evidence")
         result = json.loads(run(*command_prefix, *command, env=post_env))
         require(result["cleared"] and result["ownership_source"] == "receipt",
                 f"post-stop did not recover the dead owner's receipt: {result}")

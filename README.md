@@ -446,6 +446,12 @@ PID path exclusively after discovery. Reused PIDs and unreaped
 exited processes do not count as live owners; a record from a previous boot
 does not authorize changing the current boot's kernel objects.
 
+New ownership records also identify the Linux network namespace that installed
+the rules. If multiple namespaces share `/run`, run cleanup or deactivation
+in the owning namespace. A command in a different namespace preserves the PID,
+receipt and routing configuration for retry. Older version 1 receipts retain
+their original boot, process and kernel-marker checks.
+
 The chain and its acquisition marker are created in one exclusive transaction.
 A crash at this boundary leaves either no chain or a marked chain that the next
 startup can recover. Legacy iptables uses an atomic restore transaction. With
