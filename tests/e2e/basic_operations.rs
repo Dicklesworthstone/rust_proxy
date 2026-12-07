@@ -406,6 +406,54 @@ async fn cli_8bnf_check_format_and_environment_precedence() -> anyhow::Result<()
 }
 
 #[tokio::test]
+async fn configured_routing_prediction_reports_real_address_exclusions() -> anyhow::Result<()> {
+    let harness = TestHarness::new().await?;
+    std::fs::write(
+        &harness.config_path,
+        r#"
+active_proxy = "edge"
+targets = ["192.0.2.40", "192.0.2.41", "localhost"]
+[[proxies]]
+id = "edge"
+url = "http://192.0.2.40:3128"
+[proxies.auth]
+username_env = "RP_TEST_ONLY_SERVICE_USERNAME"
+password_env = "RP_TEST_ONLY_SERVICE_PASSWORD"
+[settings]
+include_aws_ip_ranges = false
+include_cloudflare_ip_ranges = false
+include_google_ip_ranges = false
+"#,
+    )?;
+    for (target, expected, exclusion) in [
+        ("192.0.2.40", false, Some("upstream:192.0.2.40")),
+        ("localhost", false, Some("system:loopback")),
+        ("192.0.2.41", true, None),
+        ("192.0.2.42", false, None),
+    ] {
+        let report = harness.run_command(&["test", target, "--json"]).json()?;
+        assert_eq!(report["prediction_basis"], "configured_config_prediction");
+        assert_eq!(report["would_proxy"], expected, "{report}");
+        assert_eq!(report["kernel_verified"], false);
+        let rows = report["configured_prediction"]["addresses"]
+            .as_array()
+            .unwrap();
+        assert!(!rows.is_empty());
+        for row in rows {
+            assert_eq!(row["would_proxy"], expected);
+            if let Some(source) = exclusion {
+                assert!(row["exclusions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|found| found["source"] == source));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn cli_8bnf_no_dns_target_hit_miss_and_removal_are_predictions() -> anyhow::Result<()> {
     let harness = TestHarness::new().await?;
     std::fs::write(
@@ -3253,9 +3301,10 @@ async fn config_directory_replacement_preserves_concurrent_cli_edits() -> anyhow
                 first.try_wait()?.is_none(),
                 "first writer exited before rotation"
             );
-            if std::fs::read_dir(&fds)?.flatten().any(|entry| {
-                std::fs::read_link(entry.path()).is_ok_and(|path| path == live)
-            }) {
+            if std::fs::read_dir(&fds)?
+                .flatten()
+                .any(|entry| std::fs::read_link(entry.path()).is_ok_and(|path| path == live))
+            {
                 return Ok::<_, anyhow::Error>(());
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -3266,16 +3315,18 @@ async fn config_directory_replacement_preserves_concurrent_cli_edits() -> anyhow
     std::fs::rename(&live, &retired)?;
     std::fs::create_dir(&live)?;
     std::fs::write(&config, r#"targets = ["new.test"]"#)?;
-    let replacement =
-        tokio::time::timeout(std::time::Duration::from_secs(2), add("second.test").output())
-            .await??;
+    let replacement = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        add("second.test").output(),
+    )
+    .await??;
     anyhow::ensure!(
         replacement.status.success(),
         "replacement writer: {replacement:?}"
     );
     drop(gate);
-    let first = tokio::time::timeout(std::time::Duration::from_secs(2), first.wait_with_output())
-        .await??;
+    let first =
+        tokio::time::timeout(std::time::Duration::from_secs(2), first.wait_with_output()).await??;
     assert!(!first.status.success());
     assert!(String::from_utf8_lossy(&first.stderr).contains("Configuration was not written"));
     for (path, expected) in [

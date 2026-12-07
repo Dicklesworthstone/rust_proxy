@@ -3093,6 +3093,7 @@ struct RoutingDecision {
     domain_in_targets: bool,
     target_provider: Option<String>,
     provider_range_matches: Vec<ProviderMatch>,
+    known_exclusion: bool,
     daemon_running: bool,
     active_proxy: Option<(String, String)>, // (id, url)
 }
@@ -3250,94 +3251,168 @@ fn parse_trace_target(input: &str) -> Result<TraceTarget> {
     })
 }
 
-/// Check if an IP address is within a CIDR range
-fn ip_in_cidr(ip_str: &str, cidr: &str) -> bool {
-    use std::net::Ipv4Addr;
-
-    let ip: Ipv4Addr = match ip_str.parse() {
-        Ok(ip) => ip,
-        Err(_) => return false,
-    };
-
-    let parts: Vec<&str> = cidr.split('/').collect();
-    if parts.len() != 2 {
-        return false;
-    }
-
-    let network: Ipv4Addr = match parts[0].parse() {
-        Ok(n) => n,
-        Err(_) => return false,
-    };
-
-    let prefix_len: u32 = match parts[1].parse() {
-        Ok(p) if p <= 32 => p,
-        _ => return false,
-    };
-
-    if prefix_len == 0 {
-        return true;
-    }
-
-    let mask = !0u32 << (32 - prefix_len);
-    let ip_bits = u32::from(ip);
-    let net_bits = u32::from(network);
-
-    (ip_bits & mask) == (net_bits & mask)
+/// A configuration-only prediction can lack either membership or exclusion evidence.
+#[derive(serde::Serialize)]
+struct ConfiguredAddressRoute {
+    address: std::net::Ipv4Addr,
+    would_proxy: Option<bool>,
+    matches: Vec<routing::RouteMatch>,
+    exclusions: Vec<routing::RouteMatch>,
 }
 
-/// Find which provider range (if any) contains an IP
-async fn find_provider_match(
-    ip: &str,
-    include_aws: bool,
-    include_cloudflare: bool,
-    include_google: bool,
-) -> Option<ProviderMatch> {
-    // Check Cloudflare first (most common for API providers)
-    if include_cloudflare {
-        if let Ok(ranges) = ip_ranges::fetch_cloudflare_ipv4().await {
-            for cidr in &ranges {
-                if ip_in_cidr(ip, cidr) {
-                    return Some(ProviderMatch {
-                        ip: ip.to_string(),
-                        provider: "cloudflare".to_string(),
-                        cidr: cidr.clone(),
-                    });
-                }
-            }
+#[derive(serde::Serialize)]
+struct ConfiguredPrediction {
+    addresses: Vec<ConfiguredAddressRoute>,
+    unavailable_sources: Vec<String>,
+}
+
+impl ConfiguredPrediction {
+    fn would_proxy(&self) -> Option<bool> {
+        if self
+            .addresses
+            .iter()
+            .any(|row| row.would_proxy == Some(true))
+        {
+            Some(true)
+        } else if self
+            .addresses
+            .iter()
+            .all(|row| row.would_proxy == Some(false))
+        {
+            Some(false)
+        } else {
+            None
         }
     }
 
-    // Check Google
-    if include_google {
-        if let Ok(ranges) = ip_ranges::fetch_google_ipv4().await {
-            for cidr in &ranges {
-                if ip_in_cidr(ip, cidr) {
-                    return Some(ProviderMatch {
-                        ip: ip.to_string(),
-                        provider: "google".to_string(),
-                        cidr: cidr.clone(),
-                    });
+    fn from_sources(
+        addresses: &[std::net::Ipv4Addr],
+        targets: Vec<SourceOutcome>,
+        upstreams: Vec<SourceOutcome>,
+        mut unavailable_targets: Vec<String>,
+        mut unavailable_upstreams: Vec<String>,
+    ) -> Self {
+        let missing = |outcomes: &[SourceOutcome]| -> Vec<String> {
+            outcomes
+                .iter()
+                .filter(|(_, result)| result.is_err())
+                .map(|(source, _)| source.label())
+                .collect()
+        };
+        unavailable_targets.extend(missing(&targets));
+        unavailable_upstreams.extend(missing(&upstreams));
+        let mut target_routes = RouteInventory::default();
+        let mut upstream_routes = RouteInventory::default();
+        target_routes.apply(targets);
+        upstream_routes.apply(upstreams);
+        let addresses = target_routes
+            .snapshot_inventory(&upstream_routes)
+            .inspect(addresses)
+            .into_iter()
+            .map(|row| {
+                let would_proxy = if !row.exclusions.is_empty() {
+                    Some(false)
+                } else if row.matches.is_empty() {
+                    unavailable_targets.is_empty().then_some(false)
+                } else {
+                    unavailable_upstreams.is_empty().then_some(true)
+                };
+                ConfiguredAddressRoute {
+                    address: row.address,
+                    would_proxy,
+                    matches: row.matches,
+                    exclusions: row.exclusions,
                 }
-            }
+            })
+            .collect();
+        unavailable_targets.extend(unavailable_upstreams);
+        unavailable_targets.sort();
+        unavailable_targets.dedup();
+        Self {
+            addresses,
+            unavailable_sources: unavailable_targets,
         }
     }
+}
 
-    // Check AWS
-    if include_aws {
-        if let Ok(ranges) = ip_ranges::fetch_aws_ipv4().await {
-            for cidr in &ranges {
-                if ip_in_cidr(ip, cidr) {
-                    return Some(ProviderMatch {
-                        ip: ip.to_string(),
-                        provider: "aws".to_string(),
-                        cidr: cidr.clone(),
-                    });
-                }
+async fn predict_configured_addresses(
+    config: &AppConfig,
+    domain: &str,
+    addresses: &[std::net::Ipv4Addr],
+    domain_in_targets: bool,
+) -> ConfiguredPrediction {
+    // Reuse the query's result on both sides. Two independent CDN lookups can
+    // return different addresses for the same name within one prediction.
+    let resolve = |hosts: Vec<String>| async move {
+        let (known, rest): (Vec<_>, Vec<_>) = hosts
+            .into_iter()
+            .partition(|host| host.trim_end_matches('.').eq_ignore_ascii_case(domain));
+        let mut report = dns::resolve_parallel(&rest).await;
+        report.total_domains += known.len();
+        for host in known {
+            let ips = addresses
+                .iter()
+                .copied()
+                .map(std::net::IpAddr::V4)
+                .collect();
+            report.resolved.push((host, ips));
+        }
+        report
+    };
+    let exclusions = async {
+        // Firewall exclusions depend on endpoint addresses. The CLI can
+        // resolve these even when only the service account has credentials.
+        let mut hosts = Vec::new();
+        let mut missing = Vec::new();
+        for proxy in &config.proxies {
+            match util::parse_proxy_url(&proxy.url) {
+                Ok(endpoint) => hosts.push(endpoint.host),
+                Err(_) => missing.push("invalid upstream endpoint".to_owned()),
             }
         }
+        hosts.sort();
+        hosts.dedup();
+        let report = resolve(hosts.clone()).await;
+        (upstream_outcomes_from_report(hosts, &report), missing)
+    };
+    let mut checked = config.clone();
+    checked
+        .targets
+        .retain(|entry| config::canonical_target_domain(entry.domain()).is_ok());
+    let invalid_targets = checked.targets.len() != config.targets.len();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let discovery = target_source_outcomes_with_resolver(&checked, resolve);
+    let (targets, upstreams) = tokio::join!(
+        tokio::time::timeout_at(deadline, discovery),
+        tokio::time::timeout_at(deadline, exclusions),
+    );
+    let (targets, mut missing_targets) = match targets {
+        Ok(outcomes) => (outcomes, Vec::new()),
+        Err(_) => {
+            let queried = domain_in_targets.then(|| {
+                let entries = addresses.iter().map(ToString::to_string).collect();
+                (RouteSource::Domain(domain.to_owned()), Ok(entries))
+            });
+            (
+                queried.into_iter().collect(),
+                vec!["target and provider discovery deadline".into()],
+            )
+        }
+    };
+    if invalid_targets {
+        missing_targets.push("invalid target hostname".into());
     }
-
-    None
+    let (upstreams, missing_upstreams) = match upstreams {
+        Ok(complete) => complete,
+        Err(_) => (Vec::new(), vec!["upstream exclusions".into()]),
+    };
+    ConfiguredPrediction::from_sources(
+        addresses,
+        targets,
+        upstreams,
+        missing_targets,
+        missing_upstreams,
+    )
 }
 
 async fn test_cmd(url: &str, verbose: bool, no_dns: bool, output: &OutputDispatcher) -> Result<()> {
@@ -3486,45 +3561,29 @@ async fn test_cmd(url: &str, verbose: bool, no_dns: bool, output: &OutputDispatc
                 })
         })
         .collect();
-    if live.is_none() && !no_dns && !resolved_ips.is_empty() {
+    let configured_prediction = if live.is_none() && !addresses.is_empty() {
         if verbose {
-            println!("[5/5] Checking provider IP ranges...");
+            println!(
+                "[5/5] Resolving configured targets, provider ranges and upstream exclusions..."
+            );
         }
-        for ip in &resolved_ips {
-            if let Some(m) = find_provider_match(
-                ip,
-                config.settings.include_aws_ip_ranges,
-                config.settings.include_cloudflare_ip_ranges,
-                config.settings.include_google_ip_ranges,
-            )
-            .await
-            {
-                if verbose {
-                    println!(
-                        "      IP {}: {} matches {} range {}",
-                        ip,
-                        "✓".green(),
-                        m.provider,
-                        m.cidr
-                    );
+        let prediction =
+            predict_configured_addresses(&config, &domain, &addresses, domain_in_targets).await;
+        for row in &prediction.addresses {
+            for matched in &row.matches {
+                if matched.kind == routing::RouteSourceKind::Provider {
+                    provider_range_matches.push(ProviderMatch {
+                        ip: row.address.to_string(),
+                        provider: matched.source.trim_start_matches("provider:").to_owned(),
+                        cidr: matched.entry.clone(),
+                    });
                 }
-                provider_range_matches.push(m);
-            } else if verbose {
-                println!("      IP {}: {} no provider range match", ip, "✗".red());
             }
         }
-        if verbose {
-            println!();
-        }
-    } else if verbose && !no_dns {
-        println!("[5/5] Checking provider IP ranges...");
-        println!("      Skipped (no resolved IPs)");
-        println!();
-    } else if verbose {
-        println!("[5/5] Checking provider IP ranges...");
-        println!("      Skipped (--no-dns flag)");
-        println!();
-    }
+        Some(prediction)
+    } else {
+        None
+    };
 
     // Get active proxy info
     let selected_id = live
@@ -3568,10 +3627,15 @@ async fn test_cmd(url: &str, verbose: bool, no_dns: bool, output: &OutputDispatc
                 "configured_config_prediction"
             },
         )
-    } else if live.is_none() && !resolved_ips.is_empty() {
+    } else if let Some(prediction) = &configured_prediction {
+        let matched = prediction.would_proxy();
         (
-            Some(domain_in_targets || !provider_range_matches.is_empty()),
-            "configured_config_prediction",
+            matched,
+            if matched.is_some() {
+                "configured_config_prediction"
+            } else {
+                "unknown"
+            },
         )
     } else {
         // In particular, a live daemon with inaccessible kernel/retained
@@ -3588,6 +3652,12 @@ async fn test_cmd(url: &str, verbose: bool, no_dns: bool, output: &OutputDispatc
         domain_in_targets,
         target_provider,
         provider_range_matches,
+        known_exclusion: configured_prediction
+            .as_ref()
+            .is_some_and(|p| p.addresses.iter().any(|row| !row.exclusions.is_empty()))
+            || address_routes
+                .as_ref()
+                .is_some_and(|rows| rows.iter().any(|row| !row.exclusions.is_empty())),
         daemon_running,
         active_proxy,
     };
@@ -3601,6 +3671,7 @@ async fn test_cmd(url: &str, verbose: bool, no_dns: bool, output: &OutputDispatc
         payload["applied_inventory_match"] = serde_json::json!(applied_inventory_match);
         payload["inventory_status"] = applied_inventory.status.clone().into();
         payload["address_routes"] = serde_json::json!(address_routes);
+        payload["configured_prediction"] = serde_json::to_value(&configured_prediction)?;
         payload["kernel_verified"] = live_ipset_match.is_some().into();
         payload["exact_hostname_isolation"] = false.into();
         payload["applied_proxy"] = serde_json::json!(live.and_then(|snapshot| snapshot
@@ -3616,6 +3687,22 @@ async fn test_cmd(url: &str, verbose: bool, no_dns: bool, output: &OutputDispatc
         println!("Routing basis: {prediction_basis}");
         println!("Daemon observation: {}", observed.status);
         println!("Applied inventory: {}", applied_inventory.status);
+        if let Some(prediction) = &configured_prediction {
+            for row in &prediction.addresses {
+                for matched in row.matches.iter().chain(&row.exclusions) {
+                    println!(
+                        "  {} matches {} entry {}",
+                        row.address, matched.source, matched.entry
+                    );
+                }
+            }
+            if !prediction.unavailable_sources.is_empty() {
+                println!(
+                    "Unavailable routing sources: {}",
+                    prediction.unavailable_sources.join(", ")
+                );
+            }
+        }
         if let Some(reports) = address_routes {
             for report in reports {
                 for matched in &report.matches {
@@ -3776,7 +3863,7 @@ fn output_test_standard(decision: &RoutingDecision, verbose: bool) {
 fn build_suggestions(decision: &RoutingDecision) -> Vec<String> {
     let mut suggestions = Vec::new();
 
-    if decision.would_proxy == Some(false) {
+    if decision.would_proxy == Some(false) && !decision.known_exclusion {
         suggestions.push(format!(
             "Add domain to targets: rust_proxy targets add {}",
             decision.domain
@@ -9229,6 +9316,67 @@ mod tests {
     // Scope A: machine-mode payloads must be free of ANSI escapes
     // =========================================================================
 
+    #[test]
+    fn configured_prediction_accounts_for_shared_ips_exclusions_and_missing_sources() -> Result<()>
+    {
+        let ips = [
+            "192.0.2.4".parse()?,
+            "192.0.2.5".parse()?,
+            "192.0.2.6".parse()?,
+            "127.0.0.3".parse()?,
+        ];
+        let targets = || {
+            vec![
+                (
+                    RouteSource::Domain("other.example".into()),
+                    Ok(HashSet::from(["192.0.2.4".into()])),
+                ),
+                (
+                    RouteSource::Provider("google"),
+                    Ok(HashSet::from(["192.0.2.5/32".into()])),
+                ),
+                (
+                    RouteSource::Provider("aws"),
+                    Err(anyhow::anyhow!("unavailable feed")),
+                ),
+            ]
+        };
+        let upstreams = || {
+            vec![(
+                RouteSource::Upstream("proxy.example".into()),
+                Ok(HashSet::from(["192.0.2.5".into()])),
+            )]
+        };
+        let discovered =
+            ConfiguredPrediction::from_sources(&ips, targets(), upstreams(), vec![], vec![]);
+        assert_eq!(discovered.would_proxy(), Some(true));
+        let outcomes = |report: &ConfiguredPrediction| {
+            ips.map(|ip| {
+                report
+                    .addresses
+                    .iter()
+                    .find(|row| row.address == ip)
+                    .unwrap()
+                    .would_proxy
+            })
+        };
+        assert_eq!(
+            outcomes(&discovered),
+            [Some(true), Some(false), None, Some(false)]
+        );
+        assert_eq!(discovered.unavailable_sources, ["provider:aws"]);
+        let mut sources = upstreams();
+        sources.push((
+            RouteSource::Upstream("backup.example".into()),
+            Err(anyhow::anyhow!("DNS")),
+        ));
+        let uncertain =
+            ConfiguredPrediction::from_sources(&ips, targets(), sources, vec![], vec![]);
+        assert_eq!(outcomes(&uncertain), [None, Some(false), None, Some(false)]);
+        assert_eq!(uncertain.would_proxy(), None);
+        Ok(())
+    }
+
     fn fixture_decision() -> RoutingDecision {
         RoutingDecision {
             input: "https://api.anthropic.com/v1/messages".to_string(),
@@ -9243,6 +9391,7 @@ mod tests {
                 provider: "anthropic".to_string(),
                 cidr: "104.18.32.0/19".to_string(),
             }],
+            known_exclusion: false,
             daemon_running: false,
             active_proxy: None,
         }

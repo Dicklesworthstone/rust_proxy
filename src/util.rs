@@ -734,8 +734,9 @@ impl LockedDirectoryPath {
     pub(crate) fn verify_selected_directory(&self) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
         let parent = nonempty_parent(&self.selected);
-        let current = std::fs::metadata(parent)
-            .with_context(|| format!("Cannot verify the selected directory {}", parent.display()))?;
+        let current = std::fs::metadata(parent).with_context(|| {
+            format!("Cannot verify the selected directory {}", parent.display())
+        })?;
         let held = self.directory.metadata()?;
         anyhow::ensure!(
             (current.dev(), current.ino()) == (held.dev(), held.ino()),
@@ -830,8 +831,9 @@ impl PersistenceLock {
     /// A CLI config save claims to affect the selected configuration. An
     /// additive state flush instead acknowledges a committed delta exactly once.
     pub(crate) fn write_config(&self, content: &[u8]) -> Result<()> {
-        self.verify_selected_directory()
-            .context("Configuration was not written; inspect the selected configuration before retrying")?;
+        self.verify_selected_directory().context(
+            "Configuration was not written; inspect the selected configuration before retrying",
+        )?;
         self.write(content)?;
         self.verify_selected_directory()
             .context("Configuration was written in the original directory; inspect the selected configuration before retrying")
@@ -845,7 +847,9 @@ impl PersistenceLock {
         let target = publication_path(requested)?;
         let parent = std::fs::metadata(nonempty_parent(&target))?;
         let locked = self.target.directory.metadata()?;
-        let name = target.file_name().context("Sidecar path must name a file")?;
+        let name = target
+            .file_name()
+            .context("Sidecar path must name a file")?;
         anyhow::ensure!(
             (parent.dev(), parent.ino()) == (locked.dev(), locked.ino())
                 && Some(name) != self.io_path().file_name(),
@@ -1802,7 +1806,9 @@ mod tests {
             || transaction.write_config(b"committed"),
         )
         .unwrap_err();
-        assert!(error.to_string().contains("was written in the original directory"));
+        assert!(error
+            .to_string()
+            .contains("was written in the original directory"));
         assert_eq!(std::fs::read(&path)?, b"replacement");
         assert_eq!(std::fs::read(captured.as_ref())?, b"committed");
         drop(transaction);

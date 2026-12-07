@@ -575,6 +575,15 @@ matches and exclusions, while `prediction_basis` distinguishes `live_ipset`,
 `applied_inventory`, and configuration-only predictions. `kernel_verified` is
 true only for a successful live inspection.
 
+Without a verified daemon, a DNS-enabled prediction compares every destination
+address with the configured targets, enabled provider ranges and upstream
+exclusions. A second hostname sharing a target address can match. Loopback and
+known upstream addresses take precedence over target matches. The
+`configured_prediction` field lists per-address evidence and sources that
+could not be checked. Each enabled feed is fetched once for the prediction.
+If missing information could change a decision, that address reports
+`would_proxy: null`.
+
 When a live daemon has neither usable kernel evidence nor a matching inventory,
 `would_proxy` is `null` and the basis is `unknown`; missing evidence cannot prove
 that an unlisted shared-IP destination will stay direct. Failed or IPv6-only DNS

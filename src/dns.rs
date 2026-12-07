@@ -918,12 +918,17 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(
-            error.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+            error
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error(),
             Some(libc::EAGAIN)
         );
         assert_eq!(
-            lookup_forwarding("LOCALHOST", port, &SLOTS, &JOBS, move |_, _| Ok(vec![address]))
-                .await?,
+            lookup_forwarding("LOCALHOST", port, &SLOTS, &JOBS, move |_, _| Ok(vec![
+                address
+            ]))
+            .await?,
             vec![address]
         );
         Ok(())
@@ -987,8 +992,8 @@ mod tests {
         let occupied = SLOTS.acquire().await?;
         for host in ["127.0.0.1", "::1", "::ffff:192.0.2.8"] {
             for port in [0, u16::MAX] {
-                let addresses = tokio::time::timeout(Duration::from_millis(100), resolve(host, port))
-                    .await??;
+                let addresses =
+                    tokio::time::timeout(Duration::from_millis(100), resolve(host, port)).await??;
                 assert_eq!(addresses, vec![SocketAddr::new(host.parse()?, port)]);
                 assert_eq!(SLOTS.available_permits(), 0);
             }
@@ -996,11 +1001,14 @@ mod tests {
 
         // A hostname shares the same worker limit and its caller's deadline
         // covers queueing. Timing out while queued must not leak a permit.
-        assert!(tokio::time::timeout(Duration::from_millis(30), resolve("localhost", 3128))
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), resolve("localhost", 3128))
+                .await
+                .is_err()
+        );
         drop(occupied);
-        let addresses = tokio::time::timeout(Duration::from_secs(2), resolve("localhost", 3128)).await??;
+        let addresses =
+            tokio::time::timeout(Duration::from_secs(2), resolve("localhost", 3128)).await??;
         assert!(!addresses.is_empty());
         assert!(addresses
             .iter()
