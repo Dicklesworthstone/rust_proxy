@@ -166,6 +166,11 @@ def generated_post_stop(binary, env, scenario, uid=0):
         post_env[name] = value.replace("%%", "%")
     for name in ("RUST_PROXY_CONFIG", "RUST_PROXY_STATE_DIR"):
         require(post_env.get(name) == env[name], f"post-stop lost the operator's {name}")
+    write_paths = [path for assignment in directives.get("ReadWritePaths", [])
+                   for path in shlex.split(assignment)]
+    require(set(write_paths) == {"/run", "-" + str(Path(env["RUST_PROXY_CONFIG"]).parent),
+                                 "-" + env["RUST_PROXY_STATE_DIR"]},
+            f"manager namespace depends on optional operator directories: {write_paths}")
     caps = " ".join("CAP_" + cap.upper() for cap in SERVICE_CAPS)
     require(directives.get("AmbientCapabilities") == [caps]
             and directives.get("CapabilityBoundingSet") == [caps]
@@ -192,8 +197,15 @@ def qualify_service_post_stop(binary, env, log, baseline, scenario, config_failu
     # The receipt owns the old generation even if configuration disappeared or
     # became invalid after startup. Preserve the input for later fixture stages.
     saved_config = config.read_bytes()
-    if config_failure == "missing":
-        config.rename(config.with_name(f"{scenario}.saved.toml"))
+    saved_directory = None
+    if config_failure == "missing-directories":
+        state_dir = Path(env["RUST_PROXY_STATE_DIR"])
+        require(state_dir.parent == config.parent and config.parent != WORK,
+                "missing-directory case requires the fixture's private operator subtree")
+        saved_directory = config.parent.with_name(f"{scenario}.saved-directory")
+        config.parent.rename(saved_directory)
+        require(not config.parent.exists() and not state_dir.exists(),
+                "selected operator directories remain visible after rotation")
     else:
         require(config_failure == "invalid", "unknown post-stop config failure")
         config.write_text("[invalid configuration\n")
@@ -226,10 +238,14 @@ def qualify_service_post_stop(binary, env, log, baseline, scenario, config_failu
         print(f"PASS {scenario}: generated post-stop restored routing without restart; "
               "missing receipt needs no valid config", flush=True)
     finally:
-        config.write_bytes(saved_config)
-        if expected_uid != 0:
-            os.chown(config, OPERATOR_UID, OPERATOR_UID)
-            config.chmod(0o600)
+        if saved_directory is not None:
+            require(not config.parent.exists(), "post-stop recreated operator directories")
+            saved_directory.rename(config.parent)
+        else:
+            config.write_bytes(saved_config)
+            if expected_uid != 0:
+                os.chown(config, OPERATOR_UID, OPERATOR_UID)
+                config.chmod(0o600)
 
 
 def operator_files(env, require_state=True):
@@ -319,7 +335,7 @@ def qualify_capability_service(binary, original_env, log, baseline):
     operator_files(env)
     require(firewall() == baseline and not RECEIPT.exists() and not PID_FILE.exists(),
             "custom-user graceful shutdown left owned resources")
-    qualify_service_post_stop(binary, env, log, baseline, "post-stop-capability", "missing",
+    qualify_service_post_stop(binary, env, log, baseline, "post-stop-capability", "missing-directories",
                               command_prefix=credentials, expected_uid=SERVICE_UID)
     operator_files(env)
     installation = subprocess.run([*credentials, binary, "service", "install"], env=env,

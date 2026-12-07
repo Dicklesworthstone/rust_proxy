@@ -1654,14 +1654,18 @@ fn hardening_section(config_path: &Path, state_dir: &Path) -> Result<String> {
     let mut section = String::new();
     section.push_str("\n# Security hardening (limited due to iptables requirement)\n");
     section.push_str("ProtectSystem=strict\n");
-    section.push_str(&format!(
-        "ReadWritePaths={}\n",
-        quote_service_value(service_path(config_dir, "config directory")?)
-    ));
-    section.push_str(&format!(
-        "ReadWritePaths={}\n",
-        quote_service_value(service_path(state_dir, "state directory")?)
-    ));
+    // systemd sets up a new mount namespace for ExecStopPost too. If either
+    // operator directory was moved after a crash, recovery still needs /run.
+    for (dir, label) in [
+        (config_dir, "config directory"),
+        (state_dir, "state directory"),
+    ] {
+        let path = service_path(dir, label)?;
+        section.push_str(&format!(
+            "ReadWritePaths={}\n",
+            quote_service_value(&format!("-{path}"))
+        ));
+    }
     // ReadWritePaths controls the mount namespace, not normal file permissions.
     // The common service capability contract provides DAC_OVERRIDE and CHOWN;
     // explicit write paths still constrain IO for hardened installations.
@@ -2518,7 +2522,7 @@ mod tests {
         let service = generate_service_file(binary, config, "root", "root", true)?;
         for required in [
             "ProtectSystem=strict",
-            "ReadWritePaths=\"/etc/rust_proxy\"",
+            "ReadWritePaths=\"-/etc/rust_proxy\"",
             "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE CAP_CHOWN",
             "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE CAP_CHOWN",
             "NoNewPrivileges=yes",
@@ -2547,6 +2551,20 @@ mod tests {
         // same permissions. Prevent either installation path from drifting.
         let shipped = include_str!("../rust_proxy.service");
         for unit in [&service[..], shipped] {
+            let write_paths: Vec<_> = unit
+                .lines()
+                .filter_map(|line| line.strip_prefix("ReadWritePaths="))
+                .map(|path| path.trim_matches('"'))
+                .collect();
+            assert_eq!(
+                write_paths
+                    .iter()
+                    .copied()
+                    .filter(|path| !path.starts_with('-'))
+                    .collect::<Vec<_>>(),
+                ["/run"],
+                "missing operator directories must not block the recovery command"
+            );
             let start_recovery = unit
                 .lines()
                 .find_map(|line| line.strip_prefix("ExecStartPre="))
@@ -2672,7 +2690,7 @@ mod tests {
             r#"ExecStartPre=":/opt/rust proxy/$HOME/%%i;tool" cleanup-stale"#,
             r#"ExecStopPost=":/opt/rust proxy/$HOME/%%i;tool" cleanup-stale --recorded-only"#,
             r#"Environment="RUST_PROXY_CONFIG=/etc/proxy \"quoted\"\\$HOME/%%i/config.toml""#,
-            r#"ReadWritePaths="/etc/proxy \"quoted\"\\$HOME/%%i""#,
+            r#"ReadWritePaths="-/etc/proxy \"quoted\"\\$HOME/%%i""#,
             r#"Environment="XTABLES_LOCKFILE=/run/xtables.lock""#,
         ] {
             assert_eq!(
@@ -2853,7 +2871,7 @@ mod tests {
                 .and_then(|value| value.strip_suffix('"'))
                 .context("Generated service lacks state-directory override")?;
             assert_eq!(assignment, "/tmp/operator state");
-            let allowance = "ReadWritePaths=\"/tmp/operator state\"";
+            let allowance = "ReadWritePaths=\"-/tmp/operator state\"";
             assert_eq!(
                 service.lines().filter(|line| *line == allowance).count(),
                 usize::from(hardened)
@@ -2887,7 +2905,7 @@ mod tests {
             cwd.display()
         );
         let allowance = format!(
-            r#"ReadWritePaths="{}/operator \"state\"\\$HOME/%%i""#,
+            r#"ReadWritePaths="-{}/operator \"state\"\\$HOME/%%i""#,
             cwd.display()
         );
         let lock_environment = r#"Environment="XTABLES_LOCKFILE=/run/xtables.lock""#;

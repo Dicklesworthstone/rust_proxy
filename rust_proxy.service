@@ -39,8 +39,9 @@ ProtectSystem=strict
 # Allow access to config and state directories
 # Config: ~/.config/rust_proxy/config.toml -> /root/.config/rust_proxy/
 # State:  ~/.local/state/rust_proxy/state.json -> /root/.local/state/rust_proxy/
-ReadWritePaths=/root/.config/rust_proxy
-ReadWritePaths=/root/.local/state/rust_proxy
+# Recovery uses /run even if an operator has moved either directory.
+ReadWritePaths=-/root/.config/rust_proxy
+ReadWritePaths=-/root/.local/state/rust_proxy
 Environment=RUST_PROXY_CONFIG=/root/.config/rust_proxy/config.toml
 Environment=RUST_PROXY_STATE_DIR=/root/.local/state/rust_proxy
 # The pidfile and exclusive daemon ownership lock live directly in /run.

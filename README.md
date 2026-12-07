@@ -888,6 +888,9 @@ Generated and bundled units run `cleanup-stale --recorded-only` in `ExecStopPost
 This removes recorded redirects after a crash, forced stop, stop timeout, or
 partially failed startup even when no restart follows. Recovery shares the
 daemon's executable, paths, and permissions, and reports failures to systemd.
+The hardened unit can run this recovery hook even if the operator's config or
+state directory has disappeared. The private ownership record and lock in
+`/run` identify which routes may be removed.
 Existing installations need the updated unit: rerun `service install --replace`
 with the same config and state paths, or regenerate your custom unit and reload
 systemd.
