@@ -1611,6 +1611,9 @@ fn deactivate_config_routing(
     if plan.action == DeactivateAction::ProceedClear && plan.removal.is_some() {
         iptables::clear_rules(&plan.chain_name, &plan.ipset_name)?;
     }
+    if let Some(backend) = &plan.backend {
+        backend.verify()?;
+    }
     (config.active_proxy, config.settings.routing_enabled) = plan.intent_after(config);
     Ok((plan.action, plan.chain_name, plan.ipset_name))
 }
@@ -1621,6 +1624,7 @@ struct DeactivationPlan {
     ipset_name: String,
     receipt: Option<state::FirewallReceipt>,
     removal: Option<iptables::RuleRemoval>,
+    backend: Option<iptables::RecordedBackendGuard>,
 }
 
 fn inspect_deactivation(
@@ -1638,6 +1642,7 @@ fn inspect_deactivation(
             ipset_name: config.settings.ipset_name.clone(),
             receipt: None,
             removal: None,
+            backend: None,
         });
     }
     let receipt = state::FirewallReceipt::load(receipt_path)?;
@@ -1647,13 +1652,20 @@ fn inspect_deactivation(
         receipt.as_ref(),
         &state::observe_runtime(config_path),
     )?;
+    let backend = iptables::RecordedBackendGuard::enter(
+        receipt
+            .as_ref()
+            .and_then(|receipt| receipt.firewall_backend),
+    )?;
     let removal = iptables::inspect_rule_removal(&chain_name, &ipset_name, None)?;
+    backend.verify()?;
     Ok(DeactivationPlan {
         action: deactivate_action(removal.is_some(), firewall_authorized, false),
         chain_name,
         ipset_name,
         receipt,
         removal,
+        backend: Some(backend),
     })
 }
 
@@ -2003,6 +2015,12 @@ fn cleanup_stale_locked(
         }));
         bail!("Daemon is alive (pid {pid}); refusing to clear state it owns.");
     }
+    let backend = iptables::RecordedBackendGuard::enter(
+        receipt
+            .as_ref()
+            .filter(|_| inspect_kernel)
+            .and_then(|receipt| receipt.firewall_backend),
+    )?;
     let had_chain = inspect_kernel && iptables::chain_snapshot(chain_name)?.present;
     let had_ipset = inspect_kernel && iptables::ipset_present(ipset_name)?;
     let had_temporary_ipset = inspect_kernel
@@ -2046,6 +2064,7 @@ fn cleanup_stale_locked(
             // Release the receipt last. If the PID changed or cannot be
             // removed after kernel teardown, retain the names and owner needed
             // for a receipt-only retry with missing or invalid configuration.
+            backend.verify()?;
             if let Some(pid) = owner_pid {
                 state::remove_owned_pidfile(pid_path, pid)?;
             }
@@ -5412,18 +5431,19 @@ struct DaemonResources {
 }
 
 impl DaemonResources {
-    fn prepare_firewall(&mut self, receipt: state::FirewallReceipt) -> Result<()> {
+    fn prepare_firewall(&mut self, mut receipt: state::FirewallReceipt) -> Result<()> {
         // Matching configured names are not ownership. Preparation refuses
         // foreign objects and rolls back its own partial acquisition before
         // this guard is allowed to clean anything up.
         let chain_name = receipt.chain_name.clone();
         let ipset_name = receipt.ipset_name.clone();
-        iptables::prepare_owned_routing(&chain_name, &ipset_name, |acquisition| {
+        iptables::prepare_owned_routing(&chain_name, &ipset_name, |acquisition, backend| {
             let ownership = self
                 .ownership
                 .as_ref()
                 .context("Missing daemon ownership lock")?;
             if acquisition == iptables::RoutingAcquisition::Reserved {
+                receipt.bind_backend(backend);
                 receipt.publish(&self.receipt_path, ownership)?;
                 // The receipt becomes recovery evidence only after ownership
                 // preflight. A refused foreign name must not pin future
@@ -5454,7 +5474,10 @@ impl DaemonResources {
                 self.receipt_path.display(),
                 self.pid_path.display()
             );
+            receipt.require_network_namespace()?;
+            let backend = iptables::RecordedBackendGuard::enter(receipt.firewall_backend)?;
             iptables::clear_rules(&receipt.chain_name, &receipt.ipset_name)?;
+            backend.verify()?;
         }
         if pid_written {
             state::remove_owned_pidfile(&self.pid_path, std::process::id())?;
@@ -10412,7 +10435,10 @@ mod tests {
         }
 
         for case in ["file_sync", "directory_sync", "raced_receipt"] {
-            let fixture = CleanupReceiptFixture::new()?;
+            let mut fixture = CleanupReceiptFixture::new()?;
+            fixture
+                .receipt
+                .bind_backend(iptables::FirewallBackend::Legacy);
             fixture.prepare_backend(false);
             let mut resources = fixture.startup_resources()?;
             state::write_pidfile(&fixture.pid_path, std::process::id())?;
@@ -10521,6 +10547,7 @@ mod tests {
         std::fs::write(&config_path, toml::to_string(&config)?)?;
         let retry_receipt = state::FirewallReceipt::new(&config_path, &config.settings)?;
         let mut partial_receipt = retry_receipt.clone();
+        partial_receipt.bind_backend(iptables::FirewallBackend::Legacy);
         partial_receipt.acquisition = Some(iptables::RoutingAcquisition::PrimarySet);
         let ownership = state::DaemonOwnership::acquire(&lock_path)?;
         state::write_pidfile(&pid_path, std::process::id())?;
@@ -11340,8 +11367,87 @@ mod tests {
     }
 
     #[test]
+    fn switched_firewall_backend_preserves_receipt_pid_and_routing_intent() -> Result<()> {
+        fn switched_tools(program: &str, args: &[&str], _: Option<&str>) -> Result<String> {
+            match (program, args) {
+                ("iptables" | "iptables-restore", ["--version"]) => {
+                    Ok(format!("{program} v1.8.11 (legacy)"))
+                }
+                // This backend really has no corresponding chain or set. Its
+                // absence must never retire ownership of the other firewall.
+                ("iptables", ["-t", "nat", "-S", _]) => Err(iptables::test_command_failure(
+                    program,
+                    1,
+                    "No chain/target/match by that name",
+                )),
+                ("ipset", ["list", _]) => Err(iptables::test_command_failure(
+                    program,
+                    1,
+                    "The set with the given name does not exist",
+                )),
+                _ => panic!("unexpected mutation on the alternate firewall: {program} {args:?}"),
+            }
+        }
+
+        let mut fixture = CleanupReceiptFixture::new()?;
+        fixture
+            .receipt
+            .bind_backend(iptables::FirewallBackend::NfTables);
+        fixture.receipt.identity.start_ticks += 1;
+        fixture.publish(true)?;
+        let receipt = std::fs::read(&fixture.receipt_path)?;
+        let pid = std::fs::read(&fixture.pid_path)?;
+        let mut config = AppConfig::load_from(&fixture.receipt.config_path)?;
+        let intent = (config.active_proxy.clone(), config.settings.routing_enabled);
+        let mut resources = fixture.startup_resources()?;
+        iptables::with_test_spawn(switched_tools, || -> Result<()> {
+            let deactivate = deactivate_config_routing(
+                &mut config,
+                &fixture.receipt.config_path,
+                &fixture.receipt_path,
+                false,
+                true,
+            );
+            let startup = recover_startup_receipt(&resources);
+            let recorded = cleanup_stale_locked(
+                None,
+                &fixture.pid_path,
+                &fixture.receipt_path,
+                resources.ownership.as_ref().unwrap(),
+                true,
+                None,
+            );
+            // Exercise graceful teardown of an already running owner as well.
+            resources.firewall = Some(fixture.receipt.clone());
+            resources.firewall_started = true;
+            resources.pid_written = true;
+            for error in [
+                deactivate.unwrap_err(),
+                startup.unwrap_err(),
+                recorded.unwrap_err(),
+                resources.cleanup().unwrap_err(),
+            ] {
+                assert!(
+                    format!("{error:#}").contains("Recorded firewall backend is nf_tables"),
+                    "{error:#}"
+                );
+            }
+            assert_eq!(std::fs::read(&fixture.receipt_path)?, receipt);
+            assert_eq!(std::fs::read(&fixture.pid_path)?, pid);
+            assert_eq!(
+                (config.active_proxy, config.settings.routing_enabled),
+                intent
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
     fn previous_boot_receipt_never_inspects_or_deletes_current_kernel_objects() -> Result<()> {
         let mut fixture = CleanupReceiptFixture::new()?;
+        fixture
+            .receipt
+            .bind_backend(iptables::FirewallBackend::NfTables);
         fixture.receipt.identity.boot_id = "prior-boot".into();
         fixture.publish(true)?;
         fixture.prepare_backend(false);

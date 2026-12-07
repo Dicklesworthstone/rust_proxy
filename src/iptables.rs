@@ -701,10 +701,60 @@ fn acquisition_marker(ipset_name: &str) -> String {
     format!("rust_proxy:acquiring:v1:{ipset_name}")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FirewallBackend {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FirewallBackend {
     Legacy,
     NfTables,
+}
+
+impl FirewallBackend {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::NfTables => "nf_tables",
+        }
+    }
+}
+
+thread_local! {
+    static RECORDED_BACKEND: Cell<Option<FirewallBackend>> = const { Cell::new(None) };
+}
+
+/// A synchronous recovery operation must use the recorded firewall throughout.
+/// Nested helpers already recheck alternatives before their write transactions.
+pub(crate) struct RecordedBackendGuard {
+    previous: Option<FirewallBackend>,
+    _same_thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl RecordedBackendGuard {
+    pub(crate) fn enter(expected: Option<FirewallBackend>) -> Result<Self> {
+        let previous = RECORDED_BACKEND.get();
+        if let (Some(outer), Some(inner)) = (previous, expected) {
+            anyhow::ensure!(outer == inner, "Conflicting recorded firewall backends");
+        }
+        RECORDED_BACKEND.set(expected.or(previous));
+        let guard = Self {
+            previous,
+            _same_thread: std::marker::PhantomData,
+        };
+        guard.verify()?;
+        Ok(guard)
+    }
+
+    pub(crate) fn verify(&self) -> Result<()> {
+        if RECORDED_BACKEND.get().is_some() {
+            require_matching_backends()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RecordedBackendGuard {
+    fn drop(&mut self) {
+        RECORDED_BACKEND.set(self.previous);
+    }
 }
 
 fn parse_firewall_backend(program: &str, version: &str) -> Result<FirewallBackend> {
@@ -736,6 +786,13 @@ fn require_matching_backends() -> Result<FirewallBackend> {
         backend == restore_backend,
         "iptables and iptables-restore use different backends; configure matching legacy or nf_tables alternatives before changing routing"
     );
+    if let Some(expected) = RECORDED_BACKEND.get() {
+        anyhow::ensure!(
+            backend == expected,
+            "Recorded firewall backend is {}, but iptables and iptables-restore now select {}. Restore the recorded backend and retry",
+            expected.name(), backend.name()
+        );
+    }
     Ok(backend)
 }
 
@@ -816,13 +873,16 @@ impl ChainAcquisition {
         })
     }
 
-    fn create(self, chain_name: &str, ipset_name: &str) -> Result<()> {
-        let expected_backend = match self {
+    fn backend(self) -> FirewallBackend {
+        match self {
             Self::Legacy => FirewallBackend::Legacy,
             Self::NfTables { .. } => FirewallBackend::NfTables,
-        };
+        }
+    }
+
+    fn create(self, chain_name: &str, ipset_name: &str) -> Result<()> {
         anyhow::ensure!(
-            require_matching_backends()? == expected_backend,
+            require_matching_backends()? == self.backend(),
             "Firewall backend changed after routing acquisition preflight; preserving recovery evidence without creating resources"
         );
         let marker = acquisition_marker(ipset_name);
@@ -1066,7 +1126,7 @@ fn require_owned_chain(chain_name: &str, ipset_name: &str) -> Result<()> {
 pub fn prepare_owned_routing(
     chain_name: &str,
     ipset_name: &str,
-    mut record_acquisition: impl FnMut(RoutingAcquisition) -> Result<()>,
+    mut record_acquisition: impl FnMut(RoutingAcquisition, FirewallBackend) -> Result<()>,
 ) -> Result<()> {
     let _deadline = OperationDeadline::within(COMMAND_TIMEOUT);
     validate_chain_name(chain_name)?;
@@ -1093,9 +1153,12 @@ pub fn prepare_owned_routing(
             primary.is_some() && temporary.is_some(),
             "Owned routing set '{ipset_name}' or '{temporary_name}' is missing. Run `rust_proxy cleanup-stale` to finish interrupted teardown before restarting; refusing to acquire a new set under an existing ownership marker"
         );
-        require_matching_backends()?;
-        record_acquisition(RoutingAcquisition::Reserved)?;
-        record_acquisition(RoutingAcquisition::BothSets)?;
+        let backend = require_matching_backends()?;
+        let guard = RecordedBackendGuard::enter(Some(backend))?;
+        require_owned_chain(chain_name, ipset_name)?;
+        record_acquisition(RoutingAcquisition::Reserved, backend)?;
+        guard.verify()?;
+        record_acquisition(RoutingAcquisition::BothSets, backend)?;
         return Ok(());
     }
     anyhow::ensure!(
@@ -1103,7 +1166,8 @@ pub fn prepare_owned_routing(
         "Refusing to adopt unowned ipset '{ipset_name}' or '{temporary_name}' without a matching rust_proxy chain marker. Inspect and explicitly remove legacy/foreign resources before retrying"
     );
     let acquisition = ChainAcquisition::preflight()?;
-    record_acquisition(RoutingAcquisition::Reserved)?;
+    let backend = acquisition.backend();
+    record_acquisition(RoutingAcquisition::Reserved, backend)?;
 
     // Creation and its pending marker commit together. A lost command reply
     // leaves either no chain or an identifiable acquisition, never an unmarked
@@ -1113,6 +1177,7 @@ pub fn prepare_owned_routing(
     acquisition
         .create(chain_name, ipset_name)
         .context("Failed atomically acquiring routing chain ownership")?;
+    let _backend = RecordedBackendGuard::enter(Some(backend))?;
     if let Err(error) = create_ipset(ipset_name) {
         // No successful set acquisition: in particular, an intervening foreign
         // set collision must not be destroyed by startup rollback.
@@ -1123,7 +1188,7 @@ pub fn prepare_owned_routing(
             )),
         };
     }
-    if let Err(error) = record_acquisition(RoutingAcquisition::PrimarySet) {
+    if let Err(error) = record_acquisition(RoutingAcquisition::PrimarySet, backend) {
         return match rollback_acquired_routing(chain_name, ipset_name, &[ipset_name], false) {
             Ok(()) => Err(error.context("Failed recording primary set acquisition")),
             Err(rollback) => Err(anyhow::anyhow!(
@@ -1140,7 +1205,7 @@ pub fn prepare_owned_routing(
             )),
         };
     }
-    if let Err(error) = record_acquisition(RoutingAcquisition::BothSets) {
+    if let Err(error) = record_acquisition(RoutingAcquisition::BothSets, backend) {
         return match rollback_acquired_routing(chain_name, ipset_name, &[ipset_name, &temporary_name], false) {
             Ok(()) => Err(error.context("Failed recording temporary set acquisition")),
             Err(rollback) => Err(anyhow::anyhow!(
@@ -3702,7 +3767,7 @@ wait
                 let recorded = Cell::new(None);
                 with_test_spawn(model_spawn, || {
                     assert!(
-                        prepare_owned_routing("OWNED", "owned_targets", |checkpoint| {
+                        prepare_owned_routing("OWNED", "owned_targets", |checkpoint, _| {
                             recorded.set(Some(checkpoint));
                             Ok(())
                         })
@@ -3756,7 +3821,7 @@ wait
                         .insert("owned_targets_tmp".into(), set_of(&["198.51.100.8"]));
                     FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
                     let error = with_test_spawn(model_spawn, || match operation {
-                        "reuse" => prepare_owned_routing("OWNED", "owned_targets", |_| {
+                        "reuse" => prepare_owned_routing("OWNED", "owned_targets", |_, _| {
                             panic!("must not publish ownership after backend verification fails")
                         }),
                         "install" => {
@@ -3816,7 +3881,7 @@ wait
                 FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
                 let recorded = Cell::new(None);
                 let error = with_test_spawn(model_spawn, || {
-                    prepare_owned_routing("OWNED", "owned_targets", |checkpoint| {
+                    prepare_owned_routing("OWNED", "owned_targets", |checkpoint, _| {
                         assert_eq!(checkpoint, RoutingAcquisition::Reserved);
                         recorded.set(Some(checkpoint));
                         FIREWALL_MODEL.with(|model| {
@@ -3858,7 +3923,7 @@ wait
             FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
             let confirmed = RefCell::new(None);
             with_test_spawn(model_spawn, || -> Result<()> {
-                let error = prepare_owned_routing("OWNED", "owned_targets", |checkpoint| {
+                let error = prepare_owned_routing("OWNED", "owned_targets", |checkpoint, _| {
                     if checkpoint == RoutingAcquisition::BothSets {
                         FIREWALL_MODEL.with(|model| {
                             let mut model = model.borrow_mut();
@@ -3956,7 +4021,7 @@ wait
                 }
                 FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
                 with_test_spawn(model_spawn, || -> Result<()> {
-                    prepare_owned_routing("OWNED", "owned_targets", |_| Ok(()))?;
+                    prepare_owned_routing("OWNED", "owned_targets", |_, _| Ok(()))?;
                     FIREWALL_MODEL.with(|model| {
                         let model = model.borrow();
                         assert!(model.nat_table);
@@ -4012,7 +4077,7 @@ wait
             FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
             with_test_spawn(model_spawn, || -> Result<()> {
                 let mut checkpoints = Vec::new();
-                prepare_owned_routing(chain, "owned_targets", |checkpoint| {
+                prepare_owned_routing(chain, "owned_targets", |checkpoint, _| {
                     checkpoints.push(checkpoint);
                     Ok(())
                 })?;
@@ -4066,7 +4131,7 @@ wait
             let recorded = Cell::new(None);
             with_test_spawn(model_spawn, || {
                 assert!(
-                    prepare_owned_routing("OWNED", "owned_targets", |checkpoint| {
+                    prepare_owned_routing("OWNED", "owned_targets", |checkpoint, _| {
                         recorded.set(Some(checkpoint));
                         Ok(())
                     })
@@ -4095,7 +4160,7 @@ wait
                 let recorded = Cell::new(None);
                 with_test_spawn(model_spawn, || {
                     assert!(
-                        prepare_owned_routing("OWNED", "owned_targets", |checkpoint| {
+                        prepare_owned_routing("OWNED", "owned_targets", |checkpoint, _| {
                             recorded.set(Some(checkpoint));
                             Ok(())
                         })
@@ -4139,7 +4204,7 @@ wait
         with_test_spawn(model_spawn, || -> Result<()> {
             let recorded = Cell::new(None);
             assert!(
-                prepare_owned_routing("OWNED", "owned_targets", |checkpoint| {
+                prepare_owned_routing("OWNED", "owned_targets", |checkpoint, _| {
                     recorded.set(Some(checkpoint));
                     Ok(())
                 })
@@ -4173,7 +4238,7 @@ wait
                 with_test_spawn(model_spawn, || -> Result<()> {
                     let recorded = Cell::new(None);
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        prepare_owned_routing("OWNED", "owned_targets", |checkpoint| {
+                        prepare_owned_routing("OWNED", "owned_targets", |checkpoint, _| {
                             recorded.set(Some(checkpoint));
                             Ok(())
                         })
@@ -4222,7 +4287,7 @@ wait
             fixture.fault = Some("unreadable-acquisition");
             FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
             with_test_spawn(model_spawn, || -> Result<()> {
-                assert!(prepare_owned_routing("OWNED", "owned_targets", |_| Ok(())).is_err());
+                assert!(prepare_owned_routing("OWNED", "owned_targets", |_, _| Ok(())).is_err());
                 FIREWALL_MODEL.with(|model| {
                     let mut model = model.borrow_mut();
                     assert_eq!(model.sets, fixture.sets);
@@ -4265,7 +4330,7 @@ wait
             FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
             let publication = std::cell::Cell::new(false);
             with_test_spawn(model_spawn, || {
-                assert!(prepare_owned_routing("OWNED", "owned_targets", |_| {
+                assert!(prepare_owned_routing("OWNED", "owned_targets", |_, _| {
                     publication.set(true);
                     Ok(())
                 })
@@ -4304,11 +4369,11 @@ wait
         with_test_spawn(model_spawn, || -> Result<()> {
             for already_owned in [false, true] {
                 if already_owned {
-                    prepare_owned_routing("OWNED", "owned_targets", |_| Ok(()))?;
+                    prepare_owned_routing("OWNED", "owned_targets", |_, _| Ok(()))?;
                     FIREWALL_MODEL.with(|model| model.borrow_mut().mutations.clear());
                 }
                 let snapshot = FIREWALL_MODEL.with(|model| model.borrow().clone());
-                let error = prepare_owned_routing("OWNED", "owned_targets", |_| {
+                let error = prepare_owned_routing("OWNED", "owned_targets", |_, _| {
                     bail!("controlled receipt publication failure")
                 })
                 .unwrap_err();
@@ -4359,7 +4424,7 @@ wait
                 fixture.fault = Some(fault);
                 FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
                 with_test_spawn(model_spawn, || {
-                    assert!(prepare_owned_routing("OWNED", "owned_targets", |_| Ok(())).is_err())
+                    assert!(prepare_owned_routing("OWNED", "owned_targets", |_, _| Ok(())).is_err())
                 });
                 FIREWALL_MODEL.with(|model| {
                     let model = model.borrow();
@@ -4395,7 +4460,7 @@ wait
                 // Unwinding at the callback models abrupt process loss rather
                 // than a normal Err, which intentionally rolls acquisition back.
                 let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    prepare_owned_routing("OWNED", "owned_targets", |checkpoint| {
+                    prepare_owned_routing("OWNED", "owned_targets", |checkpoint, _| {
                         recorded.set(Some(checkpoint));
                         assert_ne!(checkpoint, crash_at, "controlled startup interruption");
                         Ok(())
@@ -4432,7 +4497,7 @@ wait
             let fixture = model_fixture();
             FIREWALL_MODEL.with(|model| *model.borrow_mut() = fixture.clone());
             with_test_spawn(model_spawn, || {
-                let error = prepare_owned_routing("OWNED", "owned_targets", |checkpoint| {
+                let error = prepare_owned_routing("OWNED", "owned_targets", |checkpoint, _| {
                     anyhow::ensure!(checkpoint != fail_at, "checkpoint storage failure");
                     Ok(())
                 })
@@ -4461,7 +4526,7 @@ wait
                 FIREWALL_MODEL.with(|model| *model.borrow_mut() = model_fixture());
                 let after_change = RefCell::new(None);
                 let result = with_test_spawn(model_spawn, || {
-                    prepare_owned_routing("OWNED", "owned_targets", |stage| {
+                    prepare_owned_routing("OWNED", "owned_targets", |stage, _| {
                         if stage == checkpoint {
                             FIREWALL_MODEL.with(|slot| {
                                 let mut model = slot.borrow_mut();
@@ -4621,9 +4686,9 @@ wait
     fn owned_refresh_retains_scratch_and_failed_cleanup_can_be_retried() -> Result<()> {
         FIREWALL_MODEL.with(|model| *model.borrow_mut() = model_fixture());
         with_test_spawn(model_spawn, || -> Result<()> {
-            prepare_owned_routing("OWNED", "owned_targets", |_| Ok(()))?;
+            prepare_owned_routing("OWNED", "owned_targets", |_, _| Ok(()))?;
             FIREWALL_MODEL.with(|model| model.borrow_mut().mutations.clear());
-            prepare_owned_routing("OWNED", "owned_targets", |_| Ok(()))?;
+            prepare_owned_routing("OWNED", "owned_targets", |_, _| Ok(()))?;
             FIREWALL_MODEL.with(|model| {
                 assert!(
                     model.borrow().mutations.is_empty(),
@@ -4650,7 +4715,7 @@ wait
                 model.mutations.clear();
             });
             assert!(
-                prepare_owned_routing("OWNED", "owned_targets", |_| Ok(())).is_err(),
+                prepare_owned_routing("OWNED", "owned_targets", |_, _| Ok(())).is_err(),
                 "missing sets cannot be reacquired under an existing final marker"
             );
             assert!(

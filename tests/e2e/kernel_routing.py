@@ -518,8 +518,10 @@ def qualify_acquisition_crash(binary, env, config, log, baseline, changed, scena
                 require(process_state == "T", "acquisition daemon was not stopped at the boundary")
                 receipt_bytes = RECEIPT.read_bytes()
                 receipt = json.loads(receipt_bytes)
+                selected = "nf_tables" if "(nf_tables)" in run("iptables", "--version") else "legacy"
                 require(receipt["identity"]["pid"] == int(PID_FILE.read_text()) == daemon.pid
                         and receipt["acquisition"] == "reserved"
+                        and receipt["schema_version"] == 3 and receipt["firewall_backend"] == selected
                         and (receipt["chain_name"], receipt["ipset_name"]) == (chain, ipset),
                         "acquisition advanced past the reserved receipt before the crash")
                 pending = run("iptables", "-t", "nat", "-S", chain).splitlines()
@@ -557,6 +559,8 @@ def qualify_acquisition_crash(binary, env, config, log, baseline, changed, scena
                     daemon_log.seek(0)
                     print(daemon_log.read(), file=sys.stderr)
 
+    if not changed:
+        qualify_switched_acquisition_cleanup(binary, env, config, scenario, selected)
     if changed:
         run("iptables", "-t", "nat", "-A", chain, "-m", "comment",
             "--comment", "rp-acquisition-foreign", "-j", "RETURN")
@@ -577,6 +581,39 @@ def qualify_acquisition_crash(binary, env, config, log, baseline, changed, scena
     require(firewall() == baseline and not RECEIPT.exists() and not PID_FILE.exists(),
             "replacement did not recover and clean the pending acquisition")
     print(f"PASS {scenario}: real SIGKILL after atomic creation recovered before proxy traffic",
+          flush=True)
+
+
+def qualify_switched_acquisition_cleanup(binary, env, config, scenario, selected):
+    # Both alternatives agree with each other, but expose the wrong NAT table.
+    # There are no acquired ipsets to give the caller a second indication.
+    alternate = "legacy" if selected == "nf_tables" else "nft"
+    commands = WORK / f"{scenario}-alternate-tools"
+    commands.mkdir(mode=0o700)
+    for name, alias in [("iptables", f"iptables-{alternate}"),
+                        ("iptables-restore", f"iptables-{alternate}-restore")]:
+        tool = shutil.which(alias)
+        if not tool:
+            print(f"UNAVAILABLE matched backend switch: missing {alias}", flush=True)
+            return
+        (commands / name).symlink_to(tool)
+    switched = dict(env, PATH=str(commands) + os.pathsep + env.get("PATH", ""))
+    probe = subprocess.run(["iptables", "-t", "nat", "-S"], env=switched, text=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8)
+    if probe.returncode:
+        print(f"UNAVAILABLE matched backend switch: {probe.stderr}", flush=True)
+        return
+    require(f"-N {FIRST[0]}" not in probe.stdout.splitlines(),
+            "alternate backend already contains the reserved chain")
+    original = (firewall(), RECEIPT.read_bytes(), PID_FILE.read_bytes(), config.read_bytes())
+    for command in ("cleanup-stale", "deactivate", "daemon"):
+        result = rejected_command(binary, switched, command, "matched backend switch")
+        require(f"Recorded firewall backend is {selected}" in result.stdout,
+                f"{command} did not identify the recorded backend: {result.stdout}")
+        require((firewall(), RECEIPT.read_bytes(), PID_FILE.read_bytes(), config.read_bytes())
+                == original and run("iptables", "-t", "nat", "-S", env=switched) == probe.stdout,
+                f"{command} changed ownership, intent, or the native or alternate firewall")
+    print(f"PASS {selected} chain-only recovery evidence survives matched {alternate} switch",
           flush=True)
 
 

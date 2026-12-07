@@ -1747,6 +1747,8 @@ pub struct FirewallReceipt {
     pub listen_port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     network_namespace: Option<NetworkNamespace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) firewall_backend: Option<crate::iptables::FirewallBackend>,
     /// Older receipts omit this field and cannot establish ownership of
     /// partially acquired sets. A final kernel marker remains sufficient.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1759,6 +1761,7 @@ impl FirewallReceipt {
             schema_version: 2,
             identity: ProcessIdentity::current()?,
             network_namespace: Some(NetworkNamespace::current()?),
+            firewall_backend: None,
             config_path: std::fs::canonicalize(config_path)
                 .context("Failed resolving firewall owner's configuration path")?,
             chain_name: settings.chain_name.clone(),
@@ -1770,15 +1773,26 @@ impl FirewallReceipt {
         Ok(receipt)
     }
 
+    /// The exclusive acquisition preflight identifies the kernel firewall. Bind
+    /// its result before publishing the first durable Reserved checkpoint.
+    pub(crate) fn bind_backend(&mut self, backend: crate::iptables::FirewallBackend) {
+        self.schema_version = 3;
+        self.firewall_backend = Some(backend);
+    }
+
     fn validate(&self) -> Result<()> {
         anyhow::ensure!(
-            matches!(self.schema_version, 1 | 2),
+            matches!(self.schema_version, 1..=3),
             "Unsupported firewall ownership record version"
+        );
+        anyhow::ensure!(
+            (self.schema_version == 3) == self.firewall_backend.is_some(),
+            "Invalid backend in firewall ownership record"
         );
         anyhow::ensure!(
             match (self.schema_version, self.network_namespace) {
                 (1, None) => true,
-                (2, Some(namespace)) => namespace.inode != 0,
+                (2 | 3, Some(namespace)) => namespace.inode != 0,
                 _ => false,
             },
             "Invalid network namespace in firewall ownership record"
@@ -4434,7 +4448,11 @@ mod tests {
         fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o600))?;
 
         let mut unsupported = receipt.clone();
-        unsupported.schema_version += 1;
+        unsupported.schema_version = 4;
+        let mut missing_backend = receipt.clone();
+        missing_backend.schema_version = 3;
+        let mut downgraded = receipt.clone();
+        downgraded.firewall_backend = Some(crate::iptables::FirewallBackend::NfTables);
         let mut builtin = receipt.clone();
         builtin.chain_name = "OUTPUT".into();
         let mut absent_namespace = receipt.clone();
@@ -4445,6 +4463,8 @@ mod tests {
             b"{ incomplete".to_vec(),
             vec![b' '; 16 * 1024 + 1],
             serde_json::to_vec(&unsupported)?,
+            serde_json::to_vec(&missing_backend)?,
+            serde_json::to_vec(&downgraded)?,
             serde_json::to_vec(&builtin)?,
             serde_json::to_vec(&absent_namespace)?,
             serde_json::to_vec(&invalid_namespace)?,
