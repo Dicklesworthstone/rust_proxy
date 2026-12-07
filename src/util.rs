@@ -718,8 +718,49 @@ impl From<bool> for DryRun {
 /// replacement and needs no persistent sidecar with cross-user ownership.
 /// Config and state mutations sharing a directory serialize together.
 pub struct PersistenceLock {
-    _directory: std::fs::File,
+    target: LockedDirectoryPath,
+}
+
+/// A native reader may outlive its caller's timeout. Retain the directory
+/// descriptor it names, while the enclosing transaction owns the flock.
+#[derive(Clone)]
+pub(crate) struct LockedDirectoryPath {
+    directory: std::sync::Arc<std::fs::File>,
     path: PathBuf,
+    selected: PathBuf,
+}
+
+impl LockedDirectoryPath {
+    pub(crate) fn verify_selected_directory(&self) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let parent = nonempty_parent(&self.selected);
+        let current = std::fs::metadata(parent)
+            .with_context(|| format!("Cannot verify the selected directory {}", parent.display()))?;
+        let held = self.directory.metadata()?;
+        anyhow::ensure!(
+            (current.dev(), current.ino()) == (held.dev(), held.ino()),
+            "Selected directory {} was replaced during the transaction",
+            parent.display()
+        );
+        Ok(())
+    }
+}
+
+impl AsRef<Path> for LockedDirectoryPath {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PersistenceLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the handle is still open. A detached read holds only the
+        // descriptor after this explicit unlock, never the writer lock.
+        if unsafe { libc::flock(self.target.directory.as_raw_fd(), libc::LOCK_UN) } != 0 {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "Could not release persistence transaction");
+        }
+    }
 }
 
 impl PersistenceLock {
@@ -739,18 +780,78 @@ impl PersistenceLock {
             .context("Persistence path must name a file")?;
         let path = parent.join(filename);
         let directory = Self::acquire_directory(&parent)?;
+        // On Linux, name every transaction I/O operation relative to the actual
+        // directory held, even if a deployment exchanges the directory itself.
+        #[cfg(target_os = "linux")]
+        let io_path = {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::MetadataExt;
+            let anchor = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+            let anchored = std::fs::metadata(&anchor)
+                .context("Cannot access the locked directory through /proc/self/fd")?;
+            let held = directory.metadata()?;
+            anyhow::ensure!(
+                (anchored.dev(), anchored.ino()) == (held.dev(), held.ino()),
+                "Descriptor path does not identify the locked persistence directory"
+            );
+            anchor.join(filename)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let io_path = path.clone();
         Ok(Self {
-            _directory: directory,
-            path,
+            target: LockedDirectoryPath {
+                directory: std::sync::Arc::new(directory),
+                path: io_path,
+                selected: path,
+            },
         })
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.target.selected
+    }
+
+    pub(crate) fn verify_selected_directory(&self) -> Result<()> {
+        self.target.verify_selected_directory()
+    }
+
+    pub fn io_path(&self) -> &Path {
+        self.target.as_ref()
+    }
+
+    pub(crate) fn detached_read_path(&self) -> LockedDirectoryPath {
+        self.target.clone()
     }
 
     pub fn write(&self, content: &[u8]) -> Result<()> {
-        atomic_write_resolved(&self.path, content)
+        atomic_write_resolved(self.io_path(), content)
+    }
+
+    /// A CLI config save claims to affect the selected configuration. An
+    /// additive state flush instead acknowledges a committed delta exactly once.
+    pub(crate) fn write_config(&self, content: &[u8]) -> Result<()> {
+        self.verify_selected_directory()
+            .context("Configuration was not written; inspect the selected configuration before retrying")?;
+        self.write(content)?;
+        self.verify_selected_directory()
+            .context("Configuration was written in the original directory; inspect the selected configuration before retrying")
+    }
+
+    /// A sidecar alias may refer to another name in the locked directory.
+    /// Resolve the alias, check the actual parent inode, then use that pinned
+    /// directory for the write as well.
+    pub(crate) fn sibling_target(&self, requested: &Path) -> Result<PathBuf> {
+        use std::os::unix::fs::MetadataExt;
+        let target = publication_path(requested)?;
+        let parent = std::fs::metadata(nonempty_parent(&target))?;
+        let locked = self.target.directory.metadata()?;
+        let name = target.file_name().context("Sidecar path must name a file")?;
+        anyhow::ensure!(
+            (parent.dev(), parent.ino()) == (locked.dev(), locked.ino())
+                && Some(name) != self.io_path().file_name(),
+            "Routing inventory must target a separate file in the same persistence directory"
+        );
+        Ok(self.io_path().with_file_name(name))
     }
 
     fn acquire_directory(parent: &Path) -> Result<std::fs::File> {
@@ -1673,6 +1774,43 @@ mod tests {
         );
         assert!(alias.symlink_metadata()?.file_type().is_symlink());
         assert_eq!(std::fs::read_link(alias)?, path);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn configuration_reports_when_its_directory_is_replaced_at_commit() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let current = work.path().join("active");
+        let retired = work.path().join("retired");
+        let path = current.join("config.toml");
+        std::fs::create_dir(&current)?;
+        std::fs::write(&path, b"initial")?;
+        let transaction = PersistenceLock::acquire(&path)?;
+        let captured = transaction.detached_read_path();
+        let active = current.clone();
+        let old = retired.clone();
+        let error = with_publication_sync_hook(
+            move |_, point| {
+                if point == PublicationSyncPoint::File {
+                    std::fs::rename(&active, &old)?;
+                    std::fs::create_dir(&active)?;
+                    std::fs::write(active.join("config.toml"), b"replacement")?;
+                }
+                Ok(())
+            },
+            || transaction.write_config(b"committed"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("was written in the original directory"));
+        assert_eq!(std::fs::read(&path)?, b"replacement");
+        assert_eq!(std::fs::read(captured.as_ref())?, b"committed");
+        drop(transaction);
+        // A detached native reader retains its old inode without retaining
+        // the flock or letting descriptor reuse redirect the read.
+        let writer = PersistenceLock::acquire(&retired.join("config.toml"))?;
+        writer.write_config(b"next")?;
+        assert_eq!(std::fs::read(captured.as_ref())?, b"next");
         Ok(())
     }
 

@@ -1286,7 +1286,11 @@ impl AppConfig {
     }
 
     pub fn load_from(path: &std::path::Path) -> Result<Self> {
-        let content = match read_config_text(path) {
+        Self::load_from_location(path, path)
+    }
+
+    pub fn load_from_location(io_path: &std::path::Path, path: &std::path::Path) -> Result<Self> {
+        let content = match read_config_text(io_path) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default())
@@ -1303,7 +1307,7 @@ impl AppConfig {
     pub fn save(&self, transaction: &crate::util::PersistenceLock) -> Result<()> {
         let content = toml::to_string_pretty(self)?;
         transaction
-            .write(content.as_bytes())
+            .write_config(content.as_bytes())
             .with_context(|| format!("Failed writing config {}", transaction.path().display()))?;
         Ok(())
     }
@@ -1329,7 +1333,7 @@ pub fn default_config_template() -> Result<String> {
 pub fn write_config_template(transaction: &crate::util::PersistenceLock) -> Result<()> {
     let content = default_config_template()?;
     transaction
-        .write(content.as_bytes())
+        .write_config(content.as_bytes())
         .with_context(|| format!("Failed writing config {}", transaction.path().display()))?;
     Ok(())
 }

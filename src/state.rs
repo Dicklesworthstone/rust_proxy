@@ -148,7 +148,7 @@ impl State {
 
     fn load_locked(transaction: &crate::util::PersistenceLock) -> Result<Self> {
         use std::os::unix::ffi::OsStrExt;
-        let path = transaction.path();
+        let path = transaction.io_path();
         let bytes = match read_persisted_bytes(path, MAX_STATE_FILE_BYTES) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -446,7 +446,7 @@ fn routing_inventory_path(runtime_path: &Path) -> PathBuf {
 
 pub fn publish_runtime_snapshot(path: &Path, snapshot: &LiveRuntimeSnapshot) -> Result<()> {
     let transaction = crate::util::PersistenceLock::acquire(path)?;
-    let path = transaction.path();
+    let path = transaction.io_path();
     let previous = match read_persisted_bytes(path, MAX_STATE_FILE_BYTES) {
         Ok(bytes) => serde_json::from_slice::<LiveRuntimeSnapshot>(&bytes).ok(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -492,11 +492,7 @@ pub fn publish_runtime_snapshot(path: &Path, snapshot: &LiveRuntimeSnapshot) -> 
             };
             // Publish the inventory before the small heartbeat under the same
             // directory lock. A racing reader refuses mismatched generations.
-            let routes_target = crate::util::publication_path(&routes_path)?;
-            anyhow::ensure!(
-                routes_target.parent() == path.parent() && routes_target != path,
-                "Routing inventory must target a separate file in the same persistence directory"
-            );
+            let routes_target = transaction.sibling_target(&routes_path)?;
             match fs::metadata(&routes_target) {
                 Ok(metadata) => anyhow::ensure!(
                     metadata.is_file(),
@@ -2176,6 +2172,45 @@ mod tests {
             assert_eq!(State::load(&requested)?.proxies["second"].bytes_sent, 82);
             assert!(fs::symlink_metadata(&alias)?.file_type().is_symlink());
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rotated_state_directory_preserves_both_writers_counters() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let live = work.path().join("live");
+        let retired = work.path().join("retired");
+        let path = live.join("state.json");
+        State::update(&path, |state| {
+            state
+                .proxies
+                .entry("original".into())
+                .or_default()
+                .bytes_sent = 11;
+        })?;
+
+        let mut rotation = Ok(());
+        State::update(&path, |original| {
+            rotation = (|| -> Result<()> {
+                fs::rename(&live, &retired)?;
+                State::update(&path, |new| {
+                    new.proxies
+                        .entry("replacement".into())
+                        .or_default()
+                        .bytes_sent = 97;
+                })?;
+                Ok(())
+            })();
+            original.proxies.get_mut("original").unwrap().bytes_sent += 3;
+        })?;
+        rotation?;
+        let old = State::read_only(&retired.join("state.json"))?;
+        let new = State::read_only(&path)?;
+        assert_eq!(old.proxies.len(), 1);
+        assert_eq!(old.proxies["original"].bytes_sent, 14);
+        assert_eq!(new.proxies.len(), 1);
+        assert_eq!(new.proxies["replacement"].bytes_sent, 97);
         Ok(())
     }
 

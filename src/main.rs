@@ -591,7 +591,7 @@ fn init_config(force: bool, output: &OutputDispatcher) -> Result<()> {
     let state_path = state::state_path()?;
 
     // Check the same captured target that the transaction will publish.
-    let already_exists = mutation.path().exists() && !force;
+    let already_exists = mutation.io_path().exists() && !force;
 
     if already_exists {
         // Config exists and --force not used
@@ -663,8 +663,10 @@ fn proxy_cmd(cmd: ProxyCmd, output: &OutputDispatcher) -> Result<()> {
     } else {
         Some(util::PersistenceLock::acquire(&path)?)
     };
-    let read_path = mutation.as_ref().map_or(path.as_path(), |lock| lock.path());
-    let mut config = AppConfig::load_from(read_path)?;
+    let read_path = mutation
+        .as_ref()
+        .map_or(path.as_path(), |lock| lock.io_path());
+    let mut config = AppConfig::load_from_location(read_path, &path)?;
     match cmd {
         ProxyCmd::Add {
             id,
@@ -794,8 +796,10 @@ fn targets_cmd(cmd: TargetCmd, output: &OutputDispatcher) -> Result<()> {
     } else {
         None
     };
-    let read_path = mutation.as_ref().map_or(path.as_path(), |lock| lock.path());
-    let mut config = AppConfig::load_from(read_path)?;
+    let read_path = mutation
+        .as_ref()
+        .map_or(path.as_path(), |lock| lock.io_path());
+    let mut config = AppConfig::load_from_location(read_path, &path)?;
     match cmd {
         TargetCmd::Add { domain, provider } => {
             let domain = config::canonical_target_domain(&domain)?;
@@ -1480,7 +1484,7 @@ async fn activate_cmd(
     // Selection can wait for a person. Re-read under the mutation lock only
     // after it completes, so another CLI operation is never overwritten.
     let mutation = util::PersistenceLock::acquire(&config::config_path()?)?;
-    let mut config = AppConfig::load_from(mutation.path())?;
+    let mut config = AppConfig::load_from_location(mutation.io_path(), mutation.path())?;
     config.request_activation(&target_id)?;
     config.save(&mutation)?;
     drop(mutation); // Config/state may share a directory; never nest its flock.
@@ -1555,7 +1559,8 @@ fn deactivate_cmd(keep_rules: bool, dry_run: bool, output: &OutputDispatcher) ->
     }
 
     let mutation = util::PersistenceLock::acquire(&config_path)?;
-    let mut config = AppConfig::load_from(mutation.path())?;
+    let mut config = AppConfig::load_from_location(mutation.io_path(), mutation.path())?;
+    mutation.verify_selected_directory()?;
     let (action, chain_name, ipset_name) = deactivate_config_routing(
         &mut config,
         mutation.path(),
@@ -4891,7 +4896,14 @@ fn changed_restart_required_settings(old: &Settings, new: &Settings) -> Vec<&'st
 /// Load an existing config from an explicit path. Checking and reloads must
 /// report a missing file rather than silently validating a default config.
 fn load_config_for_reload(path: &std::path::Path) -> Result<AppConfig> {
-    let content = config::read_config_text(path)
+    load_config_for_reload_at(path, path)
+}
+
+fn load_config_for_reload_at(
+    io_path: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<AppConfig> {
+    let content = config::read_config_text(io_path)
         .with_context(|| format!("Failed reading config {}", path.display()))?;
     config::parse_config_text(&content, path)
 }
@@ -4922,9 +4934,10 @@ fn validate_daemon_proxy_selection(config: &AppConfig) -> Result<()> {
 /// snapshot stays live.
 fn prepare_config_reload(
     old: &AppConfig,
+    io_path: &std::path::Path,
     path: &std::path::Path,
 ) -> Option<(AppConfig, Vec<String>)> {
-    let mut new_config = match load_config_for_reload(path) {
+    let mut new_config = match load_config_for_reload_at(io_path, path) {
         Ok(config) => config,
         Err(err) => {
             tracing::warn!(
@@ -5051,22 +5064,23 @@ impl DaemonConfigReader {
         &self,
         old: Arc<AppConfig>,
         path: PathBuf,
-    ) -> Option<(AppConfig, Vec<String>)> {
-        match self
-            .read("Config reload", move || {
-                Ok(prepare_config_reload(&old, &path))
-            })
-            .await
-        {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                tracing::warn!(
-                    error = %format_args!("{error:#}"),
-                    "Config reload could not finish reading; keeping last-known-good configuration"
-                );
-                None
+        captured: Option<util::LockedDirectoryPath>,
+    ) -> Result<Option<(AppConfig, Vec<String>)>> {
+        self.read("Config reload", move || {
+            let io_path = captured.as_ref().map_or(path.as_path(), AsRef::as_ref);
+            let prepared = prepare_config_reload(&old, io_path, &path);
+            if let Some(captured) = captured {
+                captured.verify_selected_directory()?;
             }
-        }
+            Ok(prepared)
+        })
+        .await
+        .inspect_err(|error| {
+            tracing::warn!(
+                error = %format_args!("{error:#}"),
+                "Config reload could not finish reading; keeping last-known-good configuration"
+            );
+        })
     }
 }
 
@@ -5145,9 +5159,9 @@ async fn routing_owner_loop(
             }
         };
         let cfg = if reload {
-            let Some((requested, _)) = context
+            let Ok(Some((requested, _))) = context
                 .config_reader
-                .prepare_reload(old.clone(), path.clone())
+                .prepare_reload(old.clone(), path.clone(), None)
                 .await
             else {
                 metrics::record_config_reload(false);
@@ -5198,10 +5212,21 @@ async fn routing_owner_loop(
         // The caller retains the mutation lock until this read is accepted or
         // rejected. A timed-out worker only owns its captured inputs and can
         // never publish a late result or retain the transaction lock.
-        let latest = context
+        let Ok(latest) = context
             .config_reader
-            .prepare_reload(old.clone(), mutation.path().to_path_buf())
-            .await;
+            .prepare_reload(
+                old.clone(),
+                mutation.path().to_path_buf(),
+                Some(mutation.detached_read_path()),
+            )
+            .await
+        else {
+            if reload {
+                metrics::record_config_reload(false);
+                context.runtime.record_reload_rejected().await;
+            }
+            continue;
+        };
         if latest
             .as_ref()
             .is_some_and(|(latest, _)| !latest.settings.routing_enabled)
@@ -5512,7 +5537,10 @@ fn startup_publication_lock(
     config_path: &std::path::Path,
 ) -> Result<Option<util::PersistenceLock>> {
     let mutation = util::PersistenceLock::acquire(config_path)?;
-    let latest = load_config_for_reload(mutation.path())?;
+    let latest = load_config_for_reload_at(mutation.io_path(), mutation.path())?;
+    mutation
+        .verify_selected_directory()
+        .context("Configuration changed during startup; refusing to publish stale routing")?;
     if !latest.settings.routing_enabled {
         return Ok(None);
     }
@@ -9909,7 +9937,7 @@ mod tests {
                 state::read_pidfile(&writer_pid_path) == Some(std::process::id()),
                 "writer was admitted before startup publication finished"
             );
-            let mut latest = load_config_for_reload(mutation.path())?;
+            let mut latest = load_config_for_reload_at(mutation.io_path(), mutation.path())?;
             latest.settings.routing_enabled = false;
             mutation.write(toml::to_string(&latest)?.as_bytes())?;
             finished_tx.send(())?;
@@ -10173,7 +10201,7 @@ mod tests {
         requested.settings.metrics_enabled = !original.settings.metrics_enabled;
         requested.settings.dns_refresh_secs = 900;
         std::fs::write(&path, toml::to_string(&requested).unwrap()).unwrap();
-        let applied = prepare_config_reload(&original, &path).unwrap().0;
+        let applied = prepare_config_reload(&original, &path, &path).unwrap().0;
         assert_eq!(applied.settings.listen_port, original.settings.listen_port);
         assert_eq!(applied.settings.chain_name, original.settings.chain_name);
         assert_eq!(applied.settings.ipset_name, original.settings.ipset_name);
@@ -10199,6 +10227,31 @@ mod tests {
             requested.settings.listen_port,
             "pending restart values remain on disk"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn reload_cannot_admit_an_already_replaced_configuration_directory() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let live = work.path().join("live");
+        let old_dir = work.path().join("previous");
+        let path = live.join("config.toml");
+        std::fs::create_dir(&live)?;
+        let mut disabled = AppConfig::default();
+        disabled.settings.routing_enabled = false;
+        std::fs::write(&path, toml::to_string(&disabled)?)?;
+        let mutation = util::PersistenceLock::acquire(&path)?;
+        let captured = mutation.detached_read_path();
+        std::fs::rename(&live, &old_dir)?;
+        std::fs::create_dir(&live)?;
+        std::fs::write(&path, "new configuration in progress")?;
+        let reader = DaemonConfigReader::new();
+        let result = reader
+            .prepare_reload(Arc::new(disabled), path, Some(captured))
+            .await;
+        let error = result.expect_err("detached disable intent could have stopped the daemon");
+        assert!(format!("{error:#}").contains("was replaced during the transaction"));
+        Ok(())
     }
 
     #[test]

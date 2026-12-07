@@ -3214,3 +3214,79 @@ async fn global_path_selectors_bind_daemon_status_reload_and_persisted_traffic(
     );
     Ok(())
 }
+
+/// Make one real CLI wait on the old directory while a second CLI publishes
+/// at the same absolute path in its replacement. The first must report that
+/// its requested edit could not reach the selected directory.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn config_directory_replacement_preserves_concurrent_cli_edits() -> anyhow::Result<()> {
+    use std::os::fd::AsRawFd;
+    use tokio::process::Command;
+
+    let work = tempfile::tempdir()?;
+    let live = work.path().join("live");
+    let retired = work.path().join("retired");
+    let config = live.join("config.toml");
+    std::fs::create_dir(&live)?;
+    std::fs::write(&config, r#"targets = ["old.test"]"#)?;
+    let gate = std::fs::File::open(&live)?;
+    // SAFETY: the File owns this descriptor until both CLI writers have started.
+    anyhow::ensure!(unsafe { libc::flock(gate.as_raw_fd(), libc::LOCK_EX) } == 0);
+
+    let add = |domain: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rust_proxy"));
+        cmd.arg("--config")
+            .arg(&config)
+            .args(["targets", "add", domain])
+            .kill_on_drop(true);
+        cmd
+    };
+    let mut first = add("first.test")
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let pid = first.id().context("missing CLI pid")?;
+    let fds = std::path::PathBuf::from(format!("/proc/{pid}/fd"));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            anyhow::ensure!(
+                first.try_wait()?.is_none(),
+                "first writer exited before rotation"
+            );
+            if std::fs::read_dir(&fds)?.flatten().any(|entry| {
+                std::fs::read_link(entry.path()).is_ok_and(|path| path == live)
+            }) {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("first writer did not reach held directory")??;
+    std::fs::rename(&live, &retired)?;
+    std::fs::create_dir(&live)?;
+    std::fs::write(&config, r#"targets = ["new.test"]"#)?;
+    let replacement =
+        tokio::time::timeout(std::time::Duration::from_secs(2), add("second.test").output())
+            .await??;
+    anyhow::ensure!(
+        replacement.status.success(),
+        "replacement writer: {replacement:?}"
+    );
+    drop(gate);
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), first.wait_with_output())
+        .await??;
+    assert!(!first.status.success());
+    assert!(String::from_utf8_lossy(&first.stderr).contains("Configuration was not written"));
+    for (path, expected) in [
+        (retired.join("config.toml"), &["old.test"][..]),
+        (config, &["new.test", "second.test"][..]),
+    ] {
+        let content = std::fs::read_to_string(path)?;
+        let config: toml::Value = toml::from_str(&content)?;
+        let targets = config["targets"].as_array().context("missing targets")?;
+        let domains: Vec<_> = targets.iter().filter_map(toml::Value::as_str).collect();
+        assert_eq!(domains, expected);
+    }
+    Ok(())
+}
