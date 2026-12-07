@@ -439,7 +439,10 @@ these admission steps do not prevent recovery of the predecessor's recorded
 redirects. Cleanup finalizes kernel resources first, then verifies and removes
 the owned pidfile, and releases the record last. A changed, malformed, symlinked,
 or unreadable pidfile stops finalization and preserves the record for a safe
-retry, even if kernel teardown already succeeded. Reused PIDs and unreaped
+retry, even if kernel teardown already succeeded. A different dead PID also
+preserves both files. Without a receipt, recovery requires a missing or valid
+regular PID file before it inspects the firewall. Startup claims the vacant
+PID path exclusively after discovery. Reused PIDs and unreaped
 exited processes do not count as live owners; a record from a previous boot
 does not authorize changing the current boot's kernel objects.
 
@@ -950,7 +953,7 @@ sudo systemctl stop rust_proxy
 - Hardened units allow writes to `/run` for the daemon pidfile, ownership lock, and firewall recovery record. Firewall commands use the shared host lock at `/run/xtables.lock`.
 - The hardened service retains `CAP_DAC_OVERRIDE` to access private operator config/state paths and `CAP_CHOWN` to preserve their ownership on replacement. Files are populated and chmodded before ownership transfer; `CAP_FOWNER` is not required.
 - `systemctl start` waits for the daemon to bind its listeners, apply routing and publish its initial status. Startup errors fail the start job. Large target inventories or slow DNS can take longer; systemd's configured `TimeoutStartSec` governs this wait and can be adjusted in a unit drop-in.
-- Preparing and rechecking startup configuration, loading saved state, and publishing the initial service status each have a ten-second startup budget and respond to SIGINT/SIGTERM. A failed initial publication rolls back startup without sending readiness to systemd. Native filesystem workers can outlive cancellation; process shutdown waits at most three additional seconds for them.
+- Preparing and rechecking startup configuration, loading saved state, and publishing the initial service status each have a ten-second startup budget and respond to SIGINT/SIGTERM. A failed initial publication rolls back startup without sending readiness to systemd. Shutdown drains tunnels, cleans up routing and awaits final state persistence. The process can then exit even when a cancelled native read is still blocked.
 - A stalled configuration read during reload leaves the applied configuration and existing routing in use. Configuration reads and runtime identity checks run in bounded native workers outside the routing generation gate; a timed-out worker retains its slot until it exits, preventing repeated reloads from accumulating blocked readers. Watcher polling also stays off runtime worker threads so shutdown can reach cleanup while the configuration filesystem is unavailable.
 - The installed unit asks systemd to restart a failed daemon after five seconds.
 

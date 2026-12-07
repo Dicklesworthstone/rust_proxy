@@ -1937,27 +1937,26 @@ fn parse_pidfile(bytes: &[u8]) -> Option<u32> {
         .filter(|pid| *pid > 0 && *pid <= i32::MAX as u32)
 }
 
-/// Atomically write our pid: temp file + rename in the same directory, so a
-/// concurrent reader never sees a torn write.
+/// Publish into the vacancy established by stale recovery. A claimant that
+/// arrives during network discovery must survive our later startup admission.
 pub fn write_pidfile(path: &std::path::Path, pid: u32) -> anyhow::Result<()> {
     use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
     anyhow::ensure!(
         pid > 0 && pid <= i32::MAX as u32,
         "Pidfile requires a positive process ID"
     );
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(
-        ".{}.tmp-{}",
-        path.file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "rust_proxy.pid".to_string()),
-        std::process::id()
-    ));
-    let mut f = std::fs::File::create(&tmp)?;
-    writeln!(f, "{pid}")?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)?;
+    let mut staged = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o666))
+        .tempfile_in(dir)?;
+    writeln!(staged, "{pid}")?;
+    staged.as_file().sync_all()?;
+    staged
+        .persist_noclobber(path)
+        .with_context(|| format!("Failed claiming daemon pidfile {}", path.display()))?;
     Ok(())
 }
 
@@ -1972,10 +1971,9 @@ pub fn remove_pidfile(path: &std::path::Path) -> Result<()> {
     }
 }
 
-/// Finalize only the expected PID while holding the daemon ownership lock.
-/// An absent file is already clean; invalid or changed evidence must prevent
-/// release of the firewall receipt so a later cleanup can retry safely.
-pub fn remove_owned_pidfile(path: &std::path::Path, expected_pid: u32) -> Result<()> {
+/// A legacy PID can authorize recovery only when its literal path contains
+/// a valid, bounded regular file. Only a missing entry establishes absence.
+pub fn inspect_pidfile(path: &Path) -> Result<Option<u32>> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let inspect = || {
@@ -1987,18 +1985,26 @@ pub fn remove_owned_pidfile(path: &std::path::Path, expected_pid: u32) -> Result
     };
     let bytes = match inspect() {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "Cannot verify daemon pidfile {} before removal",
-                    path.display()
-                )
-            });
+            return Err(error)
+                .with_context(|| format!("Cannot verify daemon pidfile {}", path.display()));
         }
     };
+    let pid = parse_pidfile(&bytes)
+        .with_context(|| format!("Invalid process ID in daemon pidfile {}", path.display()))?;
+    Ok(Some(pid))
+}
+
+/// Finalize only the expected PID while holding the daemon ownership lock.
+/// An absent file is already clean; invalid or changed evidence must prevent
+/// release of the firewall receipt so a later cleanup can retry safely.
+pub fn remove_owned_pidfile(path: &Path, expected_pid: u32) -> Result<()> {
+    let Some(pid) = inspect_pidfile(path)? else {
+        return Ok(());
+    };
     anyhow::ensure!(
-        parse_pidfile(&bytes) == Some(expected_pid),
+        pid == expected_pid,
         "Daemon pidfile {} no longer identifies expected owner {expected_pid}; preserving it and recovery evidence",
         path.display()
     );
@@ -4457,7 +4463,10 @@ mod tests {
         write_pidfile(&path, 12345).unwrap();
         assert_eq!(read_pidfile(&path), Some(12345));
 
-        // Overwrite (take-over path) replaces cleanly.
+        // Startup may publish only after recovery releases the prior PID.
+        assert!(write_pidfile(&path, 999).is_err());
+        assert_eq!(read_pidfile(&path), Some(12345));
+        remove_owned_pidfile(&path, 12345).unwrap();
         write_pidfile(&path, 999).unwrap();
         assert_eq!(read_pidfile(&path), Some(999));
 

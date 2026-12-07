@@ -1944,7 +1944,13 @@ fn cleanup_stale_locked(
         None
     };
     let config = config.or(fallback_config.as_ref());
-    let pidfile_pid = state::read_pidfile(pid_path);
+    let pidfile_pid = if receipt.is_some() {
+        // The receipt identifies the owner. A readable live disagreement
+        // vetoes recovery; the strict final check still protects the PID.
+        state::read_pidfile(pid_path)
+    } else {
+        state::inspect_pidfile(pid_path)?
+    };
     let (chain_name, ipset_name, owner_pid, owner_alive, inspect_kernel) =
         if let Some(receipt) = &receipt {
             // A recycled PID does not turn a crashed predecessor into a live
@@ -2032,7 +2038,7 @@ fn cleanup_stale_locked(
             // Release the receipt last. If the PID changed or cannot be
             // removed after kernel teardown, retain the names and owner needed
             // for a receipt-only retry with missing or invalid configuration.
-            if let Some(pid) = pidfile_pid.or(owner_pid) {
+            if let Some(pid) = owner_pid {
                 state::remove_owned_pidfile(pid_path, pid)?;
             }
             if let Some(receipt) = &receipt {
@@ -11172,6 +11178,54 @@ mod tests {
                 }));
             });
         }
+        Ok(())
+    }
+
+    #[test]
+    fn recorded_cleanup_never_adopts_a_different_dead_pid() -> Result<()> {
+        for previous_boot in [false, true] {
+            let mut fixture = CleanupReceiptFixture::new()?;
+            fixture.receipt.identity.start_ticks += 1;
+            if previous_boot {
+                fixture.receipt.identity.boot_id = "prior-boot".into();
+            }
+            fixture.publish(false)?;
+            let other_pid = i32::MAX as u32;
+            assert!(!state::process_alive(other_pid));
+            state::write_pidfile(&fixture.pid_path, other_pid)?;
+            let original = std::fs::read(&fixture.receipt_path)?;
+            fixture.prepare_backend(false);
+
+            let error = fixture.cleanup_recorded().unwrap_err();
+            assert!(format!("{error:#}").contains("no longer identifies expected owner"));
+            assert_eq!(state::read_pidfile(&fixture.pid_path), Some(other_pid));
+            assert_eq!(std::fs::read(&fixture.receipt_path)?, original);
+            assert_eq!(
+                cleanup_ran("ipset", &["destroy", "recorded_targets"]),
+                !previous_boot
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_recovery_refuses_unverifiable_pid_before_kernel_inspection() -> Result<()> {
+        let fixture = CleanupReceiptFixture::new()?;
+        std::fs::write(&fixture.pid_path, "broken PID record")?;
+        fixture.prepare_backend(false);
+        let config = AppConfig::default();
+
+        assert!(fixture.cleanup(Some(&config)).is_err());
+        assert_eq!(std::fs::read(&fixture.pid_path)?, b"broken PID record");
+        let saved = fixture.pid_path.with_extension("saved");
+        std::fs::rename(&fixture.pid_path, &saved)?;
+        std::fs::write(&saved, format!("{}\n", i32::MAX))?;
+        std::os::unix::fs::symlink(&saved, &fixture.pid_path)?;
+
+        assert!(fixture.cleanup(Some(&config)).is_err());
+        assert!(fixture.pid_path.is_symlink());
+        assert_eq!(std::fs::read_to_string(&saved)?, format!("{}\n", i32::MAX));
+        CLEANUP_COMMANDS.with(|commands| assert!(commands.borrow().is_empty()));
         Ok(())
     }
 
