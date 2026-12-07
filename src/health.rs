@@ -43,13 +43,20 @@ static HEALTH_TLS_CONFIG: LazyLock<HealthTlsConfig> = LazyLock::new(|| {
     let task = tokio::task::spawn_blocking(|| {
         let native = rustls_native_certs::load_native_certs();
         let mut roots = tokio_rustls::rustls::RootCertStore::empty();
-        for cert in native.certs {
-            roots
-                .add(cert)
-                .map_err(|error| format!("Invalid native TLS root certificate: {error}"))?;
+        // System bundles can contain legacy or malformed certificates alongside
+        // valid trust anchors. One unusable entry must not disable every HTTPS
+        // upstream and origin for the lifetime of the process.
+        let (accepted, skipped) = roots.add_parsable_certificates(native.certs);
+        if skipped > 0 || !native.errors.is_empty() {
+            tracing::warn!(
+                accepted,
+                skipped,
+                load_errors = native.errors.len(),
+                "Some native TLS trust entries could not be loaded"
+            );
         }
         if roots.is_empty() {
-            return Err("No native TLS certificates available".to_owned());
+            return Err("No usable native TLS certificates available".to_owned());
         }
         Ok(Arc::new(
             tokio_rustls::rustls::ClientConfig::builder()

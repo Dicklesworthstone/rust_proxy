@@ -1504,21 +1504,29 @@ async fn https_proxy_cli_validates_peer_before_credentials_and_supports_health_g
     ));
     let harness = TestHarness::new().await?;
     let roots = harness.temp_dir.path().join("https-proxy-roots.pem");
+    let invalid_roots = harness.temp_dir.path().join("invalid-roots.pem");
     let empty_roots = harness.temp_dir.path().join("https-proxy-roots");
     std::fs::create_dir(&empty_roots)?;
+    // Valid PEM containing DER that cannot serve as a trust anchor.
+    let invalid_pem = "-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n";
+    std::fs::write(&invalid_roots, invalid_pem)?;
     std::fs::write(
         &roots,
-        format!("-----BEGIN CERTIFICATE-----\n{CERTIFICATE}\n-----END CERTIFICATE-----\n"),
+        format!(
+            "{invalid_pem}-----BEGIN CERTIFICATE-----\n{CERTIFICATE}\n-----END CERTIFICATE-----\n"
+        ),
     )?;
     let token = base64::engine::general_purpose::STANDARD.encode("tls-cli-user:tls-cli-secret");
 
-    for (operation, host, trusted_name) in [
-        ("trace", "localhost", true),
-        ("check", "localhost", true),
+    for (operation, host, trust_file) in [
+        ("trace", "localhost", &roots),
+        ("check", "localhost", &roots),
         // The same trusted certificate has no IP SAN. Changing only the URL
         // host must fail before CONNECT and its credentials reach the proxy.
-        ("trace", "127.0.0.1", false),
+        ("trace", "127.0.0.1", &roots),
+        ("trace", "localhost", &invalid_roots),
     ] {
+        let trusted_name = host == "localhost" && trust_file == &roots;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let mut config = cli_8bnf_config(&harness)?;
@@ -1541,7 +1549,7 @@ async fn https_proxy_cli_validates_peer_before_credentials_and_supports_health_g
         command
             .env("RUST_PROXY_CONFIG", &harness.config_path)
             .env("RUST_PROXY_STATE_DIR", &harness.state_dir)
-            .env("SSL_CERT_FILE", &roots)
+            .env("SSL_CERT_FILE", trust_file)
             .env("SSL_CERT_DIR", &empty_roots)
             .env("RUST_LOG", "")
             .env_remove("RUST_PROXY_OUTPUT_FORMAT")
@@ -1551,6 +1559,13 @@ async fn https_proxy_cli_validates_peer_before_credentials_and_supports_health_g
         let peer = tokio::time::timeout(Duration::from_secs(8), async {
             let (socket, _) = listener.accept().await?;
             let mut first_byte = [0];
+            if trust_file == &invalid_roots {
+                anyhow::ensure!(
+                    socket.peek(&mut first_byte).await? == 0,
+                    "the client sent data with no usable native trust anchors"
+                );
+                return Ok::<_, anyhow::Error>(None);
+            }
             anyhow::ensure!(
                 socket.peek(&mut first_byte).await? == 1,
                 "missing ClientHello"
