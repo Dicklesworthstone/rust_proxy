@@ -5130,6 +5130,37 @@ struct RoutingOwnerContext {
     config_reader: DaemonConfigReader,
 }
 
+impl RoutingOwnerContext {
+    fn commit_routes(
+        &self,
+        config: &AppConfig,
+        targets: &mut RouteInventory,
+        upstreams: &mut RouteInventory,
+        target_outcomes: Vec<SourceOutcome>,
+        upstream_outcomes: Vec<SourceOutcome>,
+    ) -> Result<()> {
+        let backend = self
+            .firewall_backend
+            .context("Missing acquired firewall backend")?;
+        // Hand Tokio's worker to other tasks while this owner runs synchronous
+        // kernel helpers. The config lock and transaction stay on this stack:
+        // aborting the owner still joins the mutation before firewall cleanup.
+        tokio::task::block_in_place(|| {
+            on_acquired_firewall(backend, |budget| {
+                commit_owned_routing_generation_with_budget(
+                    config,
+                    targets,
+                    upstreams,
+                    target_outcomes,
+                    upstream_outcomes,
+                    self.self_exempt,
+                    budget,
+                )
+            })
+        })
+    }
+}
+
 /// A regular configuration file can stall inside native filesystem I/O even
 /// after a nonblocking open. Keep that work off the runtime and retain its
 /// admission permit until the worker actually exits: retries must not create
@@ -5393,20 +5424,13 @@ async fn routing_owner_loop(
                     continue;
                 }
             };
-            let backend = context
-                .firewall_backend
-                .context("Missing acquired firewall backend")?;
-            if let Err(error) = on_acquired_firewall(backend, |budget| {
-                commit_owned_routing_generation_with_budget(
-                    &cfg,
-                    &mut targets,
-                    &mut upstreams,
-                    target_outcomes,
-                    upstream_outcomes,
-                    context.self_exempt,
-                    budget,
-                )
-            }) {
+            if let Err(error) = context.commit_routes(
+                &cfg,
+                &mut targets,
+                &mut upstreams,
+                target_outcomes,
+                upstream_outcomes,
+            ) {
                 if reload {
                     metrics::record_config_reload(false);
                     context.runtime.record_reload_rejected().await;
@@ -7816,6 +7840,89 @@ mod tests {
                 Ok(route_set(&["192.0.2.2"])),
             )],
         )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn established_tcp_relay_continues_during_a_blocked_firewall_refresh() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        type SwapPause = (
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        );
+        thread_local! {
+            static SWAP: std::cell::RefCell<Option<SwapPause>> = const { std::cell::RefCell::new(None) };
+        }
+        fn paused_swap(program: &str, args: &[&str], payload: Option<&str>) -> Result<String> {
+            if program == "ipset" && args == ["restore"] {
+                let (started, release) = SWAP
+                    .with(|pause| pause.take())
+                    .context("unexpected second swap")?;
+                let _ = started.send(());
+                release
+                    .recv_timeout(Duration::from_secs(5))
+                    .context("tunnel could not run while the firewall owner awaited a helper")?;
+            }
+            routing_backend(program, args, payload)
+        }
+        async fn tcp_pair() -> Result<(TcpStream, TcpStream)> {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let (connected, (accepted, _)) = tokio::try_join!(
+                TcpStream::connect(listener.local_addr()?),
+                listener.accept()
+            )?;
+            Ok((connected, accepted))
+        }
+        let (mut client, mut downstream) = tcp_pair().await?;
+        let (mut upstream, mut origin) = tcp_pair().await?;
+        let relay = tokio::spawn(async move {
+            tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await
+        });
+        let (started, paused) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let owner = tokio::spawn(async move {
+            let (config, mut targets, mut upstreams) = owner_fixture();
+            let (target_outcomes, upstream_outcomes) = next_owner_outcomes();
+            let context = RoutingOwnerContext {
+                state: Arc::new(StateStore::new_for_testing()),
+                runtime: RuntimeState::new(None),
+                self_exempt: Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+                firewall_backend: Some(iptables::FirewallBackend::Legacy),
+                test_mode: false,
+                config_reader: DaemonConfigReader::new(),
+            };
+            SWAP.with(|pause| pause.replace(Some((started, resume))));
+            iptables::with_test_spawn(paused_swap, || {
+                context.commit_routes(
+                    &config,
+                    &mut targets,
+                    &mut upstreams,
+                    target_outcomes,
+                    upstream_outcomes,
+                )
+            })
+        });
+        paused.await?;
+        const PAYLOAD: &[u8] = b"already-connected\0\xff";
+        let mut buffer = [0u8; PAYLOAD.len()];
+        tokio::time::timeout(Duration::from_secs(3), async {
+            client.write_all(PAYLOAD).await?;
+            origin.read_exact(&mut buffer).await?;
+            assert_eq!(&buffer, PAYLOAD);
+            origin.write_all(&buffer).await?;
+            client.read_exact(&mut buffer).await?;
+            assert_eq!(&buffer, PAYLOAD);
+            std::io::Result::Ok(())
+        })
+        .await
+        .context("established relay stalled behind a synchronous firewall helper")??;
+        release.send(())?;
+        owner.await??;
+        drop(client);
+        drop(origin);
+        assert_eq!(relay.await??, (PAYLOAD.len() as u64, PAYLOAD.len() as u64));
+        Ok(())
     }
 
     #[test]
