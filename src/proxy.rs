@@ -1112,17 +1112,71 @@ async fn handle_connection_with_load_balancing(
     relay_tunnel(client, upstream_socket, &trailer, &proxy_id, traffic).await
 }
 
-/// Reserve half of the remaining establishment deadline for later candidates.
-/// Treat fallbacks as one reserve: adding standby proxies must not shorten a
-/// usable primary's CONNECT window. Fast failures spend only elapsed time, and
-/// the final candidate may use the entire remaining budget.
-fn candidate_attempt_budget(deadline: tokio::time::Instant, has_alternatives: bool) -> Duration {
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if has_alternatives {
-        remaining / 2
-    } else {
-        remaining
+/// Before a timeout, give the preferred candidate half the remaining deadline
+/// regardless of the standby count. After the first timeout, reserve half of
+/// the fallback window in equal shares. Earlier candidates may also consume
+/// half the surplus, but a series of silent peers cannot halve a later peer's
+/// reserved window at each step. Fast failures release their unused time.
+struct CandidateBudgets {
+    deadline: tokio::time::Instant,
+    fallback_share: Duration,
+}
+
+impl CandidateBudgets {
+    fn new(deadline: tokio::time::Instant) -> Self {
+        Self {
+            deadline,
+            fallback_share: Duration::ZERO,
+        }
     }
+
+    fn attempt_deadline(&self, alternatives: usize) -> tokio::time::Instant {
+        if alternatives == 0 {
+            return self.deadline;
+        }
+        let now = tokio::time::Instant::now();
+        let remaining = self.deadline.saturating_duration_since(now);
+        let count = u32::try_from(alternatives.saturating_add(1)).unwrap_or(u32::MAX);
+        // Account for time spent outside the socket operation as well.
+        let share = self.fallback_share.min(remaining / count);
+        let surplus = remaining - share * count;
+        now + share + surplus / 2
+    }
+
+    fn reserve_after_timeout(&mut self, alternatives: usize) {
+        if self.fallback_share.is_zero() && alternatives != 0 {
+            let remaining = self
+                .deadline
+                .saturating_duration_since(tokio::time::Instant::now());
+            let count = u32::try_from(alternatives).unwrap_or(u32::MAX);
+            self.fallback_share = remaining / 2 / count;
+        }
+    }
+}
+
+/// DNS, TCP retries, address fallback, proxy TLS and CONNECT all use the
+/// candidate's actual deadline, including when several endpoints share it.
+async fn connect_candidate(
+    proxy: &ProxyConfig,
+    target: (&str, u16),
+    retry_config: &RetryConfig,
+    deadline: tokio::time::Instant,
+) -> Result<(UpstreamProxy, UpstreamStream, Vec<u8>)> {
+    let upstream = UpstreamProxy::from_config(proxy)?;
+    let (socket, trailer) = tokio::time::timeout_at(
+        deadline,
+        connect_tunnel_once(
+            &upstream,
+            target.0,
+            target.1,
+            retry_config,
+            ConnectionPurpose::Forwarding,
+            deadline,
+        ),
+    )
+    .await
+    .context("Proxy CONNECT establishment timed out (candidate exhausted its budget)")??;
+    Ok((upstream, socket, trailer))
 }
 
 /// Establish a tunnel before consuming or relaying any application bytes.
@@ -1142,6 +1196,7 @@ async fn connect_selected_with_failover(
         tokio::time::Instant::now() + Duration::from_secs(TRY_ALL_TIMEOUT_PER_PROXY_SECS);
     let mut attempt_error_recorded = false;
     let establishment = async {
+        let mut budgets = CandidateBudgets::new(deadline);
         let mut remaining = Vec::new();
         if config.settings.auto_failover {
             for proxy in &config.proxies {
@@ -1173,26 +1228,20 @@ async fn connect_selected_with_failover(
                 .iter()
                 .find(|proxy| proxy.id == selected_id)
                 .ok_or_else(|| anyhow!("Selected proxy '{}' not found in config", selected_id))?;
-            let attempt_budget = candidate_attempt_budget(deadline, !remaining.is_empty());
-            let connected = match UpstreamProxy::from_config(proxy_cfg) {
-                Ok(upstream) => tokio::time::timeout(
-                    attempt_budget,
-                    try_proxy_connect(&upstream, target.0, target.1, retry_config),
-                )
-                .await
-                .context(
-                    "Proxy CONNECT establishment timed out (candidate exhausted its remaining budget)",
-                )
-                .and_then(|result| result)
-                .map(|(socket, trailer)| (upstream, socket, trailer)),
-                Err(error) => Err(error),
-            };
+            let connected = connect_candidate(
+                proxy_cfg,
+                target,
+                retry_config,
+                budgets.attempt_deadline(remaining.len()),
+            )
+            .await;
             match connected {
                 Ok((upstream, socket, trailer)) => {
                     return Ok((selected_id.clone(), upstream, socket, trailer));
                 }
                 Err(error) => {
                     if is_timeout(&error) {
+                        budgets.reserve_after_timeout(remaining.len());
                         metrics::record_request_timeout(&selected_id);
                     } else {
                         metrics::record_request_error(&selected_id);
@@ -1361,10 +1410,11 @@ async fn connect_degraded_candidates(
         tokio::time::Instant::now() + Duration::from_secs(TRY_ALL_TIMEOUT_PER_PROXY_SECS);
     let mut pending_proxy = None;
     let establishment = async {
+        let mut budgets = CandidateBudgets::new(deadline);
         let mut last_error = None;
         for (index, proxy_cfg) in proxies.iter().enumerate() {
             pending_proxy = Some(proxy_cfg.id.as_str());
-            let attempt_budget = candidate_attempt_budget(deadline, index + 1 < proxies.len());
+            let alternatives = proxies.len() - index - 1;
             tracing::debug!(
                 proxy = %proxy_cfg.id,
                 attempt = index + 1,
@@ -1372,19 +1422,13 @@ async fn connect_degraded_candidates(
                 "Attempting degraded connection within shared deadline"
             );
 
-            let connected = match UpstreamProxy::from_config(proxy_cfg) {
-                Ok(upstream) => tokio::time::timeout(
-                    attempt_budget,
-                    try_proxy_connect(&upstream, target_host, target_port, retry_config),
-                )
-                .await
-                .context(
-                    "Proxy CONNECT establishment timed out (degradation candidate exhausted its budget)",
-                )
-                .and_then(|result| result)
-                .map(|(socket, trailer)| (upstream, socket, trailer)),
-                Err(error) => Err(error),
-            };
+            let connected = connect_candidate(
+                proxy_cfg,
+                (target_host, target_port),
+                retry_config,
+                budgets.attempt_deadline(alternatives),
+            )
+            .await;
             match connected {
                 Ok((upstream, socket, trailer)) => {
                     tracing::info!(
@@ -1395,6 +1439,7 @@ async fn connect_degraded_candidates(
                 }
                 Err(error) => {
                     if is_timeout(&error) {
+                        budgets.reserve_after_timeout(alternatives);
                         metrics::record_request_timeout(&proxy_cfg.id);
                     } else {
                         metrics::record_request_error(&proxy_cfg.id);
@@ -1869,8 +1914,8 @@ where
                     // Record when this slot may be reused under pressure.
                     // Do not put that timer around the operation itself:
                     // small/final cohorts can all use the remaining deadline.
-                    let recycle_after = candidate_attempt_budget(deadline, true)
-                        .min(FALLBACK_ADDRESS_BUDGET);
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let recycle_after = (remaining / 2).min(FALLBACK_ADDRESS_BUDGET);
                     let recycle_at = tokio::time::Instant::now() + recycle_after;
                     let connect = async move {
                         tokio::time::timeout(Duration::from_secs(5), dial_address(address, mark))
@@ -2817,7 +2862,24 @@ mod tests {
         policy: Option<DegradationPolicy>,
         failed_predecessors: usize,
     ) {
-        let rejected = spawn_degradation_test_proxy(b"HTTP/1.1 502 Unavailable\r\n\r\n").await;
+        assert_delayed_candidate_usable(
+            policy,
+            failed_predecessors,
+            100,
+            b"HTTP/1.1 502 Unavailable\r\n\r\n",
+            Duration::from_secs(3),
+        )
+        .await;
+    }
+
+    async fn assert_delayed_candidate_usable(
+        policy: Option<DegradationPolicy>,
+        failed_predecessors: usize,
+        pool_size: usize,
+        predecessor_response: &'static [u8],
+        test_deadline: Duration,
+    ) {
+        let unavailable = spawn_degradation_test_proxy(predecessor_response).await;
         let usable = spawn_delayed_degradation_test_proxy(
             b"HTTP/1.1 200 Established\r\n\r\nLARGE-POOL-TUNNEL",
             Duration::from_millis(500),
@@ -2828,14 +2890,14 @@ mod tests {
             config.settings.degradation_policy = policy;
         }
         config.settings.degradation_delay_secs = 0;
-        for index in 0..100 {
+        for index in 0..pool_size {
             let address = if index == failed_predecessors {
                 usable.address
             } else {
-                rejected.address
+                unavailable.address
             };
             let mut proxy = single_proxy_config(address).proxies[0].clone();
-            proxy.id = format!("large-pool-{policy:?}-{failed_predecessors}-{index}");
+            proxy.id = format!("pool-{pool_size}-{policy:?}-{failed_predecessors}-{index}");
             proxy.priority = Some(u32::try_from(index).unwrap());
             config.proxies.push(proxy);
         }
@@ -2858,30 +2920,29 @@ mod tests {
             max_retries: 0,
             ..RetryConfig::default()
         };
-        let (mut socket, id, _, mut received) =
-            tokio::time::timeout(Duration::from_secs(3), async {
-                if policy.is_some() {
-                    let runtime = RuntimeState::new(Some(first_id.clone()));
-                    runtime.update_degradation_state(&[], 0).await;
-                    handle_degradation(&config, &state, &runtime, "large-pool.invalid", 443, &retry)
-                        .await?
-                        .context("fixture must enter degradation")
-                } else {
-                    connect_selected_with_failover(
-                        first_id,
-                        &config,
-                        &state,
-                        &LoadBalancer::new(),
-                        ("large-pool.invalid", 443),
-                        &retry,
-                    )
-                    .await
-                    .map(|(id, upstream, socket, trailer)| (socket, id, upstream, trailer))
-                }
-            })
-            .await
-            .expect("a usable candidate must establish promptly despite a large standby pool")
-            .expect("standby count must not cancel a healthy 500 ms CONNECT response");
+        let (mut socket, id, _, mut received) = tokio::time::timeout(test_deadline, async {
+            if policy.is_some() {
+                let runtime = RuntimeState::new(Some(first_id.clone()));
+                runtime.update_degradation_state(&[], 0).await;
+                handle_degradation(&config, &state, &runtime, "large-pool.invalid", 443, &retry)
+                    .await?
+                    .context("fixture must enter degradation")
+            } else {
+                connect_selected_with_failover(
+                    first_id,
+                    &config,
+                    &state,
+                    &LoadBalancer::new(),
+                    ("large-pool.invalid", 443),
+                    &retry,
+                )
+                .await
+                .map(|(id, upstream, socket, trailer)| (socket, id, upstream, trailer))
+            }
+        })
+        .await
+        .expect("all candidates must stay within the shared establishment deadline")
+        .expect("unavailable peers must leave time for the working 500 ms CONNECT response");
         assert_eq!(id, expected_id);
         tokio::time::timeout(Duration::from_secs(1), socket.read_to_end(&mut received))
             .await
@@ -2890,9 +2951,23 @@ mod tests {
         assert_eq!(received, b"LARGE-POOL-TUNNEL");
         assert_eq!(usable.requests.load(Ordering::Relaxed), 1);
         assert_eq!(
-            rejected.requests.load(Ordering::Relaxed),
+            unavailable.requests.load(Ordering::Relaxed),
             u32::try_from(failed_predecessors).unwrap(),
             "only failed predecessors may be contacted before the tunnel commits"
+        );
+    }
+
+    #[tokio::test]
+    async fn selected_and_degraded_failover_reach_a_delayed_peer_after_five_timeouts() {
+        // Repeatedly halving a ten-second deadline leaves only 312 ms for
+        // the sixth peer. Exercise all three endpoint-selection paths with
+        // real silent CONNECT listeners and a final 500 ms response.
+        let check =
+            |policy| assert_delayed_candidate_usable(policy, 5, 6, b"", Duration::from_secs(12));
+        tokio::join!(
+            check(None),
+            check(Some(DegradationPolicy::TryAll)),
+            check(Some(DegradationPolicy::UseLast)),
         );
     }
 

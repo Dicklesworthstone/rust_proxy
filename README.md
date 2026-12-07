@@ -843,6 +843,10 @@ With `settings.auto_failover = true`, a selected upstream that fails before
 establishing its CONNECT tunnel can be replaced by another eligible proxy for
 that connection. Attempts share one ten-second establishment budget, with time
 reserved for the remaining candidates so a silent primary cannot consume it all.
+After the first timeout, half of the time left is divided among the remaining
+eligible proxies. Earlier candidates can use additional time, and fast failures
+leave their unused time available. This also applies to `try_all` and `use_last`
+when several configured proxies accept TCP but never answer CONNECT.
 Alternative selection follows the configured strategy, retains zero-weight
 exclusions, and uses separate bounded scheduling state from new connections.
 
