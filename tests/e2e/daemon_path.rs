@@ -490,6 +490,114 @@ async fn without_test_mode_daemon_refuses_non_root() -> Result<()> {
     Ok(())
 }
 
+/// Fill a real manager socket before starting the binary. Its configured
+/// routes must serve while notification waits for space. A drained queue, a
+/// service stop and a permanently full queue exercise all three exit paths.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn service_readiness_backpressure_preserves_traffic_and_bounds_startup() -> Result<()> {
+    use std::os::unix::net::UnixDatagram;
+
+    require_non_root();
+    let upstream = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    for outcome in ["drain", "stop", "timeout"] {
+        let port = free_listen_port();
+        let home = write_test_config(upstream.port, port)?;
+        let notify_path = home._temp.path().join("manager.socket");
+        let receiver = tokio::net::UnixDatagram::bind(&notify_path)?;
+        let filler = UnixDatagram::unbound()?;
+        filler.set_nonblocking(true)?;
+        filler.connect(&notify_path)?;
+        let mut queued = 0;
+        loop {
+            match filler.send(b"busy") {
+                Ok(4) => queued += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                other => anyhow::bail!("could not fill manager queue: {other:?}"),
+            }
+        }
+        anyhow::ensure!(queued > 0, "manager queue started full");
+        let stderr_path = home._temp.path().join("daemon.stderr");
+        let mut child = daemon_command(&home, true, &stderr_path)?
+            .env("NOTIFY_SOCKET", &notify_path)
+            .spawn()?;
+        let result: Result<()> = async {
+            let runtime_path = home._temp.path().join(".state/rust_proxy/runtime.json");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    anyhow::ensure!(child.try_wait()?.is_none(), "daemon exited before serving");
+                    if let Ok(bytes) = std::fs::read(&runtime_path) {
+                        let runtime: serde_json::Value = serde_json::from_slice(&bytes)?;
+                        if runtime["ready"] == true && runtime["identity"]["pid"] == child.id() {
+                            break Ok::<_, anyhow::Error>(());
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .context("initial service status was never published")??;
+            let mut client = TcpStream::connect(("127.0.0.1", port)).await?;
+            client.write_all(PAYLOAD).await?;
+            let mut echoed = vec![0; PAYLOAD.len()];
+            tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut echoed)).await??;
+            anyhow::ensure!(echoed == PAYLOAD, "tunnel stalled behind manager readiness");
+            drop(client);
+
+            if outcome == "stop" {
+                graceful_shutdown(&mut child)?;
+            } else if outcome == "timeout" {
+                let status = tokio::time::timeout(Duration::from_secs(15), async {
+                    loop {
+                        if let Some(status) = child.try_wait()? {
+                            break std::io::Result::Ok(status);
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .context("full manager queue kept daemon alive past its deadline")??;
+                anyhow::ensure!(!status.success(), "startup deadline returned success");
+                anyhow::ensure!(
+                    read_stderr(&stderr_path).contains(
+                        "Systemd readiness notification exceeded its ten-second startup budget"
+                    ),
+                    "daemon failed without reporting its readiness deadline"
+                );
+            }
+            let mut buf = [0; 32];
+            for _ in 0..queued {
+                let size =
+                    tokio::time::timeout(Duration::from_secs(1), receiver.recv(&mut buf)).await??;
+                anyhow::ensure!(&buf[..size] == b"busy", "manager queue was reordered");
+            }
+            if outcome == "drain" {
+                let size = tokio::time::timeout(Duration::from_secs(2), receiver.recv(&mut buf))
+                    .await
+                    .context("manager drain never woke readiness delivery")??;
+                anyhow::ensure!(&buf[..size] == b"READY=1", "unexpected notification");
+                graceful_shutdown(&mut child)?;
+            }
+            anyhow::ensure!(
+                receiver.try_recv(&mut buf).unwrap_err().kind() == std::io::ErrorKind::WouldBlock,
+                "daemon delivered a late or duplicate notification"
+            );
+            anyhow::ensure!(
+                TcpStream::connect(("127.0.0.1", port)).await.is_err(),
+                "service stop left the listener open"
+            );
+            Ok(())
+        }
+        .await;
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result.with_context(|| format!("{outcome}: {}", read_stderr(&stderr_path)))?;
+    }
+    Ok(())
+}
+
 /// An unavailable first TCP endpoint must not delay useful latency samples or
 /// LeastLatency routing through a later peer when health checks are disabled.
 #[tokio::test]

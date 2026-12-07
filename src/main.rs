@@ -6014,7 +6014,7 @@ async fn run_daemon() -> Result<()> {
     // rejected reload does not suppress observations of the applied generation.
     let identity_reader = DaemonConfigReader::new();
     runtime_state.set_ready(true).await;
-    if let Some(socket) = readiness_socket {
+    if readiness_socket.is_some() {
         // The listener and optional metrics endpoint are bound, routing is
         // committed, and status must describe this PID when systemctl returns.
         // Keep failure before worker spawn so DaemonResources rolls back.
@@ -6038,9 +6038,6 @@ async fn run_daemon() -> Result<()> {
             _ = sigint.recv() => return Ok(()),
             _ = sigterm.recv() => return Ok(()),
         }
-        socket
-            .send(b"READY=1")
-            .context("Failed to notify systemd of daemon readiness")?;
     }
     let observation_config_path = watch_config_path.clone();
     let flush_task = state.clone().start_flush_loop(Duration::from_secs(5));
@@ -6161,6 +6158,21 @@ async fn run_daemon() -> Result<()> {
         }
     });
 
+    // Start serving committed routes while the manager drains its datagram
+    // queue. Keep one deadline across signals and reloads. A permanent send
+    // failure takes the same supervised teardown path as a failed listener.
+    let mut notification_pending = readiness_socket.is_some();
+    let notify_manager = async move {
+        if let Some(socket) = readiness_socket {
+            let socket = tokio::net::UnixDatagram::from_std(socket)?;
+            tokio::time::timeout(Duration::from_secs(10), socket.send(b"READY=1"))
+                .await
+                .context("Systemd readiness notification exceeded its ten-second startup budget")?
+                .context("Failed to notify systemd of daemon readiness")?;
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::pin!(notify_manager);
     let mut proxy_finished = false;
     let mut health_finished = false;
     let mut metrics_finished = false;
@@ -6168,6 +6180,9 @@ async fn run_daemon() -> Result<()> {
     let mut watcher_finished = false;
     let outcome = loop {
         tokio::select! {
+            // A pending stop or already-finished worker wins over sending
+            // READY when the manager's socket becomes writable in this poll.
+            biased;
             _ = sigint.recv() => {
                 tracing::info!("SIGINT received: shutting down");
                 break Ok(());
@@ -6175,10 +6190,6 @@ async fn run_daemon() -> Result<()> {
             _ = sigterm.recv() => {
                 tracing::info!("SIGTERM received: shutting down");
                 break Ok(());
-            }
-            _ = sighup.recv() => {
-                tracing::info!("SIGHUP received: reloading configuration");
-                let _ = reload_requests.try_send(());
             }
             result = &mut routing_task => {
                 routing_finished = true;
@@ -6217,6 +6228,16 @@ async fn run_daemon() -> Result<()> {
                     Ok(Err(error)) => Err(error.context("Metrics server failed")),
                     Err(error) => Err(anyhow::anyhow!("Metrics task failed: {error}")),
                 };
+            }
+            result = &mut notify_manager, if notification_pending => {
+                if let Err(error) = result {
+                    break Err(error);
+                }
+                notification_pending = false;
+            }
+            _ = sighup.recv() => {
+                tracing::info!("SIGHUP received: reloading configuration");
+                let _ = reload_requests.try_send(());
             }
         }
     };

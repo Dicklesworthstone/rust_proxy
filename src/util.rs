@@ -1256,7 +1256,8 @@ pub fn redact_target_input(raw: &str) -> String {
 }
 
 /// Connect before firewall admission so an unusable manager socket cannot
-/// leave a redirect behind. Nonblocking sends also fail promptly on a full queue.
+/// leave a redirect behind. The supervisor awaits writable capacity on this
+/// nonblocking socket after committing routes and publishing initial status.
 pub(crate) fn service_readiness_socket(
     address: Option<&std::ffi::OsStr>,
 ) -> std::io::Result<Option<std::os::unix::net::UnixDatagram>> {
