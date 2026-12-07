@@ -1,7 +1,8 @@
 use anyhow::Result;
-use futures::{stream, StreamExt};
+use futures::{stream, FutureExt, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
@@ -141,7 +142,82 @@ async fn resolve_domain(domain: &str) -> Result<Vec<IpAddr>> {
 /// cancellation never admits another lookup until the original worker exits.
 /// Preserve resolver order and full socket addresses, including IPv6 scope IDs.
 pub(crate) async fn lookup_socket_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
-    lookup_socket_addrs_with_slots(host, port, &SYSTEM_LOOKUP_SLOTS).await
+    static FORWARDING: LazyLock<ForwardLookups> = LazyLock::new(ForwardLookups::default);
+    lookup_forwarding(
+        host,
+        port,
+        &SYSTEM_LOOKUP_SLOTS,
+        &FORWARDING,
+        |host, port| Ok((host, port).to_socket_addrs()?.collect()),
+    )
+    .await
+}
+
+type ForwardAnswer = std::result::Result<Vec<SocketAddr>, Arc<std::io::Error>>;
+type ForwardReceiver = futures::future::Shared<tokio::sync::oneshot::Receiver<ForwardAnswer>>;
+type ForwardLookups = parking_lot::Mutex<HashMap<(String, u16), ForwardReceiver>>;
+
+struct ForwardLookupOwner {
+    registry: &'static ForwardLookups,
+    key: (String, u16),
+}
+
+impl Drop for ForwardLookupOwner {
+    fn drop(&mut self) {
+        self.registry.lock().remove(&self.key);
+    }
+}
+
+async fn lookup_forwarding(
+    host: &str,
+    port: u16,
+    slots: &'static Semaphore,
+    registry: &'static ForwardLookups,
+    lookup: impl FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+) -> Result<Vec<SocketAddr>> {
+    if let Ok(address) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(address, port)]);
+    }
+    let key = (host.to_owned(), port);
+    let answer = loop {
+        let (receiver, owner) = {
+            let mut jobs = registry.lock();
+            if let Some(receiver) = jobs.get(&key) {
+                (receiver.clone(), None)
+            } else {
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                let receiver = receiver.shared();
+                jobs.insert(key.clone(), receiver.clone());
+                let owner = ForwardLookupOwner {
+                    registry,
+                    key: key.clone(),
+                };
+                (receiver, Some((owner, sender)))
+            }
+        };
+        if let Some((owner, sender)) = owner {
+            // Only a live caller can submit work. If it leaves the queue, its
+            // guard removes the reservation and another waiter can take over.
+            let permit = slots.acquire().await?;
+            tokio::task::spawn_blocking(move || {
+                let result = lookup(&owner.key.0, port).map_err(Arc::new);
+                // The worker owns both guards even after every caller leaves.
+                // Retire this job before waking waiters; no answers are cached.
+                drop(owner);
+                drop(permit);
+                let _ = sender.send(result);
+            });
+            break receiver.await?;
+        }
+        if let Ok(result) = receiver.await {
+            break result;
+        }
+        // The caller queued for a worker left before publishing an answer.
+    };
+    answer.map_err(|error| match error.raw_os_error() {
+        Some(code) => std::io::Error::from_raw_os_error(code).into(),
+        None => std::io::Error::new(error.kind(), error).into(),
+    })
 }
 
 /// A local admission failure provides no evidence about the remote endpoint.
@@ -256,14 +332,6 @@ pub(crate) async fn lookup_background_socket_addrs(
         Some(&BACKGROUND_LOOKUP_SLOTS),
     )
     .await
-}
-
-async fn lookup_socket_addrs_with_slots(
-    host: &str,
-    port: u16,
-    slots: &'static Semaphore,
-) -> Result<Vec<SocketAddr>> {
-    lookup_socket_addrs_with_quotas(host, port, slots, None, None).await
 }
 
 async fn lookup_socket_addrs_with_quotas(
@@ -760,16 +828,167 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forwarding_waiters_share_native_work_and_leave_room_for_another_upstream() -> Result<()>
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        static SLOTS: Semaphore = Semaphore::const_new(2);
+        static JOBS: LazyLock<ForwardLookups> = LazyLock::new(ForwardLookups::default);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let port = address.port();
+        let (entered, running) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let expected = vec![
+            "[fe80::1%2]:80".parse()?,
+            "[fe80::1%3]:80".parse()?,
+            address,
+            address,
+        ];
+        let answers = expected.clone();
+        let first = tokio::spawn(lookup_forwarding(
+            "LOCALHOST",
+            port,
+            &SLOTS,
+            &JOBS,
+            move |_, _| {
+                entered.send(()).unwrap();
+                blocked.recv().unwrap();
+                Ok(answers)
+            },
+        ));
+        running.await?;
+        let duplicate = || {
+            lookup_forwarding("LOCALHOST", port, &SLOTS, &JOBS, |_, _| {
+                panic!("a duplicate waiter entered the native resolver")
+            })
+        };
+        let mut waiters = Vec::new();
+        for _ in 0..MAX_CONCURRENT_DNS {
+            let mut waiter = Box::pin(duplicate());
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+            waiters.push(waiter);
+        }
+        assert_eq!(SLOTS.available_permits(), 1);
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        drop(waiters);
+        assert_eq!(
+            JOBS.lock().len(),
+            1,
+            "the native worker outlives its callers"
+        );
+        let mut late = Box::pin(duplicate());
+        assert!(futures::poll!(late.as_mut()).is_pending());
+        let mut second = Box::pin(duplicate());
+        assert!(futures::poll!(second.as_mut()).is_pending());
+
+        // Case and port are part of the resolver request. Each independent
+        // name can still resolve and carry real traffic during the stall.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let addresses = lookup_forwarding("localhost", port, &SLOTS, &JOBS, |host, port| {
+                Ok((host, port).to_socket_addrs()?.collect())
+            })
+            .await?;
+            let mut client = TcpStream::connect(addresses.as_slice()).await?;
+            let (mut server, _) = listener.accept().await?;
+            client.write_all(b"next").await?;
+            let mut bytes = [0; 4];
+            server.read_exact(&mut bytes).await?;
+            assert_eq!(&bytes, b"next");
+            let distinct = lookup_forwarding("LOCALHOST", 0, &SLOTS, &JOBS, |host, port| {
+                Ok((host, port).to_socket_addrs()?.collect())
+            })
+            .await?;
+            assert!(!distinct.is_empty() && distinct.iter().all(|address| address.port() == 0));
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+
+        release.send(())?;
+        let (first_result, second_result) = tokio::try_join!(late, second)?;
+        assert_eq!(first_result, expected);
+        assert_eq!(second_result, expected);
+        assert!(JOBS.lock().is_empty());
+        // Neither a previous success nor a failure survives its native job.
+        let error = lookup_forwarding("LOCALHOST", port, &SLOTS, &JOBS, |_, _| {
+            Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+            Some(libc::EAGAIN)
+        );
+        assert_eq!(
+            lookup_forwarding("LOCALHOST", port, &SLOTS, &JOBS, move |_, _| Ok(vec![address]))
+                .await?,
+            vec![address]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_forwarding_admission_can_be_taken_over_or_abandoned() -> Result<()> {
+        static SLOTS: Semaphore = Semaphore::const_new(1);
+        static JOBS: LazyLock<ForwardLookups> = LazyLock::new(ForwardLookups::default);
+        for abandon in [true, false] {
+            let reserved = SLOTS.acquire().await?;
+            let mut leader = Box::pin(lookup_forwarding("queued", 80, &SLOTS, &JOBS, |_, _| {
+                panic!("cancelled leader submitted a native job")
+            }));
+            assert!(futures::poll!(leader.as_mut()).is_pending());
+            let (entered, mut observed) = tokio::sync::oneshot::channel();
+            let address = "127.0.0.1:80".parse()?;
+            let mut next = Box::pin(lookup_forwarding(
+                "queued",
+                80,
+                &SLOTS,
+                &JOBS,
+                move |_, _| {
+                    let _ = entered.send(());
+                    Ok(vec![address])
+                },
+            ));
+            assert!(futures::poll!(next.as_mut()).is_pending());
+            drop(leader);
+            assert!(futures::poll!(next.as_mut()).is_pending());
+            if abandon {
+                drop(next);
+                drop(reserved);
+                assert_eq!(
+                    observed.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+                );
+            } else {
+                drop(reserved);
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(2), next).await??,
+                    vec![address]
+                );
+                observed.await?;
+            }
+            assert!(JOBS.lock().is_empty());
+            assert_eq!(SLOTS.available_permits(), 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn socket_literals_remain_usable_when_resolver_workers_are_exhausted() -> Result<()> {
         static SLOTS: Semaphore = Semaphore::const_new(1);
+        static JOBS: LazyLock<ForwardLookups> = LazyLock::new(ForwardLookups::default);
+        let resolve = |host: &'static str, port| {
+            lookup_forwarding(host, port, &SLOTS, &JOBS, |host, port| {
+                Ok((host, port).to_socket_addrs()?.collect())
+            })
+        };
         let occupied = SLOTS.acquire().await?;
         for host in ["127.0.0.1", "::1", "::ffff:192.0.2.8"] {
             for port in [0, u16::MAX] {
-                let addresses = tokio::time::timeout(
-                    Duration::from_millis(100),
-                    lookup_socket_addrs_with_slots(host, port, &SLOTS),
-                )
-                .await??;
+                let addresses = tokio::time::timeout(Duration::from_millis(100), resolve(host, port))
+                    .await??;
                 assert_eq!(addresses, vec![SocketAddr::new(host.parse()?, port)]);
                 assert_eq!(SLOTS.available_permits(), 0);
             }
@@ -777,18 +996,11 @@ mod tests {
 
         // A hostname shares the same worker limit and its caller's deadline
         // covers queueing. Timing out while queued must not leak a permit.
-        assert!(tokio::time::timeout(
-            Duration::from_millis(30),
-            lookup_socket_addrs_with_slots("localhost", 3128, &SLOTS),
-        )
-        .await
-        .is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(30), resolve("localhost", 3128))
+            .await
+            .is_err());
         drop(occupied);
-        let addresses = tokio::time::timeout(
-            Duration::from_secs(2),
-            lookup_socket_addrs_with_slots("localhost", 3128, &SLOTS),
-        )
-        .await??;
+        let addresses = tokio::time::timeout(Duration::from_secs(2), resolve("localhost", 3128)).await??;
         assert!(!addresses.is_empty());
         assert!(addresses
             .iter()
