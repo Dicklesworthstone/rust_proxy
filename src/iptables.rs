@@ -1243,7 +1243,7 @@ pub fn owned_ipset_members(chain_name: &str, ipset_name: &str) -> Result<HashSet
 
 pub fn sync_ipset(chain_name: &str, ipset_name: &str, ips: &HashSet<String>) -> Result<()> {
     let live = owned_ipset_members(chain_name, ipset_name)?;
-    if live == *ips {
+    if crate::routing::equivalent_route_entries(&live, ips) {
         return Ok(());
     }
 
@@ -3122,9 +3122,9 @@ wait
     fn sync_short_circuits_when_live_content_is_unchanged() {
         install_sync_capture(
             "t",
-            "Name: t\nType: hash:net\nHeader: family inet\nMembers:\n1.1.1.0/24\n2.2.2.0/24\n",
+            "Name: t\nType: hash:net\nHeader: family inet\nMembers:\n1.1.1.0/24\n2.2.2.2\n",
         );
-        let ips = set_of(&["2.2.2.0/24", "1.1.1.0/24"]);
+        let ips = set_of(&["2.2.2.2/32", "2.2.2.2", "1.1.1.0/24"]);
         sync_ipset("SYNC_CHAIN", "t", &ips).unwrap();
 
         let calls = calls();

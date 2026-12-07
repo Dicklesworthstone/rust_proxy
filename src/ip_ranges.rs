@@ -107,14 +107,11 @@ fn validated_ranges(prefixes: impl IntoIterator<Item = String>) -> Result<HashSe
             anyhow::bail!("Invalid IPv4 prefix length: {prefix}");
         }
         let bits: u32 = bits.parse().context("Invalid IPv4 prefix length")?;
-        if bits > 32 {
-            anyhow::bail!("Invalid IPv4 prefix length: {prefix}");
-        }
-        let mask = if bits == 0 {
-            0
-        } else {
-            u32::MAX << (32 - bits)
-        };
+        anyhow::ensure!(
+            (1..=32).contains(&bits),
+            "IPv4 range cannot be installed in hash:net: {prefix}"
+        );
+        let mask = u32::MAX << (32 - bits);
         out.insert(format!("{}/{}", Ipv4Addr::from(u32::from(ip) & mask), bits));
     }
     if out.is_empty() {
@@ -211,6 +208,8 @@ mod tests {
         assert!(ranges.contains("203.0.113.0/24"));
         for bad in [
             "2001:db8::/32",
+            "0.0.0.0/0",
+            "203.0.113.1/0",
             "203.0.113.0/33",
             "203.0.113.0",
             "garbage/24",
@@ -222,6 +221,60 @@ mod tests {
             );
         }
         assert!(validated_ranges(Vec::new()).is_err());
+    }
+
+    #[test]
+    fn unusable_feed_retains_applied_hosts_while_dns_changes() -> Result<()> {
+        use crate::{stage_target_outcomes, AppConfig, RouteInventory, RouteSource, TargetSpec};
+
+        let domain = "api.example.invalid";
+        let config = AppConfig {
+            targets: vec![TargetSpec::Simple(domain.into())],
+            ..AppConfig::default()
+        };
+        let dns = |ip: &str| {
+            (
+                RouteSource::Domain(domain.into()),
+                Ok(HashSet::from([ip.to_owned()])),
+            )
+        };
+        let provider = RouteSource::Provider("google");
+        let good = parse_google_ranges(br#"{"prefixes":[{"ipv4Prefix":"192.0.2.7/32"}]}"#);
+        let (applied, entries) = stage_target_outcomes(
+            &config,
+            &RouteInventory::default(),
+            vec![dns("192.0.2.7"), (provider.clone(), good)],
+        )?;
+        assert_eq!(entries, HashSet::from(["192.0.2.7".to_owned()]));
+        let address = "192.0.2.7".parse()?;
+        let observed = applied.snapshot_inventory(&RouteInventory::default());
+        assert_eq!(observed.inspect(&[address])[0].matches.len(), 2);
+        assert_eq!(observed.summary().distinct_target_entries, entries.len());
+
+        let bad = parse_google_ranges(
+            br#"{"prefixes":[{"ipv4Prefix":"198.51.100.0/24"},{"ipv4Prefix":"0.0.0.0/0"}]}"#,
+        );
+        let (refreshed, entries) = stage_target_outcomes(
+            &config,
+            &applied,
+            vec![dns("192.0.2.8"), (provider.clone(), bad)],
+        )?;
+        assert_eq!(
+            entries,
+            HashSet::from(["192.0.2.7".to_owned(), "192.0.2.8".to_owned()])
+        );
+        assert_eq!(
+            refreshed.sources[&provider].last_success_at,
+            applied.sources[&provider].last_success_at
+        );
+        let observed = refreshed.snapshot_inventory(&RouteInventory::default());
+        let reports = observed.inspect(&[address, "192.0.2.8".parse()?]);
+        assert_eq!(reports[0].matches.len(), 1);
+        assert_eq!(reports[0].matches[0].entry, "192.0.2.7/32");
+        assert!(reports[0].matches[0].stale);
+        assert!(reports[1].would_proxy);
+        assert!(!reports[1].matches[0].stale);
+        Ok(())
     }
 
     #[tokio::test]

@@ -87,12 +87,7 @@ impl AppliedRouteInventory {
                 source.kind,
                 RouteSourceKind::Dns | RouteSourceKind::Provider
             ) {
-                target_entries.extend(
-                    source
-                        .entries
-                        .iter()
-                        .map(|entry| entry.strip_suffix("/32").unwrap_or(entry)),
-                );
+                target_entries.extend(source.entries.iter().map(|entry| canonical_member(entry)));
             }
             summary.stale_sources += usize::from(source.stale);
         }
@@ -149,6 +144,21 @@ impl AppliedRouteInventory {
     }
 }
 
+/// The kernel represents a host and its /32 network as one set member.
+pub(crate) fn canonical_member(entry: &str) -> &str {
+    entry.strip_suffix("/32").unwrap_or(entry)
+}
+
+pub(crate) fn equivalent_route_entries(left: &HashSet<String>, right: &HashSet<String>) -> bool {
+    fn canonical_set(entries: &HashSet<String>) -> HashSet<&str> {
+        entries
+            .iter()
+            .map(|entry| canonical_member(entry))
+            .collect()
+    }
+    left == right || canonical_set(left) == canonical_set(right)
+}
+
 /// Match the same IPv4 address/network forms accepted by the routing set.
 /// Invalid entries never broaden a prediction.
 pub fn matches_entry(address: Ipv4Addr, entry: &str) -> bool {
@@ -156,14 +166,10 @@ pub fn matches_entry(address: Ipv4Addr, entry: &str) -> bool {
         let (Ok(network), Ok(prefix)) = (network.parse::<Ipv4Addr>(), prefix.parse::<u8>()) else {
             return false;
         };
-        if prefix > 32 {
+        if !(1..=32).contains(&prefix) {
             return false;
         }
-        let mask = if prefix == 0 {
-            0
-        } else {
-            u32::MAX << (32 - prefix)
-        };
+        let mask = u32::MAX << (32 - prefix);
         u32::from(address) & mask == u32::from(network) & mask
     } else {
         entry
@@ -331,8 +337,8 @@ mod tests {
         assert!(matches_entry(address, "192.0.2.7"));
         assert!(matches_entry(address, "192.0.2.7/32"));
         assert!(matches_entry(address, "192.0.2.0/24"));
-        assert!(matches_entry(address, "0.0.0.0/0"));
         for entry in [
+            "0.0.0.0/0",
             "192.0.2.8",
             "198.51.100.0/24",
             "192.0.2.7/33",

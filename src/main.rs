@@ -48,6 +48,7 @@ pub(crate) const USER_AGENT: &str = concat!(
 use config::{infer_provider, AppConfig, Provider, ProxyAuth, ProxyConfig, Settings, TargetSpec};
 use load_balancer::LoadBalancer;
 use output::{OutputDispatcher, OutputFormat};
+use routing::equivalent_route_entries;
 use state::{HealthStatus, RuntimeState, State, StateStore};
 
 #[derive(Parser)]
@@ -6426,16 +6427,14 @@ impl RouteInventory {
                 }
             }
         }
-        self.sources
-            .values()
-            .flat_map(|source| source.entries.iter().cloned())
-            .collect()
+        self.entries()
     }
 
     fn entries(&self) -> HashSet<String> {
         self.sources
             .values()
-            .flat_map(|source| source.entries.iter().cloned())
+            .flat_map(|source| &source.entries)
+            .map(|entry| routing::canonical_member(entry).to_owned())
             .collect()
     }
 
@@ -6530,16 +6529,6 @@ impl std::fmt::Display for RoutingCommitFatal {
     }
 }
 impl std::error::Error for RoutingCommitFatal {}
-
-fn equivalent_route_entries(left: &HashSet<String>, right: &HashSet<String>) -> bool {
-    let canonical = |entries: &HashSet<String>| {
-        entries
-            .iter()
-            .map(|entry| entry.strip_suffix("/32").unwrap_or(entry).to_string())
-            .collect::<HashSet<_>>()
-    };
-    canonical(left) == canonical(right)
-}
 
 /// Publishing an applied generation requires its complete live kernel state,
 /// even when DNS returned the same addresses and no NAT command was needed.
