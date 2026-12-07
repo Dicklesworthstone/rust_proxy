@@ -1909,7 +1909,10 @@ async fn keep_rules_preserves_a_startable_route_for_single_and_balanced_modes() 
         let home = write_test_config(upstream.port, port, "kept")?;
         let original = std::fs::read_to_string(&home.config_path)?;
         let mut config: toml::Value = toml::from_str(&original)?;
-        config["settings"]["load_balance_strategy"] = strategy.into();
+        config["settings"]
+            .as_table_mut()
+            .context("settings table")?
+            .insert("load_balance_strategy".into(), strategy.into());
         std::fs::write(&home.config_path, toml::to_string(&config)?)?;
         let kept = Command::new(env!("CARGO_BIN_EXE_rust_proxy"))
             .args(["deactivate", "--keep-rules"])

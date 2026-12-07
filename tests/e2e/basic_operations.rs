@@ -419,10 +419,6 @@ url = "http://192.0.2.40:3128"
 [proxies.auth]
 username_env = "RP_TEST_ONLY_SERVICE_USERNAME"
 password_env = "RP_TEST_ONLY_SERVICE_PASSWORD"
-[settings]
-include_aws_ip_ranges = false
-include_cloudflare_ip_ranges = false
-include_google_ip_ranges = false
 "#,
     )?;
     for (target, expected, exclusion) in [
@@ -431,7 +427,9 @@ include_google_ip_ranges = false
         ("192.0.2.41", true, None),
         ("192.0.2.42", false, None),
     ] {
-        let report = harness.run_command(&["test", target, "--json"]).json()?;
+        let output = harness.run_command(&["test", target, "--json"]);
+        assert!(output.success, "{target}: {}", output.stderr);
+        let report = output.json()?;
         assert_eq!(report["prediction_basis"], "configured_config_prediction");
         assert_eq!(report["would_proxy"], expected, "{report}");
         assert_eq!(report["kernel_verified"], false);
