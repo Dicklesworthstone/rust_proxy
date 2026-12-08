@@ -1552,6 +1552,9 @@ fn deactivate_cmd(keep_rules: bool, dry_run: bool, output: &OutputDispatcher) ->
                     config_path.display()
                 )
             })?;
+        if let Some(removal) = &plan.removal {
+            removal.validate_chain(&plan.chain_name, &plan.ipset_name)?;
+        }
         plan.print_preview(&config, &config_path, output);
         return Ok(());
     }
@@ -11526,7 +11529,7 @@ mod tests {
         CLEANUP_PAYLOADS.with(|payloads| {
             assert_eq!(
                 payloads.borrow().as_slice(),
-                ["*nat\n-F RECORDED_CHAIN\n-X RECORDED_CHAIN\nCOMMIT\n",]
+                ["*nat\n-D RECORDED_CHAIN -m comment --comment rust_proxy:acquiring:v1:recorded_targets -d 127.0.0.0/8 -j RETURN\n-X RECORDED_CHAIN\nCOMMIT\n",]
             );
         });
         assert!(!fixture.receipt_path.exists());
@@ -11560,12 +11563,10 @@ mod tests {
         ));
         CLEANUP_PAYLOADS.with(|payloads| {
             let payloads = payloads.borrow();
-            assert_eq!(payloads.len(), 2);
-            assert!(payloads[0].contains("-F RECORDED_CHAIN\n"));
-            assert!(payloads[0].contains("--comment rust_proxy:v1:recorded_targets"));
+            assert_eq!(payloads.len(), 1);
             assert_eq!(
-                payloads[1],
-                "*nat\n-F RECORDED_CHAIN\n-X RECORDED_CHAIN\nCOMMIT\n"
+                payloads[0],
+                "*nat\n-D RECORDED_CHAIN -m comment --comment rust_proxy:v1:recorded_targets -d 127.0.0.0/8 -j RETURN\n-X RECORDED_CHAIN\nCOMMIT\n"
             );
             assert!(payloads
                 .iter()
@@ -11655,7 +11656,7 @@ mod tests {
         }
         let result = receipt_cleanup_backend(program, args, payload)?;
         if program == "iptables-restore"
-            && payload == Some("*nat\n-F RECORDED_CHAIN\n-X RECORDED_CHAIN\nCOMMIT\n")
+            && payload == Some("*nat\n-D RECORDED_CHAIN -m comment --comment rust_proxy:v1:recorded_targets -d 127.0.0.0/8 -j RETURN\n-X RECORDED_CHAIN\nCOMMIT\n")
         {
             PID_FINALIZATION_KERNEL_CLEARED.with(|cleared| cleared.set(true));
             let (pid_path, saved_pid) = PID_FINALIZATION_OBSTRUCTION

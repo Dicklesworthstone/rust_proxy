@@ -498,7 +498,10 @@ bypass proxying even while the jump and target set still exist. `status` reports
 such routing as inactive. Startup, reload, and periodic routing refresh verify
 the entry point; detected drift causes a failure exit and cleanup of owned
 resources so a supervisor can restart from a verified generation. Foreign
-rules remain untouched, including a rule that caused the drift.
+rules remain untouched, including a rule that caused the drift. If another
+rule was added inside the owned chain, cleanup detaches the daemon's OUTPUT
+jump and retains the chain and recovery receipt. Inspect the extra rule,
+move or remove it as appropriate, and rerun `rust_proxy cleanup-stale`.
 
 The daemon records whether it acquired routing through the legacy or
 nf_tables iptables backend. Startup publication and subsequent refreshes

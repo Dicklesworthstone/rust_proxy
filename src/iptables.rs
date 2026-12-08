@@ -1034,15 +1034,23 @@ fn has_only_marker(chain_name: &str, marker: &str, rules: &str) -> bool {
             })
 }
 
-fn require_acquisition_chain(chain_name: &str, ipset_name: &str, allow_final: bool) -> Result<()> {
+fn require_acquisition_chain(
+    chain_name: &str,
+    ipset_name: &str,
+    allow_final: bool,
+) -> Result<String> {
     let rules = read_chain_rules(chain_name)?
         .with_context(|| format!("Acquired routing chain '{chain_name}' is missing"))?;
+    let pending = acquisition_marker(ipset_name);
+    if has_only_marker(chain_name, &pending, &rules) {
+        return Ok(pending);
+    }
+    let published = ownership_marker(ipset_name);
     anyhow::ensure!(
-        has_only_marker(chain_name, &acquisition_marker(ipset_name), &rules)
-            || allow_final && has_only_marker(chain_name, &ownership_marker(ipset_name), &rules),
+        allow_final && has_only_marker(chain_name, &published, &rules),
         "Refusing to modify acquired routing resources: chain '{chain_name}' no longer contains only its expected ownership marker"
     );
-    Ok(())
+    Ok(published)
 }
 
 fn require_owned_set_shape(ipset_name: &str, snapshot: &str) -> Result<()> {
@@ -1270,19 +1278,20 @@ fn rollback_acquired_routing(
 }
 
 fn remove_acquired_chain(chain_name: &str, ipset_name: &str, allow_final: bool) -> Result<()> {
-    require_acquisition_chain(chain_name, ipset_name, allow_final)?;
-    delete_chain_transaction(chain_name)
+    let marker = require_acquisition_chain(chain_name, ipset_name, allow_final)?;
+    delete_chain_transaction(chain_name, &marker)
 }
 
 fn remove_owned_chain(chain_name: &str, ipset_name: &str) -> Result<()> {
     require_owned_chain(chain_name, ipset_name)?;
-    delete_chain_transaction(chain_name)
+    delete_chain_transaction(chain_name, &ownership_marker(ipset_name))
 }
 
-fn delete_chain_transaction(chain_name: &str) -> Result<()> {
-    // A transaction keeps the marker intact if an unexpected reference makes
-    // deletion fail. A separate -F followed by a failed -X would lose it.
-    let payload = format!("*nat\n-F {chain_name}\n-X {chain_name}\nCOMMIT\n");
+fn delete_chain_transaction(chain_name: &str, marker: &str) -> Result<()> {
+    // -X requires an empty, unreferenced chain. If another writer added a
+    // rule after inspection, this entire transaction must retain both rules.
+    let delete_marker = marker_rule(chain_name, marker).replacen("-A ", "-D ", 1);
+    let payload = format!("*nat\n{delete_marker}\n-X {chain_name}\nCOMMIT\n");
     require_matching_backends()?;
     run_with_stdin("iptables-restore", &["--noflush", "--wait", "2"], &payload)?;
     Ok(())
@@ -1534,9 +1543,34 @@ pub fn clear_rules(chain_name: &str, ipset_name: &str) -> Result<()> {
 /// Kernel objects that passed the same ownership checks used for teardown.
 #[derive(Debug)]
 pub(crate) struct RuleRemoval {
+    chain_rules: String,
     acquiring: bool,
     pub primary_present: bool,
     pub temporary_present: bool,
+}
+
+impl RuleRemoval {
+    // A final marker proves that we created the chain, but an administrator
+    // can subsequently add rules to it. Only a complete generated rule shape
+    // (or the marker-only startup/teardown state) authorizes rule removal.
+    pub(crate) fn validate_chain(&self, chain: &str, ipset: &str) -> Result<()> {
+        if self.acquiring || has_only_marker(chain, &ownership_marker(ipset), &self.chain_rules) {
+            return Ok(());
+        }
+        if let [port] = parse_chain_rules(&self.chain_rules)
+            .redirect_ports
+            .as_slice()
+        {
+            for exemption in [None, Some(SelfExemption::Mark(DIRECT_BYPASS_MARK))] {
+                if parse_owned_routing_exclusions(&self.chain_rules, chain, ipset, *port, exemption)
+                    .is_some()
+                {
+                    return Ok(());
+                }
+            }
+        }
+        bail!("Preserving chain '{chain}' and its sets because the chain contains unexpected rules. Inspect the chain, restore the owned rules, then retry cleanup")
+    }
 }
 
 pub(crate) fn inspect_rule_removal(
@@ -1594,6 +1628,7 @@ pub(crate) fn inspect_rule_removal(
         }
     }
     Ok(Some(RuleRemoval {
+        chain_rules: rules,
         acquiring,
         primary_present: primary.is_some(),
         temporary_present: temporary.is_some(),
@@ -1642,20 +1677,37 @@ pub fn clear_recorded_rules(
         return remove_acquired_chain(chain_name, ipset_name, false)
             .context("Failed removing recovered acquisition chain");
     }
-    let mut errors = Vec::new();
-    if let Err(err) = remove_output_jumps(chain_name) {
-        errors.push(format!("{err:#}"));
+    // A jump-removal error can leave traffic directed into this chain.
+    // Still neutralize independently verified routing rules if possible.
+    let jump_result = remove_output_jumps(chain_name);
+    removal.validate_chain(chain_name, ipset_name)?;
+    // Delete only the exact observed routing rules and leave the marker in
+    // place. A concurrent insertion therefore survives even between readback
+    // and COMMIT. Recheck the marker-only state before releasing either set.
+    let marker = ownership_marker(ipset_name);
+    let mut payload = String::from("*nat\n");
+    for line in removal.chain_rules.lines().map(str::trim) {
+        if let Some(spec) = line.strip_prefix("-A ") {
+            if !has_unique_marker(chain_name, &marker, line) {
+                payload.push_str(&format!("-D {spec}\n"));
+            }
+        }
     }
-    // Drop references to target sets while retaining their ownership proof.
-    // A failed set removal must remain safely retryable after process exit.
-    let payload = format!(
-        "*nat\n-F {chain_name}\n{}\nCOMMIT\n",
-        ownership_rule(chain_name, ipset_name)
-    );
+    payload.push_str("COMMIT\n");
     require_matching_backends()?;
-    if let Err(error) = run_with_stdin("iptables-restore", &["--noflush", "--wait", "2"], &payload)
-    {
-        errors.push(format!("Failed detaching owned routing sets: {error:#}"));
+    if payload != "*nat\nCOMMIT\n" {
+        run_with_stdin("iptables-restore", &["--noflush", "--wait", "2"], &payload)
+            .context("Failed detaching owned routing sets")?;
+    }
+    let remaining =
+        read_chain_rules(chain_name)?.context("Owned chain disappeared during teardown")?;
+    anyhow::ensure!(
+        has_only_marker(chain_name, &marker, &remaining),
+        "Preserving routing sets because chain '{chain_name}' changed while detaching its rules"
+    );
+    let mut errors = Vec::new();
+    if let Err(error) = jump_result {
+        errors.push(format!("{error:#}"));
     }
     // A previous attempt may already have released either name. A set that
     // appears under it after inspection belongs to another creator.
@@ -3294,7 +3346,7 @@ wait
     }
 
     #[test]
-    fn clear_rules_removes_jump_flushes_chain_and_destroys_ipset() {
+    fn clear_rules_detaches_jump_and_releases_only_confirmed_resources() {
         install_owned_capture("RUST_PROXY_CHAIN", "rust_proxy_set");
         clear_rules("RUST_PROXY_CHAIN", "rust_proxy_set").unwrap();
 
@@ -3320,7 +3372,10 @@ wait
                 ),
                 ("iptables".into(), v(&["--version"])),
                 ("iptables-restore".into(), v(&["--version"])),
-                ("iptables-restore".into(), v(&["--noflush", "--wait", "2"]),),
+                (
+                    "iptables".into(),
+                    v(&["-t", "nat", "-S", "RUST_PROXY_CHAIN"])
+                ),
                 ("ipset".into(), v(&["destroy", "rust_proxy_set"])),
                 ("ipset".into(), v(&["destroy", "rust_proxy_set_tmp"])),
                 (
@@ -3334,12 +3389,8 @@ wait
         );
         let recorded = calls();
         assert_eq!(
-            recorded[8].2.as_deref(),
-            Some("*nat\n-F RUST_PROXY_CHAIN\n-A RUST_PROXY_CHAIN -m comment --comment rust_proxy:v1:rust_proxy_set -d 127.0.0.0/8 -j RETURN\nCOMMIT\n")
-        );
-        assert_eq!(
             recorded[14].2.as_deref(),
-            Some("*nat\n-F RUST_PROXY_CHAIN\n-X RUST_PROXY_CHAIN\nCOMMIT\n")
+            Some("*nat\n-D RUST_PROXY_CHAIN -m comment --comment rust_proxy:v1:rust_proxy_set -d 127.0.0.0/8 -j RETURN\n-X RUST_PROXY_CHAIN\nCOMMIT\n")
         );
     }
 
@@ -3657,7 +3708,20 @@ wait
                                 anyhow::ensure!(!acquiring || model.fault != Some("pending"), "injected pending-marker failure");
                                 next.get_mut(words[1]).context("missing chain")?.push(line.into());
                             }
-                            "-X" => { next.remove(words[1]).context("missing chain")?; },
+                            "-D" => {
+                                let rules = next.get_mut(words[1]).context("missing chain")?;
+                                let target = line.replacen("-D ", "-A ", 1);
+                                let position = rules.iter().position(|rule| {
+                                    rule == &target || (target.contains("--comment") && target.split_whitespace()
+                                        .skip_while(|token| *token != "--comment").nth(1)
+                                        .is_some_and(|marker| has_unique_marker(words[1], marker, rule)))
+                                }).context("no matching rule")?;
+                                rules.remove(position);
+                            }
+                            "-X" => {
+                                anyhow::ensure!(next.get(words[1]).context("missing chain")?.is_empty(), "chain is not empty");
+                                next.remove(words[1]);
+                            },
                             _ => bail!("unexpected model table transaction: {line}"),
                         }
                     }
@@ -4564,6 +4628,84 @@ wait
                 });
             }
         }
+    }
+
+    #[test]
+    fn cleanup_preserves_foreign_rules_present_before_or_added_during_teardown() -> Result<()> {
+        const FOREIGN: &str = "-A OWNED -d 198.51.100.0/24 -j ACCEPT";
+        const REDIRECT: &str =
+            "-A OWNED -p tcp -m set --match-set owned_targets dst -j REDIRECT --to-ports 9090";
+        fn racing_spawn(program: &str, args: &[&str], payload: Option<&str>) -> Result<String> {
+            if let ("iptables-restore", Some(transaction)) = (program, payload) {
+                FIREWALL_MODEL.with(|slot| {
+                    let mut model = slot.borrow_mut();
+                    if model.fault == Some("race-before-detach")
+                        || (model.fault == Some("race-before-delete")
+                            && transaction.contains("-X OWNED"))
+                    {
+                        model.chains.get_mut("OWNED").unwrap().push(FOREIGN.into());
+                        model.fault = None;
+                    }
+                });
+            }
+            model_spawn(program, args, payload)
+        }
+        for nft in [false, true] {
+            for fault in [
+                "already-present",
+                "race-before-detach",
+                "race-before-delete",
+            ] {
+                let mut fixture = model_fixture();
+                fixture.nft_backend = nft;
+                fixture.fault = Some(fault);
+                let marker = ownership_rule("OWNED", "owned_targets");
+                let mut rules = vec![marker.clone(), REDIRECT.into()];
+                if fault == "already-present" {
+                    rules.push(FOREIGN.into());
+                }
+                fixture.chains.insert("OWNED".into(), rules);
+                fixture
+                    .sets
+                    .insert("owned_targets".into(), set_of(&["192.0.2.1"]));
+                fixture
+                    .sets
+                    .insert("owned_targets_tmp".into(), HashSet::new());
+                FIREWALL_MODEL.with(|slot| *slot.borrow_mut() = fixture);
+                with_test_spawn(racing_spawn, || {
+                    assert!(clear_rules("OWNED", "owned_targets").is_err());
+                    FIREWALL_MODEL.with(|slot| {
+                        let mut live = slot.borrow_mut();
+                        assert!(live
+                            .mutations
+                            .iter()
+                            .any(|call| call == "iptables -t nat -D OUTPUT -j OWNED"));
+                        let rules = &live.chains["OWNED"];
+                        assert!(rules.contains(&FOREIGN.to_owned()));
+                        assert!(rules.contains(&marker));
+                        assert_eq!(
+                            rules.contains(&REDIRECT.to_owned()),
+                            fault == "already-present"
+                        );
+                        assert_eq!(
+                            live.sets.contains_key("owned_targets"),
+                            fault != "race-before-delete"
+                        );
+                        live.chains
+                            .get_mut("OWNED")
+                            .unwrap()
+                            .retain(|rule| rule != FOREIGN);
+                    });
+                    clear_rules("OWNED", "owned_targets")
+                })?;
+                FIREWALL_MODEL.with(|slot| {
+                    let clean = slot.borrow();
+                    assert_eq!(clean.chains, model_fixture().chains);
+                    assert_eq!(clean.sets, model_fixture().sets);
+                });
+            }
+        }
+        Ok(())
     }
 
     #[test]

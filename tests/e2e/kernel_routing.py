@@ -823,7 +823,7 @@ def isolated(binary, namespace_fds):
                                scenario=f"crash-{failure}")
                 qualify_failed_restart(binary, env, config, baseline, failure)
 
-            for drift in ("preempted", "duplicate"):
+            for drift in ("preempted", "duplicate", "changed-chain"):
                 write_config(config, FIRST, refresh_secs=1 if drift == "duplicate" else 3600)
                 qualify_daemon(binary, env, log, FIRST, baseline, None,
                                scenario=f"drift-{drift}", output_drift=drift)
@@ -972,6 +972,27 @@ def qualify_failed_restart(binary, env, config, baseline, failure):
 
 
 def qualify_output_drift(binary, daemon, env, chain, baseline, drift):
+    if drift == "changed-chain":
+        # Stop the owner without cleanup, then make a legitimate independent
+        # change underneath its still-valid marker. Recovery must immediately
+        # detach the dead listener without destroying the added policy.
+        daemon.kill()
+        require(daemon.wait(timeout=5) == -signal.SIGKILL, "crash fixture did not stop the owner")
+        foreign = ["-m", "comment", "--comment", "rp-preserve-during-recovery", "-j", "RETURN"]
+        run("iptables", "-t", "nat", "-A", chain, *foreign)
+        before = run("iptables", "-t", "nat", "-S", chain)
+        rejected_command(binary, env, "cleanup-stale", "foreign rule in the owned chain")
+        require(run("iptables", "-t", "nat", "-S", chain) == before and RECEIPT.exists(),
+                "recovery erased a foreign rule or lost retry evidence")
+        require(f"-A OUTPUT -j {chain}" not in run("iptables", "-t", "nat", "-S", "OUTPUT").splitlines(),
+                "recovery still routes clients into the dead listener")
+        exchange("selected.test", CLIENT, "direct while foreign policy is preserved")
+        run("iptables", "-t", "nat", "-D", chain, *foreign)
+        run(binary, "cleanup-stale", env=env)
+        require(firewall() == baseline and not RECEIPT.exists() and not PID_FILE.exists(),
+                "retry did not release the recovered generation")
+        print("PASS crash recovery detached the dead listener and preserved foreign chain rules")
+        return
     foreign_rule = None
     if drift == "preempted":
         run("iptables", "-t", "nat", "-I", "OUTPUT", "1", "-m", "comment",
