@@ -1242,7 +1242,8 @@ impl StateStore {
 /// This manages dynamic proxy switching for failover/failback.
 #[derive(Debug, Clone)]
 struct RuntimeStateInner {
-    applied: Option<AppliedRoutingSnapshot>,
+    // In-flight connections pin their generation, including its target and source lists.
+    applied: Option<Arc<AppliedRoutingSnapshot>>,
     routing_inventory: Option<Arc<crate::routing::AppliedRouteInventory>>,
     ready: bool,
     observation_sequence: u64,
@@ -1346,7 +1347,7 @@ impl RuntimeState {
         let mut inner = self.inner.write().await;
         let previous = inner.applied.as_ref();
         let first = previous.is_none();
-        inner.applied = Some(AppliedRoutingSnapshot {
+        inner.applied = Some(Arc::new(AppliedRoutingSnapshot {
             config: projected,
             config_generation: previous
                 .map_or(0, |previous| previous.config_generation)
@@ -1371,12 +1372,13 @@ impl RuntimeState {
             ipset_entry_count,
             sources,
             route_inventory_available: routing_inventory.is_some(),
-        });
+        }));
         inner.routing_inventory = routing_inventory.map(Arc::new);
     }
 
     pub async fn record_reload_rejected(&self) {
         if let Some(applied) = &mut self.inner.write().await.applied {
+            let applied = Arc::make_mut(applied);
             applied.last_reload_result = "rejected".into();
             applied.last_reload_at = Some(Utc::now());
         }
@@ -1411,6 +1413,14 @@ impl RuntimeState {
             .applied
             .clone()
             .context("Runtime configuration not initialized")?;
+        reconcile_degradation_deadline(&mut inner, self.emit_degradation_events);
+        inner.observation_sequence = inner.observation_sequence.saturating_add(1);
+        let sequence = inner.observation_sequence;
+        let ready = inner.ready;
+        let runtime = runtime_status_snapshot(&inner);
+        let routing_inventory = inner.routing_inventory.clone();
+        drop(inner);
+
         // The public surface publishes typed health observations, never opaque
         // transport error text that could carry credentials or a health path.
         let mut health = HashMap::new();
@@ -1430,23 +1440,21 @@ impl RuntimeState {
                 routing_latency_ms.insert(proxy.id.clone(), latency);
             }
         }
-        reconcile_degradation_deadline(&mut inner, self.emit_degradation_events);
-        inner.observation_sequence = inner.observation_sequence.saturating_add(1);
         Ok(LiveRuntimeSnapshot {
             schema_version: 1,
             identity,
             config_path,
-            sequence: inner.observation_sequence,
+            sequence,
             captured_at: Utc::now(),
             captured_boot_nanos: boot_time_nanos()?,
-            ready: inner.ready,
+            ready,
             test_mode,
-            applied,
-            runtime: runtime_status_snapshot(&inner),
+            applied: (*applied).clone(),
+            runtime,
             proxy_health: health,
             routing_latency_ms,
             selections,
-            routing_inventory: inner.routing_inventory.clone(),
+            routing_inventory,
             routing_inventory_file: None,
         })
     }
@@ -2607,6 +2615,62 @@ mod tests {
         assert_eq!(observed.status, "stopped");
         assert_eq!(observed.snapshot.unwrap().sequence, stopped.sequence);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_connections_share_large_target_lists_and_pin_their_generation() {
+        let runtime = RuntimeState::new(None);
+        let config = crate::config::AppConfig {
+            targets: (0..8192)
+                .map(|index| crate::config::TargetSpec::Simple(format!("target-{index}.example")))
+                .collect(),
+            ..Default::default()
+        };
+        let sources = config
+            .targets
+            .iter()
+            .map(|target| RoutingSourceSnapshot {
+                source: target.domain().into(),
+                entry_count: 1,
+                last_success_at: None,
+                stale: false,
+            })
+            .collect();
+        runtime
+            .record_applied_config(&config, Vec::new(), sources, 8192, false, None)
+            .await;
+        let first = runtime.routing_snapshot().await;
+        let first_generation = first.inner.read().await;
+        let expected = first_generation.applied.as_ref().unwrap();
+        let targets = &expected.config.targets;
+        let mut pending = Vec::new();
+        for _ in 0..128 {
+            let connection = runtime.routing_snapshot().await;
+            {
+                let inner = connection.inner.read().await;
+                let applied = inner.applied.as_ref().unwrap();
+                assert_eq!(applied.config.targets.as_ptr(), targets.as_ptr());
+                assert_eq!(applied.sources.as_ptr(), expected.sources.as_ptr());
+            }
+            pending.push(connection);
+        }
+
+        runtime.record_reload_rejected().await;
+        assert_eq!(expected.last_reload_result, "never");
+        {
+            let active = runtime.inner.read().await;
+            let applied = active.applied.as_ref().unwrap();
+            assert_eq!(applied.last_reload_result, "rejected");
+        }
+        runtime
+            .record_applied_config(&Default::default(), Vec::new(), Vec::new(), 0, true, None)
+            .await;
+        assert_eq!(runtime.configuration_generation().await.unwrap(), 2);
+        for connection in pending {
+            assert_eq!(connection.configuration_generation().await.unwrap(), 1);
+        }
+        assert_eq!(expected.config.targets.len(), 8192);
+        assert_eq!(expected.sources.len(), 8192);
     }
 
     #[tokio::test]
