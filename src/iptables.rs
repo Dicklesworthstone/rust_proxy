@@ -2132,6 +2132,11 @@ mod tests {
         if matches!(program, "iptables" | "iptables-restore") && args == ["--version"] {
             return Ok(format!("{program} v1.8.11 (legacy)"));
         }
+        if program == "iptables" && args == ["-t", "nat", "-S", "active_chain"] {
+            let marker = ownership_rule("active_chain", "deadline_set");
+            let redirect = "-A active_chain -p tcp -m set --match-set deadline_set dst -j REDIRECT --to-ports 9090";
+            return Ok(format!("{marker}\n{redirect}"));
+        }
         if program == "iptables" && args == ["-t", "nat", "-S", "deadline_chain"] {
             return Ok(ownership_rule("deadline_chain", "deadline_set"));
         }
@@ -2297,8 +2302,8 @@ sleep 60
         let launched = std::fs::read_to_string(&log).unwrap();
         assert_eq!(
             launched,
-            "iptables -t nat -D OUTPUT -j deadline_chain\niptables-restore --noflush --wait 2\n",
-            "the first probe spends part of the budget; later removals must not launch"
+            "iptables -t nat -D OUTPUT -j deadline_chain\nipset destroy deadline_set\n",
+            "only the jump probe and the first set removal may start for a marker-only chain"
         );
 
         let script = "printf 'unexpected-child\\n' >> \"$1\"";
@@ -2323,6 +2328,23 @@ sleep 60
             real_spawn("/bin/sh", &["-c", "printf recovered"], None).unwrap(),
             "recovered",
             "leaving the outer scope must restore unrelated commands' budgets"
+        );
+    }
+
+    #[test]
+    fn active_rule_removal_times_out_before_either_set_is_destroyed() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("active-cleanup");
+        DEADLINE_HELPER_LOG.with(|path| *path.borrow_mut() = Some(log.clone()));
+        let _deadline = OperationDeadline::within(Duration::from_millis(600));
+        let error = with_test_spawn(delayed_cleanup_command, || {
+            clear_rules("active_chain", "deadline_set")
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("shared firewall operation deadline"));
+        assert_eq!(
+            std::fs::read_to_string(log).unwrap(),
+            "iptables -t nat -D OUTPUT -j active_chain\niptables-restore --noflush --wait 2\n"
         );
     }
 
