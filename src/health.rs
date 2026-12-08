@@ -10,7 +10,7 @@ use crate::state::{HealthStatus, RuntimeState, StateStore};
 use anyhow::{Context, Result};
 use futures::{stream, FutureExt, StreamExt};
 use std::collections::HashSet;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -29,17 +29,18 @@ const DEFERRED_HEALTH_RETRY: Duration = Duration::from_secs(1);
 const MAX_HEALTH_BODY_BYTES: u64 = 1024 * 1024;
 const MAX_HEALTH_BODY_LINE_BYTES: u64 = 8192;
 
+const NATIVE_TRUST_RETRY: Duration = Duration::from_secs(5);
+
 type HealthTlsConfig = futures::future::Shared<
     futures::future::BoxFuture<
         'static,
-        std::result::Result<Arc<tokio_rustls::rustls::ClientConfig>, String>,
+        std::result::Result<Arc<tokio_rustls::rustls::ClientConfig>, (Instant, String)>,
     >,
 >;
-static HEALTH_TLS_CONFIG: LazyLock<HealthTlsConfig> = LazyLock::new(|| {
-    // One owned constructor survives canceled/timed-out probes. Later checks
-    // adopt its result instead of spawning more potentially stalled filesystem
-    // readers. Native trust changes (including repair after a load error) take
-    // effect on daemon restart, as with the provider-feed HTTP client.
+static HEALTH_TLS_CONFIG: parking_lot::Mutex<Option<HealthTlsConfig>> =
+    parking_lot::Mutex::new(None);
+
+fn start_native_tls_load() -> HealthTlsConfig {
     let task = tokio::task::spawn_blocking(|| {
         let native = rustls_native_certs::load_native_certs();
         let mut roots = tokio_rustls::rustls::RootCertStore::empty();
@@ -56,7 +57,10 @@ static HEALTH_TLS_CONFIG: LazyLock<HealthTlsConfig> = LazyLock::new(|| {
             );
         }
         if roots.is_empty() {
-            return Err("No usable native TLS certificates available".to_owned());
+            return Err((
+                Instant::now(),
+                "No usable native TLS certificates available".to_owned(),
+            ));
         }
         Ok(Arc::new(
             tokio_rustls::rustls::ClientConfig::builder()
@@ -65,18 +69,42 @@ static HEALTH_TLS_CONFIG: LazyLock<HealthTlsConfig> = LazyLock::new(|| {
         ))
     });
     async move {
-        task.await
-            .map_err(|error| format!("Native TLS trust loader failed: {error}"))?
+        task.await.map_err(|error| {
+            (
+                Instant::now(),
+                format!("Native TLS trust loader failed: {error}"),
+            )
+        })?
     }
     .boxed()
     .shared()
-});
+}
 
-/// Share one asynchronous native-trust initialization across health probes and
-/// diagnostic TLS handshakes. Canceling a waiter does not start another loader;
-/// the caller's deadline still covers waiting for the cached result.
+/// Forwarding, health checks and diagnostics share one native reader. A
+/// canceled waiter leaves it available for the next caller. Cache a verified
+/// configuration for the process lifetime and retry failed loads on demand.
 pub(crate) async fn native_tls_config() -> Result<Arc<tokio_rustls::rustls::ClientConfig>> {
-    HEALTH_TLS_CONFIG.clone().await.map_err(anyhow::Error::msg)
+    loop {
+        let attempt = {
+            let mut cached = HEALTH_TLS_CONFIG.lock();
+            if matches!(
+                cached.as_ref().and_then(HealthTlsConfig::peek),
+                Some(Err((failed, _))) if failed.elapsed() >= NATIVE_TRUST_RETRY
+            ) {
+                *cached = None;
+            }
+            cached.get_or_insert_with(start_native_tls_load).clone()
+        };
+        match attempt.await {
+            Ok(config) => return Ok(config),
+            Err((failed, reason)) if failed.elapsed() < NATIVE_TRUST_RETRY => {
+                return Err(anyhow::Error::msg(reason));
+            }
+            // An abandoned reader can finish during a period without requests.
+            // Its next observer polls the expired failure, then adopts the retry.
+            Err(_) => continue,
+        }
+    }
 }
 
 /// Classify the underlying observation before formatting its diagnostic.
@@ -3713,6 +3741,8 @@ mod tests {
         Ok(())
     }
 
+    const LOCALHOST_CERTIFICATE: &str = "MIIBUDCCAQKgAwIBAgIULmnM1+XLhtNukcbaA14gGFGiG5EwBQYDK2VwMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAeFw0yNjEwMTMyMzEzMDRaFw0zNjEwMTAyMzEzMDRaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAqMAUGAytlcAMhALYa962bMj17JGFmOxgZH9kXD0ttqdAMMiVNIc6wo7TIo2YwZDAdBgNVHQ4EFgQUH2t/rhROpYaECVM8h2lBBM0uZocwHwYDVR0jBBgwFoAUH2t/rhROpYaECVM8h2lBBM0uZocwFAYDVR0RBA0wC4IJbG9jYWxob3N0MAwGA1UdEwEB/wQCMAAwBQYDK2VwA0EAauAETyQzW6rUFYIv7C9jIZzLq4F9DBsE7tjU2tNt/PLOhOs89yRvf4XuvEsoFng+j4M9kxz3DAzoFmoosk5aBQ==";
+
     fn tls_health_fixture() -> Result<(
         Arc<tokio_rustls::rustls::ServerConfig>,
         tokio_rustls::rustls::RootCertStore,
@@ -3723,7 +3753,9 @@ mod tests {
         };
         // Public test-only key/certificate for localhost, valid through 2036-10-10.
         // This root is passed only to the fixture helper, never installed in production trust.
-        let cert = CertificateDer::from(base64::engine::general_purpose::STANDARD.decode("MIIBUDCCAQKgAwIBAgIULmnM1+XLhtNukcbaA14gGFGiG5EwBQYDK2VwMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAeFw0yNjEwMTMyMzEzMDRaFw0zNjEwMTAyMzEzMDRaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAqMAUGAytlcAMhALYa962bMj17JGFmOxgZH9kXD0ttqdAMMiVNIc6wo7TIo2YwZDAdBgNVHQ4EFgQUH2t/rhROpYaECVM8h2lBBM0uZocwHwYDVR0jBBgwFoAUH2t/rhROpYaECVM8h2lBBM0uZocwFAYDVR0RBA0wC4IJbG9jYWxob3N0MAwGA1UdEwEB/wQCMAAwBQYDK2VwA0EAauAETyQzW6rUFYIv7C9jIZzLq4F9DBsE7tjU2tNt/PLOhOs89yRvf4XuvEsoFng+j4M9kxz3DAzoFmoosk5aBQ==")?);
+        let cert = CertificateDer::from(
+            base64::engine::general_purpose::STANDARD.decode(LOCALHOST_CERTIFICATE)?,
+        );
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             base64::engine::general_purpose::STANDARD
                 .decode("MC4CAQAwBQYDK2VwBCIEIFiwy4LYMtUWxMvfd8cYBG+nlCvuEXsIyOq3MJSZGwLa")?,
@@ -3736,6 +3768,127 @@ mod tests {
         let mut roots = RootCertStore::empty();
         roots.add(cert)?;
         Ok((config, roots))
+    }
+
+    /// Isolate the native loader's process-wide cache and environment.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_trust_recovers_after_canceled_loads_without_restart() -> Result<()> {
+        use std::fs;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        const CHILD: &str = "RUST_PROXY_TEST_NATIVE_TRUST_REPAIR";
+        let Some(bundle) = std::env::var_os(CHILD) else {
+            let directory = tempfile::tempdir()?;
+            let bundle = directory.path().join("roots.pem");
+            let empty = directory.path().join("empty");
+            fs::create_dir(&empty)?;
+            let path = std::ffi::CString::new(bundle.as_os_str().as_encoded_bytes())?;
+            // SAFETY: mkfifo only reads this live, NUL-terminated pathname.
+            if unsafe { libc::mkfifo(path.as_ptr(), 0o600) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+
+            let status = timeout(
+                Duration::from_secs(30),
+                tokio::process::Command::new(std::env::current_exe()?)
+                    .args([
+                        "--exact",
+                        "health::tests::native_trust_recovers_after_canceled_loads_without_restart",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, &bundle)
+                    .env("SSL_CERT_FILE", &bundle)
+                    .env("SSL_CERT_DIR", empty)
+                    .kill_on_drop(true)
+                    .status(),
+            )
+            .await??;
+            anyhow::ensure!(
+                status.success(),
+                "isolated native trust test failed: {status}"
+            );
+            return Ok(());
+        };
+
+        let bundle = std::path::PathBuf::from(bundle);
+        let first = tokio::spawn(native_tls_config());
+        let mut writer = timeout(Duration::from_secs(4), async {
+            loop {
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&bundle)
+                {
+                    Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    result => return result,
+                }
+            }
+        })
+        .await??;
+        let attempt = HEALTH_TLS_CONFIG.lock().as_ref().unwrap().clone();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        let waiters = futures::future::join_all((0..16).map(|_| native_tls_config()));
+        tokio::pin!(waiters);
+        assert!(futures::poll!(&mut waiters).is_pending());
+        assert!(attempt.ptr_eq(HEALTH_TLS_CONFIG.lock().as_ref().unwrap()));
+
+        writer.write_all(b"-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n")?;
+        drop(writer);
+        for result in waiters.await {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("No usable native TLS certificates"));
+        }
+
+        let replacement = bundle.with_extension("new");
+        fs::write(
+            &replacement,
+            format!(
+                "-----BEGIN CERTIFICATE-----\n{LOCALHOST_CERTIFICATE}\n-----END CERTIFICATE-----\n"
+            ),
+        )?;
+        fs::rename(replacement, &bundle)?;
+        assert!(
+            native_tls_config().await.is_err(),
+            "repaired bundle was reread during cooldown"
+        );
+        tokio::time::sleep(NATIVE_TRUST_RETRY).await;
+
+        let (server_config, _) = tls_health_fixture()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let mut upstream = health_address_upstream(address.port());
+        upstream.host = "localhost".into();
+        upstream.tls = true;
+        let server = async {
+            let (socket, _) = listener.accept().await?;
+            let mut tls = tokio_rustls::TlsAcceptor::from(server_config)
+                .accept(socket)
+                .await?;
+            prepare_tls_health_socket(&mut tls).await
+        };
+        let client = async {
+            let socket = TcpStream::connect(address).await?;
+            let (_, early) = connect_proxy_on_socket(socket, &upstream, "localhost", 443).await?;
+            assert!(early.is_empty());
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(4), async {
+            tokio::try_join!(client, server)
+        })
+        .await??;
+
+        let trusted = native_tls_config().await?;
+        fs::write(&bundle, "")?;
+        tokio::time::sleep(NATIVE_TRUST_RETRY).await;
+        assert!(Arc::ptr_eq(&trusted, &native_tls_config().await?));
+        Ok(())
     }
 
     async fn prepare_tls_health_socket<S: AsyncRead + tokio::io::AsyncWrite + Unpin>(

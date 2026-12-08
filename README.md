@@ -1170,9 +1170,12 @@ against native system trust before sending CONNECT or proxy credentials. The
 same verified transport is used by forwarding, health checks, `ping`, and
 `trace`. TLS negotiation and waiting for native trust stay within the existing
 connection or probe deadline. A failed TLS handshake never falls back to
-plaintext. Native trust is cached for the process lifetime; restart the daemon
-after changing its trust store. This encrypts the connection to the proxy;
-applications retain their own end-to-end TLS inside the CONNECT tunnel.
+plaintext. If native trust cannot be loaded, TLS requests fail and the next
+request after five seconds retries the load. Repairing an empty or unreadable
+trust store can therefore restore HTTPS forwarding without a restart. Once a
+load succeeds, restart the daemon to adopt later certificate changes. The
+connection to the proxy is encrypted, and applications retain their own
+end-to-end TLS inside the CONNECT tunnel.
 
 Each TCP connection attempt has a five-second deadline. Timeouts and socket
 errors follow the configured retry/backoff policy, within the same ten-second
@@ -1248,9 +1251,8 @@ a known failure remains excluded while its retry is pending. Failback requires
 a fresh success from the preferred proxy and the configured recovery delay;
 any failed probe restarts that delay, even below the exclusion threshold.
 Reload and shutdown cancel outstanding probes, and observations from
-an obsolete configuration cannot overwrite current health. Native TLS trust is
-loaded once per daemon process; restart after changing or repairing the system
-certificate store.
+an obsolete configuration cannot overwrite current health. Health probes and
+forwarding share the same native TLS trust loader and its retry interval.
 
 ### How do I reset all rules?
 
