@@ -920,6 +920,8 @@ def qualify_interrupted_service_startup(binary, env, config, baseline):
                     wait_for(process, "blocked post-routing service publication", publishing)
                     require(f"-A OUTPUT -j {FIRST[0]}" in firewall()[0].splitlines(),
                             "service cancellation control never installed live routing")
+                    exchange("selected.test", UPSTREAM,
+                             "committed routes serve while the first heartbeat is blocked")
                     receipt = RECEIPT.read_bytes()
                     pid = PID_FILE.read_bytes()
                     require(int(pid) == process.pid, "unexpected startup PID evidence")

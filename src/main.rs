@@ -6020,44 +6020,15 @@ async fn run_daemon() -> Result<()> {
     // rejected reload does not suppress observations of the applied generation.
     let identity_reader = DaemonConfigReader::new();
     runtime_state.set_ready(true).await;
-    if readiness_socket.is_some() {
-        // The listener and optional metrics endpoint are bound, routing is
-        // committed, and status must describe this PID when systemctl returns.
-        // Keep failure before worker spawn so DaemonResources rolls back.
-        let publication = publish_live_runtime(
-            &runtime_state,
-            &state,
-            &load_balancer,
-            &identity,
-            &watch_config_path,
-            test_mode,
-            &identity_reader,
-        );
-        // Never report READY while the required observation is unpublished,
-        // and never let its native writer postpone stop signals or rollback.
-        let stopped = tokio::select! {
-            biased;
-            _ = sigint.recv() => true,
-            _ = sigterm.recv() => true,
-            result = tokio::time::timeout(Duration::from_secs(10), publication) => {
-                result
-                    .context("Initial service status exceeded its ten-second startup budget")?
-                    .context("Could not publish initial service status")?;
-                false
-            }
-        };
-        if stopped {
-            // Routing is already committed. Report a failed rollback to the
-            // caller and keep the receipt for the next recovery attempt.
-            return resources
-                .cleanup()
-                .context("Interrupted service startup could not finish cleanup");
-        }
-    }
+    // Admission can serve the committed generation immediately. Hold reloads
+    // and ordinary heartbeats until its required startup snapshot is durable.
+    let managed = readiness_socket.is_some();
+    let (startup_published, mut observe_after_startup) = tokio::sync::watch::channel(!managed);
+    let mut route_after_startup = observe_after_startup.clone();
     let observation_config_path = watch_config_path.clone();
     let flush_task = state.clone().start_flush_loop(Duration::from_secs(5));
     let (reload_requests, reload_rx) = tokio::sync::mpsc::channel(1);
-    let mut routing_task = tokio::spawn(routing_owner_loop(
+    let routing_owner = routing_owner_loop(
         config_tx.clone(),
         reload_rx,
         watch_config_path.clone(),
@@ -6071,7 +6042,11 @@ async fn run_daemon() -> Result<()> {
             test_mode,
             config_reader,
         },
-    ));
+    );
+    let mut routing_task = tokio::spawn(async move {
+        route_after_startup.wait_for(|published| *published).await?;
+        routing_owner.await
+    });
 
     let ping_task = if test_mode && std::env::var("RUST_PROXY_TEST_PING").as_deref() != Ok("1") {
         tracing::info!("test mode: skipping proxy ping task");
@@ -6156,6 +6131,16 @@ async fn run_daemon() -> Result<()> {
     let observed_path = observation_config_path.clone();
     let observed_identity_reader = identity_reader.clone();
     let observation_task = tokio::spawn(async move {
+        if observe_after_startup
+            .wait_for(|published| *published)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if managed {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
         loop {
             if let Err(error) = publish_live_runtime(
                 &observed_runtime,
@@ -6174,12 +6159,25 @@ async fn run_daemon() -> Result<()> {
         }
     });
 
-    // Start serving committed routes while the manager drains its datagram
-    // queue. Keep one deadline across signals and reloads. A permanent send
-    // failure takes the same supervised teardown path as a failed listener.
-    let mut notification_pending = readiness_socket.is_some();
-    let notify_manager = async move {
+    // Serve while publishing the first heartbeat and while the manager's
+    // datagram queue is full. Supervision cancels either wait on stop/failure.
+    let mut notification_pending = managed;
+    let mut notify_manager = Box::pin(async {
         if let Some(socket) = readiness_socket {
+            let publication = publish_live_runtime(
+                &runtime_state,
+                &state,
+                &load_balancer,
+                &identity,
+                &observation_config_path,
+                test_mode,
+                &identity_reader,
+            );
+            tokio::time::timeout(Duration::from_secs(10), publication)
+                .await
+                .context("Initial service status exceeded its ten-second startup budget")?
+                .context("Could not publish initial service status")?;
+            startup_published.send_replace(true);
             let socket = tokio::net::UnixDatagram::from_std(socket)?;
             tokio::time::timeout(Duration::from_secs(10), socket.send(b"READY=1"))
                 .await
@@ -6187,8 +6185,7 @@ async fn run_daemon() -> Result<()> {
                 .context("Failed to notify systemd of daemon readiness")?;
         }
         Ok::<(), anyhow::Error>(())
-    };
-    tokio::pin!(notify_manager);
+    });
     let mut proxy_finished = false;
     let mut health_finished = false;
     let mut metrics_finished = false;
@@ -6257,6 +6254,8 @@ async fn run_daemon() -> Result<()> {
             }
         }
     };
+    // Release any in-progress snapshot and generation guards before teardown.
+    drop(notify_manager);
     let _ = proxy_shutdown_tx.send(true);
     observation_task.abort();
     let _ = observation_task.await;
@@ -6304,7 +6303,13 @@ async fn run_daemon() -> Result<()> {
     };
     flush_task.abort();
     let _ = flush_task.await;
-    let cleanup_result = resources.cleanup();
+    let cleanup_result = if notification_pending && outcome.is_ok() {
+        resources
+            .cleanup()
+            .context("Interrupted service startup could not finish cleanup")
+    } else {
+        resources.cleanup()
+    };
     if !test_mode && cleanup_result.is_ok() {
         tracing::info!("Owned firewall and pidfile cleanup completed");
     } else if test_mode {
@@ -6313,7 +6318,15 @@ async fn run_daemon() -> Result<()> {
     // A cancelled flush caller leaves its owned persistence worker intact.
     // Bound shutdown even if that worker is stuck in native filesystem I/O;
     // main exits after the final publication without waiting for detached I/O.
-    let flush_result = match tokio::time::timeout(Duration::from_secs(3), state.flush()).await {
+    let final_flush = async {
+        // An interrupted, unpublished startup previously needed only rollback.
+        // A tunnel accepted during that interval also owns durable byte counts.
+        if *startup_published.borrow() || state.has_established_tunnel() {
+            state.flush().await?;
+        }
+        Ok(())
+    };
+    let flush_result = match tokio::time::timeout(Duration::from_secs(3), final_flush).await {
         Ok(result) => result,
         Err(error) => {
             let error = anyhow::Error::new(error)

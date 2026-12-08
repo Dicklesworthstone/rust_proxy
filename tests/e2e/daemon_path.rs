@@ -993,6 +993,7 @@ async fn startup_persistence_waits_are_interruptible_and_bounded() -> Result<()>
         ("config.toml", None),
         ("state.json", Some("-TERM")),
         ("runtime.json", Some("-INT")),
+        ("runtime.json", Some("-TERM")),
         ("runtime.json", None),
     ] {
         let listen_port = free_listen_port();
@@ -1002,8 +1003,19 @@ async fn startup_persistence_waits_are_interruptible_and_bounded() -> Result<()>
         if filename != "state.json" {
             std::fs::write(state_dir.join("state.json"), b"{\"proxies\":{}}\n")?;
         }
+        // SIGINT also covers rollback before any traffic with the ordinary
+        // shared state/heartbeat directory locked by the stuck publisher.
+        let exercise_early_tunnel = filename == "runtime.json" && signal != Some("-INT");
         let stalled_path = if filename == "config.toml" {
             home._temp.path().join(".config/rust_proxy/config.toml")
+        } else if exercise_early_tunnel {
+            // Stall only the heartbeat directory. The final state flush must
+            // still persist traffic accepted before manager notification.
+            let observations = home._temp.path().join("observations");
+            std::fs::create_dir(&observations)?;
+            let heartbeat = observations.join(filename);
+            std::os::unix::fs::symlink(&heartbeat, state_dir.join(filename))?;
+            heartbeat
         } else {
             state_dir.join(filename)
         };
@@ -1032,6 +1044,15 @@ async fn startup_persistence_waits_are_interruptible_and_bounded() -> Result<()>
                 .wait_until_entered(&mut child, Duration::from_secs(5))
                 .await?;
 
+            if exercise_early_tunnel {
+                let mut client = TcpStream::connect(("127.0.0.1", listen_port)).await?;
+                client.write_all(PAYLOAD).await?;
+                let mut echoed = vec![0; PAYLOAD.len()];
+                tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut echoed))
+                    .await
+                    .context("committed tunnel stalled behind initial status publication")??;
+                anyhow::ensure!(echoed == PAYLOAD, "initial tunnel corrupted the payload");
+            }
             if let Some(signal) = signal {
                 shutdown_with_signal(&mut child, signal)?;
             } else {
@@ -1060,6 +1081,16 @@ async fn startup_persistence_waits_are_interruptible_and_bounded() -> Result<()>
                 );
             }
 
+            if exercise_early_tunnel {
+                let history: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(state_dir.join("state.json"))?)?;
+                let stats = &history["proxies"]["mock"];
+                anyhow::ensure!(
+                    stats["bytes_sent"].as_u64() == Some(PAYLOAD.len() as u64)
+                        && stats["bytes_received"].as_u64() == Some(PAYLOAD.len() as u64),
+                    "startup rollback lost established tunnel traffic: {stats}"
+                );
+            }
             let mut message = [0; 128];
             anyhow::ensure!(
                 receiver.recv(&mut message).unwrap_err().kind() == std::io::ErrorKind::WouldBlock,

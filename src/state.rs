@@ -997,6 +997,10 @@ impl StateStore {
         stats.last_active = Some(at);
     }
 
+    pub(crate) fn has_established_tunnel(&self) -> bool {
+        !self.traffic.lock().is_empty()
+    }
+
     /// Cache once per tunnel: each write takes only its proxy's short lock.
     pub(crate) fn traffic_recorder(&self, proxy_id: &str) -> TrafficRecorder {
         self.traffic
