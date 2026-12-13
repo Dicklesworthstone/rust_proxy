@@ -379,7 +379,7 @@ metrics_enabled = false
 
 
 def acquisition_wrapper():
-    """Forward a real acquisition, injecting only at its command boundary."""
+    """Forward real firewall writes, injecting only at their command boundary."""
     fixture = Path(os.environ["RP_KERNEL_ACQUISITION_FIXTURE"])
     settings = json.loads((fixture / "settings.json").read_text())
     program = Path(sys.argv[0]).name
@@ -407,7 +407,32 @@ def acquisition_wrapper():
             acquiring = False
     else:
         acquiring = marker.encode() in payload and f"-N {chain}\n".encode() in payload
-    if not acquiring:
+    phase = settings["mode"]
+    final_marker = f"rust_proxy:v1:{settings['ipset']}".encode()
+    publication = (program == "iptables-restore" and final_marker in payload
+                   and ((phase == "promotion" and b"REDIRECT" not in payload)
+                        or (phase in ("startup", "reload") and b"REDIRECT" in payload)))
+    if publication and (fixture / "armed").exists() and not (fixture / "event.json").exists():
+        parent = os.getppid()
+        require(json.loads(RECEIPT.read_text())["identity"]["pid"] == parent,
+                "publication wrapper is not a child of the recorded daemon")
+        # Insert after the daemon's final inspection, immediately before the real
+        # transaction. Neither --noflush nor a successful restore exit proves
+        # that a declared/flushed chain preserved this independent policy.
+        foreign = ["-m", "comment", "--comment", "rp-publication-foreign", "-j", "RETURN"]
+        run(settings["executables"]["iptables"], "-t", "nat", "-A", chain, *foreign)
+        rules = run(settings["executables"]["iptables"], "-t", "nat", "-S", chain)
+        foreign_rule = next(line for line in rules.splitlines()
+                            if "rp-publication-foreign" in line)
+        event = {"parent_pid": parent, "phase": phase, "foreign_rule": foreign_rule,
+                 "sets": run("ipset", "save")}
+        result = subprocess.run([executable, *args], input=payload, timeout=8)
+        event["returncode"] = result.returncode
+        pending_event = fixture / "event.pending.json"
+        pending_event.write_text(json.dumps(event))
+        pending_event.rename(fixture / "event.json")
+        return result.returncode
+    if not acquiring or phase not in ("race", "crash"):
         return subprocess.run([executable, *args], input=payload, timeout=8).returncode
 
     parent = os.getppid()
@@ -513,6 +538,81 @@ def qualify_foreign_acquisition(binary, env, config, baseline, mode):
     require(firewall() == baseline and not RECEIPT.exists() and not PID_FILE.exists(),
             f"{mode} fixture did not return to the original foreign baseline")
     print(f"PASS {mode} foreign chain preserved through acquisition and cleanup refusal", flush=True)
+
+
+def qualify_publication_race(binary, env, config, baseline, phase, scenario_prefix=""):
+    scenario = f"{scenario_prefix}publication-{phase}"
+    chain, ipset, _ = FIRST
+    write_config(config, FIRST)
+    run(binary, "targets", "add", "selected.test", env=env)
+    command_env, fixture = acquisition_environment(env, scenario, phase, FIRST)
+    if phase != "reload":
+        (fixture / "armed").touch()
+    with (WORK / f"{scenario}.log").open("w+") as daemon_log:
+        with subprocess.Popen([binary, "daemon"], env=command_env, stdout=daemon_log,
+                              stderr=subprocess.STDOUT) as daemon:
+            try:
+                if phase == "reload":
+                    def ready():
+                        status = json.loads(run(binary, "status", "--json", env=env))
+                        return (status["daemon_running"] and status["rules_active"]
+                                and status["daemon"]["snapshot"]["identity"]["pid"] == daemon.pid)
+                    wait_for(daemon, "routing before concurrent publication", ready)
+                    exchange("selected.test", UPSTREAM, "target forwarding before publication race")
+                    (fixture / "armed").touch()
+                    # A different literal upstream changes the exclusion list.
+                    # Keep the preferred working endpoint and all target sources.
+                    run(binary, "proxy", "add", "race-backup", f"http://{CONTROL}:{PROXY_PORT}",
+                        env=env)
+                    daemon.send_signal(signal.SIGHUP)
+                exit_status = daemon.wait(timeout=15)
+                daemon_log.seek(0)
+                output = daemon_log.read()
+                require((fixture / "event.json").exists(),
+                        f"{phase} failed before the publication race: {output}")
+                event = json.loads((fixture / "event.json").read_text())
+                require(event["parent_pid"] == daemon.pid and event["returncode"] == 0,
+                        f"{phase} did not execute the real successful transaction: {event}")
+                require(exit_status > 0,
+                        f"{phase} accepted concurrent foreign policy instead of failing: {output}")
+                rules = run("iptables", "-t", "nat", "-S", chain)
+                require(rules.splitlines().count(event["foreign_rule"]) == 1,
+                        f"{phase} publication or rollback erased the independent policy: {rules}")
+                require(run("ipset", "save") == event["sets"],
+                        f"{phase} publication failure destroyed confirmed routing sets")
+                receipt_bytes = RECEIPT.read_bytes()
+                receipt = json.loads(receipt_bytes)
+                require(receipt["identity"]["pid"] == daemon.pid
+                        and receipt["acquisition"] == "both_sets" and PID_FILE.exists(),
+                        f"{phase} failure discarded the ownership needed for recovery")
+                if phase == "reload":
+                    snapshot = json.loads((Path(env["RUST_PROXY_STATE_DIR"]) / "runtime.json").read_text())
+                    require(snapshot["identity"]["pid"] == daemon.pid
+                            and all(proxy["id"] != "race-backup"
+                                    for proxy in snapshot["applied"]["config"]["proxies"]),
+                            "rejected kernel generation became the published configuration")
+                rejected_command(binary, env, "cleanup-stale", f"{phase} concurrent-policy recovery")
+                require(run("iptables", "-t", "nat", "-S", chain) == rules
+                        and run("ipset", "save") == event["sets"]
+                        and RECEIPT.read_bytes() == receipt_bytes,
+                        f"{phase} recovery changed foreign policy, sets, or retry evidence")
+                require(f"-A OUTPUT -j {chain}" not in
+                        run("iptables", "-t", "nat", "-S", "OUTPUT").splitlines(),
+                        f"{phase} recovery still directs clients into the dead daemon")
+                # Only this fixture owns the injected rule. After the preservation
+                # checks, remove exactly that rule and let normal recovery finish.
+                run("iptables", "-t", "nat", "-D", chain, "-m", "comment", "--comment",
+                    "rp-publication-foreign", "-j", "RETURN")
+                run(binary, "cleanup-stale", env=env)
+                require(firewall() == baseline and not RECEIPT.exists() and not PID_FILE.exists(),
+                        f"{phase} retry did not restore the foreign baseline")
+                exchange("selected.test", CLIENT, f"direct after rejected {phase} publication")
+                print(f"PASS {scenario}: concurrent policy preserved, generation rejected, "
+                      "receipt retained, and owned recovery completed", flush=True)
+            finally:
+                if daemon.poll() is None:
+                    daemon.kill()
+                    daemon.wait(timeout=3)
 
 
 def qualify_acquisition_crash(binary, env, config, log, baseline, changed, scenario_prefix=""):
@@ -659,8 +759,12 @@ def qualify_legacy_acquisition(binary, env, config, log):
         # both NAT tables are confined to this disposable namespace.
         os.environ["PATH"] = legacy_path
         legacy_env = dict(env, PATH=legacy_path)
-        qualify_acquisition_crash(binary, legacy_env, config, log, firewall(), False,
+        legacy_baseline = firewall()
+        qualify_acquisition_crash(binary, legacy_env, config, log, legacy_baseline, False,
                                   scenario_prefix="legacy-")
+        for phase in ("promotion", "startup", "reload"):
+            qualify_publication_race(binary, legacy_env, config, legacy_baseline, phase,
+                                     scenario_prefix="legacy-")
     finally:
         if previous_path is None:
             os.environ.pop("PATH", None)
@@ -834,6 +938,8 @@ def isolated(binary, namespace_fds):
                         f"restart after {drift} changed foreign firewall state")
                 print(f"PASS controlled restart restored target traffic after {drift} OUTPUT drift",
                       flush=True)
+            for phase in ("promotion", "startup", "reload"):
+                qualify_publication_race(binary, env, config, baseline, phase)
             for mode in ("empty", "nonempty", "race"):
                 qualify_foreign_acquisition(binary, env, config, baseline, mode)
             for changed in (False, True):

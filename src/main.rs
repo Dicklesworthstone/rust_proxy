@@ -8222,12 +8222,11 @@ mod tests {
                     )
                 })
                 .unwrap_err();
-                // Rolling back a changed NAT generation restores its REDIRECT.
-                // It never silently reattaches a detached OUTPUT chain.
-                let recovered = changed_exclusions && fault == RoutingDrift::Redirect;
-                assert_eq!(
+                // A removed REDIRECT leaves an unrecognized partial generation.
+                // Rollback must preserve that chain, and neither rollback nor
+                // unchanged exclusions may reattach a detached OUTPUT jump.
+                assert!(
                     error.is::<RoutingCommitFatal>(),
-                    !recovered,
                     "{fault:?}, changed_exclusions={changed_exclusions}: {error:#}"
                 );
                 assert_eq!(
@@ -8236,13 +8235,30 @@ mod tests {
                 );
                 ROUTING_BACKEND.with(|backend| {
                     let backend = backend.borrow();
-                    assert_eq!(backend.chains.len(), if changed_exclusions { 2 } else { 0 });
+                    let expected_commits = match (changed_exclusions, fault) {
+                        (false, _) => 0,
+                        (true, RoutingDrift::Output) => 2,
+                        (true, _) => 1,
+                    };
+                    assert_eq!(backend.chains.len(), expected_commits);
                     assert_eq!(backend.set_restores, 1);
                     assert_eq!(backend.members, targets.entries());
-                    if recovered {
+                    if fault == RoutingDrift::Redirect {
+                        assert!(!backend.chain_rules.contains("-j REDIRECT"));
+                        assert_eq!(
+                            backend.chain_rules.contains("192.0.2.2"),
+                            changed_exclusions
+                        );
+                        assert_eq!(
+                            backend.chain_rules.contains("192.0.2.1"),
+                            !changed_exclusions
+                        );
+                        assert!(!backend.missing_output);
+                    } else {
                         assert!(backend.chain_rules.contains("-j REDIRECT"));
                         assert!(backend.chain_rules.contains("192.0.2.1"));
-                        assert!(!backend.missing_output);
+                        assert!(!backend.chain_rules.contains("192.0.2.2"));
+                        assert!(backend.missing_output);
                     }
                 });
             }
@@ -8490,9 +8506,14 @@ mod tests {
             let backend = backend.borrow();
             assert_eq!(backend.chains.len(), 1);
             let chain = &backend.chains[0];
-            assert!(chain.starts_with("*nat\n:OWNER_CHAIN - [0:0]\n-F OWNER_CHAIN\n"));
-            assert!(chain.contains("-d 192.0.2.2 -j RETURN"));
-            assert!(!chain.contains("192.0.2.1"));
+            assert!(chain.starts_with("*nat\n-D OWNER_CHAIN "));
+            assert!(!chain.contains(":OWNER_CHAIN "));
+            assert!(!chain.contains("-F OWNER_CHAIN"));
+            assert!(chain.contains("-D OWNER_CHAIN -d 192.0.2.1/32 -p tcp -j RETURN"));
+            assert!(chain.contains("-A OWNER_CHAIN -p tcp -d 192.0.2.2 -j RETURN"));
+            assert!(!chain
+                .lines()
+                .any(|line| line.starts_with("-A ") && line.contains("192.0.2.1")));
             assert!(!chain.contains("OUTPUT"));
             assert!(chain.ends_with("\nCOMMIT\n"));
             assert_eq!(backend.members, targets.entries());

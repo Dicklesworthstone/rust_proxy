@@ -1236,14 +1236,29 @@ pub fn prepare_owned_routing(
             )),
         };
     }
+    // Delete only the confirmed pending marker. Flushing the chain could erase
+    // an independent writer's rule inserted after the ownership check. The
+    // exact deletion also makes losing the pending marker reject the atomic
+    // transaction instead of adopting a chain whose ownership changed.
+    let delete_pending =
+        marker_rule(chain_name, &acquisition_marker(ipset_name)).replacen("-A ", "-D ", 1);
     let payload = format!(
-        "*nat\n-F {chain_name}\n{}\nCOMMIT\n",
+        "*nat\n{delete_pending}\n{}\nCOMMIT\n",
         ownership_rule(chain_name, ipset_name)
     );
     require_matching_backends()?;
     require_acquisition_chain(chain_name, ipset_name, false)?;
-    if let Err(error) = run_with_stdin("iptables-restore", &["--noflush", "--wait", "2"], &payload)
-    {
+    let publication = run_with_stdin("iptables-restore", &["--noflush", "--wait", "2"], &payload)
+        .and_then(|_| {
+            let rules = read_chain_rules(chain_name)?
+                .with_context(|| format!("Acquired routing chain '{chain_name}' is missing"))?;
+            anyhow::ensure!(
+                has_only_marker(chain_name, &ownership_marker(ipset_name), &rules),
+                "Published routing chain '{chain_name}' does not contain only its expected ownership marker; preserving recovery evidence"
+            );
+            Ok(())
+        });
+    if let Err(error) = publication {
         // Both sets were successfully acquired by this call. An ambiguous
         // final-marker outcome may leave either our pending or final marker;
         // rollback recognizes both without adopting any preexisting set.
@@ -1458,7 +1473,9 @@ pub fn apply_rules(
 ) -> Result<()> {
     validate_chain_name(chain_name)?;
     validate_ipset_name(ipset_name)?;
-    require_owned_chain(chain_name, ipset_name)?;
+    let previous = read_chain_rules(chain_name)?
+        .with_context(|| format!("Owned routing chain '{chain_name}' is missing"))?;
+    validate_owned_chain_rules(chain_name, ipset_name, &previous)?;
     // Only remove the unconditional jumps this daemon installs. Qualified
     // jumps to the same chain may belong to another OUTPUT policy.
     let output = run("iptables", &["-t", "nat", "-S", "OUTPUT"])
@@ -1476,6 +1493,7 @@ pub fn apply_rules(
         listen_port,
         self_exempt,
         exclude_dests,
+        &previous,
         Some(old_jumps),
     )
 }
@@ -1492,13 +1510,16 @@ pub fn replace_owned_chain(
 ) -> Result<()> {
     validate_chain_name(chain_name)?;
     validate_ipset_name(ipset_name)?;
-    require_owned_chain(chain_name, ipset_name)?;
+    let previous = read_chain_rules(chain_name)?
+        .with_context(|| format!("Owned routing chain '{chain_name}' is missing"))?;
+    validate_owned_chain_rules(chain_name, ipset_name, &previous)?;
     restore_chain(
         chain_name,
         ipset_name,
         listen_port,
         self_exempt,
         exclude_dests,
+        &previous,
         None,
     )
 }
@@ -1512,6 +1533,7 @@ fn restore_chain(
     listen_port: u16,
     self_exempt: Option<SelfExemption>,
     exclude_dests: &HashSet<String>,
+    previous: &str,
     replace_output_jumps: Option<usize>,
 ) -> Result<()> {
     let mut excluded = exclude_dests
@@ -1522,10 +1544,19 @@ fn restore_chain(
         })
         .collect::<Result<Vec<_>>>()?;
     excluded.sort();
-    let mut payload = format!(
-        "*nat\n:{chain_name} - [0:0]\n-F {chain_name}\n{}\n",
-        ownership_rule(chain_name, ipset_name)
-    );
+    // Both a chain declaration and -F flush existing rules under --noflush.
+    // Replace the exact validated snapshot instead, including its ownership
+    // marker as an atomic precondition. A concurrent addition survives; a
+    // removed/changed observed rule rejects the whole transaction. The caller
+    // verifies the complete resulting generation before publishing readiness.
+    let mut payload = String::from("*nat\n");
+    for line in previous.lines().map(str::trim) {
+        if let Some(spec) = line.strip_prefix("-A ") {
+            payload.push_str(&format!("-D {spec}\n"));
+        }
+    }
+    payload.push_str(&ownership_rule(chain_name, ipset_name));
+    payload.push('\n');
     if let Some(SelfExemption::Mark(mark)) = self_exempt {
         payload.push_str(&format!(
             "-A {chain_name} -m mark --mark {mark} -j RETURN\n"
@@ -1565,23 +1596,30 @@ impl RuleRemoval {
     // can subsequently add rules to it. Only a complete generated rule shape
     // (or the marker-only startup/teardown state) authorizes rule removal.
     pub(crate) fn validate_chain(&self, chain: &str, ipset: &str) -> Result<()> {
-        if self.acquiring || has_only_marker(chain, &ownership_marker(ipset), &self.chain_rules) {
+        if self.acquiring {
             return Ok(());
         }
-        if let [port] = parse_chain_rules(&self.chain_rules)
-            .redirect_ports
-            .as_slice()
-        {
-            for exemption in [None, Some(SelfExemption::Mark(DIRECT_BYPASS_MARK))] {
-                if parse_owned_routing_exclusions(&self.chain_rules, chain, ipset, *port, exemption)
-                    .is_some()
-                {
-                    return Ok(());
-                }
+        validate_owned_chain_rules(chain, ipset, &self.chain_rules)
+    }
+}
+
+/// Only complete generated routing or the marker-only acquisition/teardown
+/// shape authorizes deleting observed rules. Sharing this check between
+/// publication and cleanup prevents a refresh from treating foreign rules as
+/// part of its previous generation merely because the marker still exists.
+fn validate_owned_chain_rules(chain: &str, ipset: &str, rules: &str) -> Result<()> {
+    require_ownership_marker(chain, ipset, rules)?;
+    if has_only_marker(chain, &ownership_marker(ipset), rules) {
+        return Ok(());
+    }
+    if let [port] = parse_chain_rules(rules).redirect_ports.as_slice() {
+        for exemption in [None, Some(SelfExemption::Mark(DIRECT_BYPASS_MARK))] {
+            if parse_owned_routing_exclusions(rules, chain, ipset, *port, exemption).is_some() {
+                return Ok(());
             }
         }
-        bail!("Preserving chain '{chain}' and its sets because the chain contains unexpected rules. Inspect the chain, restore the owned rules, then retry cleanup")
     }
+    bail!("Preserving chain '{chain}' and its sets because the chain contains unexpected rules. Inspect the chain, restore the owned rules, then retry")
 }
 
 pub(crate) fn inspect_rule_removal(
@@ -3321,7 +3359,8 @@ wait
         assert_eq!(
             calls[4].2.as_deref().unwrap(),
             format!(
-                "*nat\n:RUST_PROXY_CHAIN - [0:0]\n-F RUST_PROXY_CHAIN\n\
+                "*nat\n\
+             -D RUST_PROXY_CHAIN -m comment --comment rust_proxy:v1:rust_proxy_set -d 127.0.0.0/8 -j RETURN\n\
              -A RUST_PROXY_CHAIN -m comment --comment rust_proxy:v1:rust_proxy_set -d 127.0.0.0/8 -j RETURN\n\
              -A RUST_PROXY_CHAIN -m mark --mark {DIRECT_BYPASS_MARK} -j RETURN\n\
              -A RUST_PROXY_CHAIN -p tcp -d 10.0.0.1 -j RETURN\n\
@@ -3655,7 +3694,12 @@ wait
                     return Ok("incompatible native rule".into());
                 }
                 return model.chains.get(args[3]).map(|rules| {
-                    format!("-N {}\n{}", args[3], rules.join("\n"))
+                    let declaration = if args[3] == "OUTPUT" {
+                        "-P OUTPUT ACCEPT".to_string()
+                    } else {
+                        format!("-N {}", args[3])
+                    };
+                    format!("{declaration}\n{}", rules.join("\n"))
                 }).ok_or_else(|| missing_object(program));
             }
             if program == "ipset" && args[0] == "list" {
@@ -3730,6 +3774,12 @@ wait
                         let words: Vec<_> = line.split_whitespace().collect();
                         match words[0] {
                             "*nat" | "COMMIT" => {},
+                            declaration if declaration.starts_with(':') => {
+                                // --noflush still rebuilds a declared user
+                                // chain. Model the former publication path so
+                                // race controls detect destructive rebuilding.
+                                next.entry(declaration[1..].into()).or_default().clear();
+                            }
                             "-N" => {
                                 anyhow::ensure!(model.fault != Some("new-chain"), "injected chain acquisition failure");
                                 anyhow::ensure!(!next.contains_key(words[1]), "chain already exists");
@@ -3739,6 +3789,13 @@ wait
                             "-A" => {
                                 anyhow::ensure!(!acquiring || model.fault != Some("pending"), "injected pending-marker failure");
                                 next.get_mut(words[1]).context("missing chain")?.push(line.into());
+                            }
+                            "-I" => {
+                                let position = words[2].parse::<usize>()?.checked_sub(1)
+                                    .context("rule position must be positive")?;
+                                let rules = next.get_mut(words[1]).context("missing chain")?;
+                                anyhow::ensure!(position <= rules.len(), "rule position exceeds chain length");
+                                rules.insert(position, format!("-A {} {}", words[1], words[3..].join(" ")));
                             }
                             "-D" => {
                                 let rules = next.get_mut(words[1]).context("missing chain")?;
@@ -4660,6 +4717,245 @@ wait
                 });
             }
         }
+    }
+
+    #[test]
+    fn chain_publication_preserves_foreign_rules_and_guards_ownership() -> Result<()> {
+        const FOREIGN: &str = "-A OWNED -d 198.51.100.0/24 -j ACCEPT";
+        const OLD_REDIRECT: &str =
+            "-A OWNED -p tcp -m set --match-set owned_targets dst -j REDIRECT --to-ports 9090";
+        const NEW_REDIRECT: &str =
+            "-A OWNED -p tcp -m set --match-set owned_targets dst -j REDIRECT --to-ports 12345";
+
+        fn racing_spawn(program: &str, args: &[&str], payload: Option<&str>) -> Result<String> {
+            if program == "iptables-restore"
+                && payload.is_some_and(|transaction| transaction.contains(NEW_REDIRECT))
+            {
+                FIREWALL_MODEL.with(|slot| {
+                    let mut live = slot.borrow_mut();
+                    let fault = live.fault.take();
+                    let rules = live.chains.get_mut("OWNED").unwrap();
+                    match fault {
+                        Some("add-rule") => rules.push(FOREIGN.into()),
+                        Some("duplicate-rule") => rules.push(OLD_REDIRECT.into()),
+                        Some("duplicate-marker") => {
+                            rules.push(ownership_rule("OWNED", "owned_targets"));
+                        }
+                        Some("remove-rule") => rules.retain(|rule| rule != OLD_REDIRECT),
+                        Some("replace-marker") => {
+                            let marker = ownership_marker("owned_targets");
+                            rules.retain(|rule| !has_unique_marker("OWNED", &marker, rule));
+                            rules.push(FOREIGN.into());
+                        }
+                        _ => {}
+                    }
+                });
+            }
+            model_spawn(program, args, payload)
+        }
+
+        for nft_backend in [false, true] {
+            for install in [false, true] {
+                for fault in [
+                    "none",
+                    "already-present",
+                    "add-rule",
+                    "duplicate-rule",
+                    "duplicate-marker",
+                    "remove-rule",
+                    "replace-marker",
+                ] {
+                    let mut fixture = model_fixture();
+                    fixture.nft_backend = nft_backend;
+                    fixture.fault = Some(fault);
+                    fixture
+                        .chains
+                        .insert("OUTPUT".into(), vec!["-A OUTPUT -j OWNED".into()]);
+                    let marker = ownership_rule("OWNED", "owned_targets");
+                    let mut rules = vec![
+                        marker.clone(),
+                        "-A OWNED -p tcp -d 203.0.113.7 -j RETURN".into(),
+                        OLD_REDIRECT.into(),
+                    ];
+                    if fault == "already-present" {
+                        rules.push(FOREIGN.into());
+                    }
+                    fixture.chains.insert("OWNED".into(), rules);
+                    fixture
+                        .sets
+                        .insert("owned_targets".into(), set_of(&["192.0.2.1"]));
+                    fixture
+                        .sets
+                        .insert("owned_targets_tmp".into(), HashSet::new());
+                    FIREWALL_MODEL.with(|slot| *slot.borrow_mut() = fixture.clone());
+
+                    with_test_spawn(racing_spawn, || {
+                        let exclusions = set_of(&["198.51.100.9"]);
+                        let exemption = Some(SelfExemption::Mark(DIRECT_BYPASS_MARK));
+                        let result = if install {
+                            apply_rules("OWNED", "owned_targets", 12345, exemption, &exclusions)
+                        } else {
+                            replace_owned_chain(
+                                "OWNED",
+                                "owned_targets",
+                                12345,
+                                exemption,
+                                &exclusions,
+                            )
+                        };
+                        let rejected = matches!(
+                            fault,
+                            "already-present" | "remove-rule" | "replace-marker"
+                        );
+                        assert_eq!(
+                            result.is_err(),
+                            rejected,
+                            "install={install}, nft={nft_backend}, fault={fault}: {result:?}"
+                        );
+                        let observed =
+                            owned_routing_generation("OWNED", "owned_targets", 12345, exemption)?;
+                        assert_eq!(
+                            observed.is_some(),
+                            fault == "none",
+                            "a changed chain must not become an applied generation: {fault}"
+                        );
+                        if let Some(observed) = observed {
+                            assert_eq!(observed.upstream_exclusions, exclusions);
+                            assert_eq!(observed.target_entries, set_of(&["192.0.2.1"]));
+                        }
+                        FIREWALL_MODEL.with(|slot| {
+                            let live = slot.borrow();
+                            assert_eq!(live.sets, fixture.sets);
+                            assert_eq!(live.chains["FOREIGN"], fixture.chains["FOREIGN"]);
+                            assert_eq!(live.chains["OUTPUT"], fixture.chains["OUTPUT"]);
+                            let rules = &live.chains["OWNED"];
+                            match fault {
+                                "already-present" => {
+                                    assert_eq!(*live, fixture, "preflight must be read-only");
+                                }
+                                "add-rule" | "replace-marker" => {
+                                    assert!(rules.contains(&FOREIGN.to_owned()));
+                                }
+                                "duplicate-rule" => {
+                                    assert_eq!(
+                                        rules.iter().filter(|rule| *rule == OLD_REDIRECT).count(),
+                                        1
+                                    );
+                                }
+                                "duplicate-marker" => {
+                                    assert_eq!(
+                                        rules.iter().filter(|rule| *rule == &marker).count(),
+                                        2
+                                    );
+                                }
+                                _ => {}
+                            }
+                            if fault == "remove-rule" || fault == "replace-marker" {
+                                let mut expected = fixture.chains["OWNED"].clone();
+                                if fault == "remove-rule" {
+                                    expected.retain(|rule| rule != OLD_REDIRECT);
+                                } else {
+                                    expected.retain(|rule| rule != &marker);
+                                    expected.push(FOREIGN.into());
+                                }
+                                assert_eq!(
+                                    *rules, expected,
+                                    "an exact-delete failure must commit none of the new rules"
+                                );
+                            }
+                        });
+                        Ok::<_, anyhow::Error>(())
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn acquisition_marker_promotion_preserves_concurrent_foreign_changes() -> Result<()> {
+        const FOREIGN: &str = "-A OWNED -d 198.51.100.0/24 -j ACCEPT";
+
+        fn racing_spawn(program: &str, args: &[&str], payload: Option<&str>) -> Result<String> {
+            if program == "iptables-restore"
+                && payload.is_some_and(|transaction| {
+                    transaction.contains(
+                        "-A OWNED -m comment --comment rust_proxy:v1:owned_targets ",
+                    )
+                })
+            {
+                FIREWALL_MODEL.with(|slot| {
+                    let mut live = slot.borrow_mut();
+                    let fault = live.fault.take();
+                    let rules = live.chains.get_mut("OWNED").unwrap();
+                    match fault {
+                        Some("promotion-addition") => rules.push(FOREIGN.into()),
+                        Some("promotion-marker-loss") => {
+                            rules.clear();
+                            rules.push(FOREIGN.into());
+                        }
+                        Some("promotion-duplicate") => {
+                            rules.push(rules[0].clone());
+                        }
+                        _ => {}
+                    }
+                });
+            }
+            model_spawn(program, args, payload)
+        }
+
+        for nft_backend in [false, true] {
+            for fault in [
+                "promotion-addition",
+                "promotion-marker-loss",
+                "promotion-duplicate",
+            ] {
+                let mut fixture = model_fixture();
+                fixture.nft_backend = nft_backend;
+                fixture.fault = Some(fault);
+                FIREWALL_MODEL.with(|slot| *slot.borrow_mut() = fixture.clone());
+                let checkpoints = RefCell::new(Vec::new());
+                let result = with_test_spawn(racing_spawn, || {
+                    prepare_owned_routing("OWNED", "owned_targets", |checkpoint, _| {
+                        checkpoints.borrow_mut().push(checkpoint);
+                        Ok(())
+                    })
+                });
+                assert!(result.is_err(), "{fault} must reject acquisition publication");
+                assert_eq!(
+                    checkpoints.borrow().last(),
+                    Some(&RoutingAcquisition::BothSets),
+                    "preserve the last durable ownership checkpoint"
+                );
+                FIREWALL_MODEL.with(|slot| {
+                    let live = slot.borrow();
+                    assert_eq!(live.chains["FOREIGN"], fixture.chains["FOREIGN"]);
+                    assert_eq!(live.sets["foreign_set"], fixture.sets["foreign_set"]);
+                    assert!(live.sets["owned_targets"].is_empty());
+                    assert!(live.sets["owned_targets_tmp"].is_empty());
+                    let rules = &live.chains["OWNED"];
+                    if fault == "promotion-marker-loss" {
+                        assert_eq!(rules, &[FOREIGN.to_string()]);
+                    } else {
+                        assert!(rules.contains(&ownership_rule("OWNED", "owned_targets")));
+                        if fault == "promotion-addition" {
+                            assert!(rules.contains(&FOREIGN.to_owned()));
+                        } else {
+                            assert!(rules.iter().any(|rule| {
+                                rule.contains("rust_proxy:acquiring:v1:owned_targets")
+                            }));
+                        }
+                    }
+                    assert!(
+                        live.mutations
+                            .iter()
+                            .all(|call| !call.starts_with("ipset destroy ")),
+                        "rollback must not erase resources after a foreign chain change"
+                    );
+                });
+            }
+        }
+        Ok(())
     }
 
     #[test]
