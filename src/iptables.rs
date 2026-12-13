@@ -225,13 +225,24 @@ thread_local! {
 /// Synchronous multi-command operations share one budget. A nested operation
 /// may shorten its parent's deadline but must never extend it or erase it on
 /// return. No scope may survive an await or move to another thread.
-struct OperationDeadline {
+pub(crate) struct OperationDeadline {
     previous: Option<Instant>,
     // A scope owns thread-local state and must never migrate to another worker.
     _same_thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl OperationDeadline {
+    /// Include backend checks and inventory reads in the same budget as
+    /// removal. Nested clear/inspect calls can only shorten this deadline.
+    pub(crate) fn cleanup() -> Self {
+        Self::within(COMMAND_TIMEOUT)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current() -> Option<Instant> {
+        OPERATION_DEADLINE.get()
+    }
+
     fn within(timeout: Duration) -> Self {
         let requested = Instant::now() + timeout;
         let previous = OPERATION_DEADLINE.with(|slot| {
@@ -2301,8 +2312,7 @@ sleep 60
         );
         let launched = std::fs::read_to_string(&log).unwrap();
         assert_eq!(
-            launched,
-            "iptables -t nat -D OUTPUT -j deadline_chain\nipset destroy deadline_set\n",
+            launched, "iptables -t nat -D OUTPUT -j deadline_chain\nipset destroy deadline_set\n",
             "only the jump probe and the first set removal may start for a marker-only chain"
         );
 

@@ -1545,6 +1545,7 @@ fn deactivate_cmd(keep_rules: bool, dry_run: bool, output: &OutputDispatcher) ->
         // Taking the writer lock can create directories and a lock file.
         // A preview is a read-only observation; execution inspects again.
         let config = AppConfig::load()?;
+        let _deadline = iptables::OperationDeadline::cleanup();
         let plan = inspect_deactivation(&config, &config_path, receipt_path, keep_rules, firewall_authorized)
             .with_context(|| {
                 format!(
@@ -1612,6 +1613,7 @@ fn deactivate_config_routing(
     keep_rules: bool,
     firewall_authorized: bool,
 ) -> Result<(DeactivateAction, String, String)> {
+    let _deadline = iptables::OperationDeadline::cleanup();
     let plan = inspect_deactivation(
         config,
         config_path,
@@ -2041,6 +2043,9 @@ fn cleanup_stale_locked(
         }));
         bail!("Daemon is alive (pid {pid}); refusing to clear state it owns.");
     }
+    // ExecStopPost must also bound the probes before removal and the final
+    // backend verification, even when no kernel resources remain.
+    let _deadline = iptables::OperationDeadline::cleanup();
     let backend = iptables::RecordedBackendGuard::enter(
         receipt
             .as_ref()
@@ -5612,6 +5617,7 @@ impl DaemonResources {
                 self.pid_path.display()
             );
             receipt.require_network_namespace()?;
+            let _deadline = iptables::OperationDeadline::cleanup();
             let backend = iptables::RecordedBackendGuard::enter(receipt.firewall_backend)?;
             iptables::clear_rules(&receipt.chain_name, &receipt.ipset_name)?;
             backend.verify()?;
@@ -11367,6 +11373,71 @@ mod tests {
                 args.iter().map(|value| (*value).into()).collect(),
             ))
         })
+    }
+
+    #[test]
+    fn cleanup_uses_one_deadline_from_first_probe_through_final_verification() -> Result<()> {
+        use iptables::OperationDeadline;
+        thread_local! {
+            static FIRST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+        }
+        fn capture(program: &str, args: &[&str], payload: Option<&str>) -> Result<String> {
+            let deadline = OperationDeadline::current().expect("unbounded cleanup helper");
+            if let Some(first) = FIRST.replace(Some(deadline)) {
+                assert_eq!(deadline, first, "new budget for {program} {args:?}");
+            }
+            receipt_cleanup_backend(program, args, payload)
+        }
+        for action in ["shutdown", "post-stop", "deactivate"] {
+            let mut fixture = CleanupReceiptFixture::new()?;
+            fixture.receipt.identity.start_ticks += 1;
+            fixture
+                .receipt
+                .bind_backend(iptables::FirewallBackend::Legacy);
+            fixture.publish(true)?;
+            fixture.prepare_backend(false);
+            FIRST.set(None);
+            iptables::with_test_spawn(capture, || -> Result<()> {
+                if action == "post-stop" {
+                    return cleanup_stale_owned(
+                        None,
+                        &fixture.pid_path,
+                        &fixture.lock_path,
+                        &fixture.receipt_path,
+                        true,
+                        &OutputDispatcher::from_flags(true, false, None),
+                    );
+                }
+                let mut resources = fixture.startup_resources()?;
+                if action == "deactivate" {
+                    let path = &fixture.receipt.config_path;
+                    let mut config = AppConfig::load_from(path)?;
+                    deactivate_config_routing(
+                        &mut config,
+                        path,
+                        &fixture.receipt_path,
+                        false,
+                        true,
+                    )?;
+                    assert!(!config.settings.routing_enabled);
+                    return Ok(());
+                }
+                resources.firewall = Some(fixture.receipt.clone());
+                resources.firewall_started = true;
+                resources.pid_written = true;
+                resources.cleanup()
+            })?;
+            assert!(FIRST.get().is_some());
+            assert_eq!(OperationDeadline::current(), None);
+            assert!(cleanup_ran("ipset", &["destroy", "recorded_targets_tmp"]));
+            CLEANUP_COMMANDS.with(|calls| {
+                let calls = calls.borrow();
+                assert_eq!(calls.first().unwrap().0, "iptables");
+                assert_eq!(calls.last().unwrap().0, "iptables-restore");
+                assert_eq!(calls.last().unwrap().1, ["--version"]);
+            });
+        }
+        Ok(())
     }
 
     #[test]
