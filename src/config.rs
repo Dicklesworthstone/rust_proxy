@@ -174,7 +174,7 @@ impl std::fmt::Debug for ProxyAuth {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProxyConfig {
     pub id: String,
     pub url: String,
@@ -407,7 +407,7 @@ impl<'de> Deserialize<'de> for HealthCheckTarget {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum TargetSpec {
     Simple(String),
@@ -510,7 +510,7 @@ pub fn infer_provider(domain: &str) -> Option<Provider> {
     None
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Settings {
     /// Desired routing state. deactivate clears this; activate sets it.
     #[serde(default = "default_routing_enabled")]
@@ -689,7 +689,7 @@ impl Default for Settings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
     #[serde(default)]
     pub proxies: Vec<ProxyConfig>,

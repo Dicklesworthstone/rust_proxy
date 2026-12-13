@@ -5251,6 +5251,8 @@ async fn routing_owner_loop(
     context: RoutingOwnerContext,
 ) -> Result<RoutingOwnerExit> {
     let mut pending_reload = false;
+    let mut last_refresh = Instant::now();
+    let mut rejected: Option<Arc<AppConfig>> = None;
     loop {
         let old = config_tx.borrow().clone();
         let delay = if context.test_mode {
@@ -5267,7 +5269,8 @@ async fn routing_owner_loop(
                     if request.is_none() { bail!("Reload request channel closed unexpectedly"); }
                     true
                 }
-                _ = tokio::time::sleep(delay) => false,
+                // Rejected edits must not buy another full refresh interval.
+                _ = tokio::time::sleep(delay.saturating_sub(last_refresh.elapsed())) => false,
             }
         };
         let cfg = if reload {
@@ -5282,6 +5285,8 @@ async fn routing_owner_loop(
             };
             Arc::new(requested)
         } else {
+            // Rate-limit failed periodic attempts as well as successful ones.
+            last_refresh = Instant::now();
             old.clone()
         };
         // A disabled stage needs no DNS/feed work. Confirm it under the
@@ -5304,10 +5309,12 @@ async fn routing_owner_loop(
             continue;
         }
         let mutation_path = path.clone();
-        let mutation = match tokio::task::spawn_blocking(move || {
-            util::PersistenceLock::acquire(&mutation_path)
-        })
-        .await?
+        let mutation = match context
+            .config_reader
+            .read("Routing publication lock", move || {
+                util::PersistenceLock::acquire(&mutation_path)
+            })
+            .await
         {
             Ok(lock) => lock,
             Err(error) => {
@@ -5347,13 +5354,19 @@ async fn routing_owner_loop(
             return Ok(RoutingOwnerExit::Deactivated);
         }
         let pending_restart = if let Some((latest, pending)) = latest {
-            // Compare validated, pinned values without exposing serialized
-            // credentials. An editor/CLI change cannot commit a stale stage.
-            if toml::to_string(&latest)? != toml::to_string(cfg.as_ref())? {
+            if latest != *cfg {
                 pending_reload = true;
-                continue;
+                // A new edit always supersedes a staged generation. But if
+                // this exact candidate already failed publication, keep DNS,
+                // provider ranges and kernel verification alive for the
+                // applied config before retrying the request on disk.
+                if reload || rejected.as_deref() != Some(&latest) {
+                    continue;
+                }
+                context.runtime.pending_restart_fields().await
+            } else {
+                pending
             }
-            pending
         } else if reload {
             metrics::record_config_reload(false);
             context.runtime.record_reload_rejected().await;
@@ -5362,6 +5375,12 @@ async fn routing_owner_loop(
             context.runtime.pending_restart_fields().await
         };
         let generation = context.runtime.configuration_gate().write_owned().await;
+        // Only a validated request confirmed under the writer lock is
+        // eligible for a later refresh alongside a rejected edit. Clear it
+        // on commit. A periodic refresh never promotes it to applied state.
+        if reload {
+            rejected = Some(cfg.clone());
+        }
         let (firewall_active, mark) = context.runtime.firewall_context().await;
         if firewall_active
             && mark.is_none()
@@ -5438,7 +5457,9 @@ async fn routing_owner_loop(
                 (!context.test_mode).then(|| targets.snapshot_inventory(&upstreams)),
             )
             .await;
+        last_refresh = Instant::now();
         if reload {
+            rejected = None;
             let changed = changed_observation_ids(&old, &cfg);
             context.state.invalidate_observations(&changed).await;
             metrics::clear_health_observations(&changed);
@@ -5663,7 +5684,7 @@ fn startup_publication_lock(
         return Ok(None);
     }
     anyhow::ensure!(
-        toml::to_string(&latest)? == toml::to_string(config)?,
+        &latest == config,
         "Configuration changed during startup; refusing to publish stale routing. Retry starting the daemon with the updated configuration"
     );
     Ok(Some(mutation))

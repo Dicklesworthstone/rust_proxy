@@ -375,6 +375,11 @@ retargeting the link updates the watches automatically. Valid changes apply
 without restarting the process or dropping
 existing tunnels. New tunnels use the applied configuration. Invalid files or
 failed routing updates produce a warning and preserve the last good state.
+If a valid replacement cannot be installed, periodic refresh continues to
+resolve and verify the applied routes. The daemon retries the pending change
+after refresh, so a DNS outage can clear without another edit or signal.
+Until then, `status` keeps reporting the rejected reload even as the routing
+generation advances.
 Configuration inputs must be regular UTF-8 files of at most 32 MiB. Symlinks
 to regular files remain supported. FIFOs, devices, directories, and oversized
 inputs are rejected; a FIFO without a writer cannot block the reload owner

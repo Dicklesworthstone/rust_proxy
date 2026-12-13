@@ -76,14 +76,15 @@ async def peer(ready, log, upstream=UPSTREAM, target=TARGET, control=CONTROL):
                 return
             with log.open("ab") as stream:
                 stream.write(request)
-            expected = f"CONNECT {target}:{ORIGIN_PORT} HTTP/1.1\r\n".encode()
-            if request != expected:
+            destinations = {f"CONNECT {ip}:{ORIGIN_PORT} HTTP/1.1\r\n".encode(): ip
+                            for ip in (target, control)}
+            if request not in destinations:
                 writer.write(b"HTTP/1.1 403 Forbidden\r\n\r\n")
                 await writer.drain()
                 return
             await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=4)
             receiver, backend = await asyncio.open_connection(
-                target, ORIGIN_PORT, local_addr=(upstream, 0)
+                destinations[request], ORIGIN_PORT, local_addr=(upstream, 0)
             )
             writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await writer.drain()
@@ -917,6 +918,11 @@ def isolated(binary, namespace_fds):
             exchange("selected.test", CLIENT, "direct after shutdown")
             print("PASS clean teardown with foreign firewall rules and members preserved")
 
+            write_config(config, FIRST, refresh_secs=1)
+            qualify_daemon(binary, env, log, FIRST, baseline, signal.SIGTERM,
+                           scenario="rejected-reload")
+            require(firewall() == baseline, "failed-reload exercise left routing behind")
+
             qualify_service_post_stop(binary, env, log, baseline, "post-stop-root", "invalid")
             qualify_capability_service(binary, env, log, baseline)
             qualify_interrupted_service_startup(binary, env, config, baseline)
@@ -1209,6 +1215,68 @@ def qualify_target_withdrawal(binary, daemon, env, log, ipset, expected):
           flush=True)
 
 
+def qualify_rejected_reload(binary, daemon, env, log, ipset):
+    """A rejected candidate must not freeze DNS or replace the active generation."""
+    hosts = WORK / "hosts"
+    original = hosts.read_text()
+    config = Path(env["RUST_PROXY_CONFIG"])
+    requests = log.read_text().splitlines()
+
+    def applied():
+        report = json.loads(run(binary, "status", "--json", env=env))
+        return report["daemon"]["snapshot"]["applied"]
+
+    try:
+        # The new target exists, but only in IPv6. The request passes
+        # configuration validation and fails during route publication.
+        request = config.read_text().replace("selected.test", "unresolved.test")
+        config.write_text(request)
+        daemon.send_signal(signal.SIGHUP)
+        wait_for(daemon, "rejection of IPv6-only replacement",
+                 lambda: applied()["last_reload_result"] == "rejected")
+        before = applied()
+        run("ipset", "test", ipset, TARGET)
+
+        # Change only the resolver fixture. No new watcher event or signal.
+        moved = original.replace(f"{TARGET} selected.test shared.test",
+                                 f"{TARGET} shared.test\n{CONTROL} selected.test")
+        hosts.write_text(moved)
+
+        def routed(name, address):
+            report = json.loads(run(binary, "targets", "routes", "--json", env=env))
+            return (report["inventory_available"]
+                    and report["routing_generation"] > before["routing_generation"]
+                    and {s["source"]: s["entries"] for s in report["sources"]
+                         if s["kind"] == "dns"} == {f"dns:{name}": [address]})
+
+        wait_for(daemon, "DNS refresh of the retained configuration",
+                 lambda: routed("selected.test", CONTROL))
+        during = applied()
+        require(during["config_generation"] == before["config_generation"]
+                and during["last_reload_result"] == "rejected",
+                "ordinary DNS refresh incorrectly acknowledged the rejected configuration")
+        run("ipset", "test", ipset, CONTROL)
+        exchange(TARGET, CLIENT, "old address withdrawn after reload rejection")
+        exchange(CONTROL, UPSTREAM, "refreshed address tunnels while the edit is rejected")
+
+        # The same pending request must take effect as soon as it gains IPv4
+        # coverage, without a second configuration save or SIGHUP.
+        hosts.write_text(moved.replace("2001:db8::1 unresolved.test", f"{TARGET} unresolved.test"))
+        wait_for(daemon, "automatic retry of the pending configuration",
+                 lambda: routed("unresolved.test", TARGET))
+        after = applied()
+        require(after["config_generation"] > before["config_generation"]
+                and after["last_reload_result"] == "applied" and config.read_text() == request,
+                "recovered candidate was not published intact")
+        exchange(CONTROL, CLIENT, "previously applied address released on recovery")
+        exchange(TARGET, UPSTREAM, "pending target tunnels after resolver recovery")
+        require(log.read_text().splitlines() == requests + [
+            f"CONNECT {address}:{ORIGIN_PORT} HTTP/1.1" for address in (CONTROL, TARGET)
+        ], "unexpected tunnel destinations across rejected reload and recovery")
+    finally:
+        hosts.write_text(original)
+
+
 def qualify_daemon(binary, env, log, resources, baseline, stop_signal,
                    scenario=None, output_drift=None, verify_target_withdrawal=False,
                    command_prefix=(), expected_uid=0, verify_operator=False, post_stop=None):
@@ -1356,6 +1424,8 @@ def qualify_daemon(binary, env, log, resources, baseline, stop_signal,
                 print(f"PASS original destination: peer received {expected} twice")
                 if verify_target_withdrawal:
                     qualify_target_withdrawal(binary, daemon, env, log, ipset, expected)
+                if scenario == "rejected-reload":
+                    qualify_rejected_reload(binary, daemon, env, log, ipset)
                 if resources == RESTART:
                     qualify_direct_recovery(binary, daemon, env, log, chain, expected)
                 if output_drift is not None:
