@@ -879,15 +879,24 @@ pub async fn check_and_perform_failback(
     false
 }
 
-/// Health check loop that runs as a background task in the daemon
+fn available_for_routing(
+    proxy: &ProxyConfig,
+    exclude_zero_weight: bool,
+    status: HealthStatus,
+) -> bool {
+    (!exclude_zero_weight || proxy.weight > 0) && status != HealthStatus::Unhealthy
+}
+
 pub async fn available_proxy_ids(config: &AppConfig, state: &StateStore) -> Vec<String> {
     let mut available = Vec::new();
     let exclude_zero_weight =
         excludes_zero_weight(config.settings.load_balance_strategy, &config.proxies);
     for proxy in &config.proxies {
-        if (!exclude_zero_weight || proxy.weight > 0)
-            && state.get_health_status(&proxy.id).await != HealthStatus::Unhealthy
-        {
+        if available_for_routing(
+            proxy,
+            exclude_zero_weight,
+            state.get_health_status(&proxy.id).await,
+        ) {
             available.push(proxy.id.clone());
         }
     }
@@ -1060,21 +1069,32 @@ impl<'a> HealthScheduler<'a> {
         let now = Instant::now();
         let effective = runtime.get_effective_proxy().await;
         let original = runtime.get_original_proxy().await;
+        let exclude_zero_weight =
+            excludes_zero_weight(config.settings.load_balance_strategy, &config.proxies);
+        let mut available = HashSet::new();
+        let mut schedules = Vec::with_capacity(config.proxies.len());
+        for proxy in &config.proxies {
+            let (status, failures) = state.health_status_and_failures(&proxy.id).await;
+            if available_for_routing(proxy, exclude_zero_weight, status) {
+                available.insert(proxy.id.clone());
+            }
+            // Reload invalidates live observations for changed endpoints. A
+            // retained failure still excludes this candidate during its retry,
+            // even below the threshold for withdrawing an active endpoint.
+            // Prior successes must always wait for a fresh probe.
+            schedules.push(ProbeSchedule {
+                next_due: Some(now),
+                in_flight: false,
+                latest: (failures > 0).then_some(false),
+                deferred: false,
+            });
+        }
         Self {
             config,
             observed,
             state,
             runtime,
-            schedules: config
-                .proxies
-                .iter()
-                .map(|_| ProbeSchedule {
-                    next_due: Some(now),
-                    in_flight: false,
-                    latest: None,
-                    deferred: false,
-                })
-                .collect(),
+            schedules,
             checks: stream::FuturesUnordered::new(),
             // Effective and original can diverge after failover. Keep room for
             // both plus a fresh replacement before ordinary work fills up.
@@ -1087,15 +1107,9 @@ impl<'a> HealthScheduler<'a> {
                 .proxies
                 .iter()
                 .position(|proxy| Some(&proxy.id) == original.as_ref()),
-            available: available_proxy_ids(config, state)
-                .await
-                .into_iter()
-                .collect(),
+            available,
             last_available: None,
-            exclude_zero_weight: excludes_zero_weight(
-                config.settings.load_balance_strategy,
-                &config.proxies,
-            ),
+            exclude_zero_weight,
         }
     }
 
@@ -1403,12 +1417,14 @@ impl<'a> HealthScheduler<'a> {
                 "Proxy health check failed"
             );
         }
-        if (self.exclude_zero_weight && proxy.weight == 0)
-            || state.get_health_status(&proxy.id).await == HealthStatus::Unhealthy
-        {
-            self.available.remove(&proxy.id);
-        } else {
+        if available_for_routing(
+            proxy,
+            self.exclude_zero_weight,
+            state.get_health_status(&proxy.id).await,
+        ) {
             self.available.insert(proxy.id.clone());
+        } else {
+            self.available.remove(&proxy.id);
         }
         let observations = self.observations(Instant::now());
         let original_checked = self
@@ -2692,6 +2708,66 @@ mod tests {
             server.abort();
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn reload_only_carries_failed_live_checks_into_candidate_selection() {
+        let mut config = concurrent_probe_config("http://127.0.0.1:9", 3);
+        config.active_proxy = Some(config.proxies[0].id.clone());
+        config.settings.consecutive_failures_threshold = 3;
+        let config = Arc::new(config);
+        let (_tx, rx) = watch::channel(config.clone());
+        let state = StateStore::new_for_testing();
+        let runtime = RuntimeState::new(config.active_proxy.clone());
+        let preferred = &config.proxies[1].id;
+        let fallback = &config.proxies[2].id;
+        for proxy in &config.proxies {
+            state
+                .record_health_check(&proxy.id, true, Some(1.0), None, 3)
+                .await;
+        }
+        state
+            .record_health_check(preferred, false, None, None, 3)
+            .await;
+        let mut scheduler = HealthScheduler::new(&config, &rx, &state, &runtime).await;
+        assert!(
+            scheduler.available.contains(preferred),
+            "a tolerated failure must not withdraw an active route"
+        );
+        scheduler.schedules[1].in_flight = true;
+        assert_eq!(
+            scheduler.observations(Instant::now()),
+            vec![None, Some(false), None],
+            "successes need rechecking, but a failed candidate stays excluded"
+        );
+        let success = || HealthCheckResult {
+            outcome: ProbeOutcome::Success,
+            latency_ms: 1.0,
+            failure_reason: None,
+        };
+        assert!(scheduler.publish(2, success()).await);
+        let winner = |scheduler: &HealthScheduler<'_>| {
+            find_best_healthy_proxy(
+                &config,
+                &scheduler.observations(Instant::now()),
+                &config.proxies[0].id,
+            )
+        };
+        assert_eq!(winner(&scheduler).as_ref(), Some(fallback));
+        assert!(scheduler.publish(1, success()).await);
+        assert_eq!(winner(&scheduler).as_ref(), Some(preferred));
+
+        // Changed endpoints keep historical counters, but their live failures
+        // have been invalidated before the new scheduler starts.
+        state
+            .record_health_check(preferred, false, None, None, 3)
+            .await;
+        state
+            .invalidate_observations(std::slice::from_ref(preferred))
+            .await;
+        let mut replaced = HealthScheduler::new(&config, &rx, &state, &runtime).await;
+        assert!(replaced.publish(2, success()).await);
+        assert!(winner(&replaced).is_none());
     }
 
     #[tokio::test]

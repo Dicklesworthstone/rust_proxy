@@ -831,6 +831,88 @@ async fn failover_commits_while_an_unrelated_lower_priority_probe_is_still_pendi
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_preserves_failed_candidate_exclusion_during_a_stalled_retry() -> Result<()> {
+    require_non_root();
+    let primary = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let rejected = MockProxy::new(
+        0,
+        MockBehavior::Failing {
+            error: MockError::AuthRequired,
+        },
+    )
+    .await?;
+    let backup = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    let home = failover_config(primary.port, rejected.port, port)?;
+    let path = runtime_config_path(&home);
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
+    let mut third = config["proxies"][1].clone();
+    third["id"] = "backup".into();
+    third["url"] = format!("http://{}", backup.addr).into();
+    third["priority"] = 200.into();
+    config["proxies"]
+        .as_array_mut()
+        .context("proxy fixture")?
+        .push(third);
+    config["settings"]["health_check_interval_secs"] = 60.into();
+    config["settings"]["health_check_timeout_ms"] = 10_000.into();
+    config["settings"]["consecutive_failures_threshold"] = 1.into();
+    std::fs::write(&path, toml::to_string(&config)?)?;
+    let mut daemon = spawn_runtime_daemon(&home)?;
+    let baseline = wait_runtime(&home, &mut daemon, |status| {
+        let health = &status["daemon"]["snapshot"]["proxy_health"];
+        health["primary"]["health_status"] == "healthy"
+            && health["secondary"]["health_status"] == "unhealthy"
+            && health["backup"]["health_status"] == "healthy"
+    })
+    .await?;
+    let initial = &baseline["daemon"]["snapshot"]["proxy_health"];
+    let rejected_checks = health_probe_count(&rejected);
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    assert_runtime_tunnels(address, &primary, &backup).await?;
+
+    // Reload the same endpoints. The higher-priority candidate rejected
+    // authentication before reload and now stalls, while the primary fails.
+    rejected.set_behavior(MockBehavior::Failing {
+        error: MockError::Timeout,
+    });
+    primary.set_behavior(MockBehavior::Failing {
+        error: MockError::AuthRequired,
+    });
+    runtime_signal(&daemon, "-HUP")?;
+    let away = wait_runtime(&home, &mut daemon, |status| {
+        let health = &status["daemon"]["snapshot"]["proxy_health"];
+        health_probe_count(&rejected) > rejected_checks
+            && health["primary"]["health_status"] == "unhealthy"
+            && health["backup"]["last_health_check"] != initial["backup"]["last_health_check"]
+            && status["effective_proxy"] == "backup"
+    })
+    .await?;
+    let snapshot = &away["daemon"]["snapshot"];
+    assert_eq!(
+        snapshot["proxy_health"]["secondary"]["last_health_check"],
+        initial["secondary"]["last_health_check"],
+        "failover waited for the already rejected candidate's retry to time out"
+    );
+    assert_eq!(snapshot["runtime"]["is_failed_over"], true);
+    assert_runtime_tunnels(address, &backup, &primary).await?;
+
+    // An uncommitted fallback would silently start serving the recovered
+    // primary, even though this configuration disables automatic failback.
+    primary.set_behavior(MockBehavior::TunnelEcho);
+    runtime_signal(&daemon, "-HUP")?;
+    let recovered = wait_runtime(&home, &mut daemon, |status| {
+        status["daemon"]["snapshot"]["proxy_health"]["primary"]["health_status"] == "healthy"
+    })
+    .await?;
+    assert_eq!(recovered["effective_proxy"], "backup");
+    assert_runtime_tunnels(address, &backup, &primary).await?;
+    assert_eq!(client_connect_count(&rejected), 0);
+    assert!(graceful_shutdown(&mut daemon.0)?.success());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_health_checks_fail_over_and_back_while_silent_peers_remain_pending() -> Result<()>
 {
     require_non_root();

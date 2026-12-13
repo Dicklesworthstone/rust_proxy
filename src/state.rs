@@ -1104,22 +1104,25 @@ impl StateStore {
     /// Get the current health status of a proxy
     #[allow(dead_code)]
     pub async fn get_health_status(&self, proxy_id: &str) -> HealthStatus {
+        self.health_status_and_failures(proxy_id).await.0
+    }
+
+    /// Read the thresholded status and the current failure streak together.
+    /// Neither value may come from historical counters after a restart or
+    /// endpoint change.
+    pub(crate) async fn health_status_and_failures(&self, proxy_id: &str) -> (HealthStatus, u32) {
         let state = self.live.read().await;
         state
             .get(proxy_id)
-            .map(|s| s.stats.health_status)
-            .unwrap_or(HealthStatus::Unknown)
+            .map(|s| (s.stats.health_status, s.stats.consecutive_failures))
+            .unwrap_or_default()
     }
 
     /// Recovery requires the latest live probe to have succeeded. The health
     /// failure threshold deliberately tolerates individual failures for an
     /// active proxy, but that tolerance must not qualify it for failback.
     pub async fn latest_health_check_succeeded(&self, proxy_id: &str) -> bool {
-        let state = self.live.read().await;
-        state.get(proxy_id).is_some_and(|observation| {
-            observation.stats.health_status == HealthStatus::Healthy
-                && observation.stats.consecutive_failures == 0
-        })
+        self.health_status_and_failures(proxy_id).await == (HealthStatus::Healthy, 0)
     }
 
     /// Get a list of proxy IDs that are currently healthy
