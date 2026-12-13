@@ -731,6 +731,20 @@ pub(crate) struct LockedDirectoryPath {
 }
 
 impl LockedDirectoryPath {
+    /// Confirm the requested alias still selects the file read under lock.
+    /// A final symlink can switch between two files in the same directory
+    /// without changing the directory identity.
+    pub(crate) fn verify_config_selection(&self, requested: &Path) -> Result<()> {
+        self.verify_selected_directory()?;
+        let selected = std::fs::canonicalize(requested)
+            .context("Cannot verify the selected configuration path")?;
+        anyhow::ensure!(
+            selected == self.path,
+            "Configuration selection changed during the transaction"
+        );
+        Ok(())
+    }
+
     pub(crate) fn verify_selected_directory(&self) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
         let parent = nonempty_parent(&self.path);

@@ -5182,7 +5182,13 @@ impl DaemonConfigReader {
             let io_path = captured.as_ref().map_or(path.as_path(), AsRef::as_ref);
             let prepared = prepare_config_reload(&old, io_path, &path);
             if let Some(captured) = captured {
-                captured.verify_selected_directory()?;
+                if prepared.is_some() {
+                    captured.verify_config_selection(&path)?;
+                } else {
+                    // Keep refreshing applied routes during invalid edits,
+                    // including a temporarily missing configuration file.
+                    captured.verify_selected_directory()?;
+                }
             }
             Ok(prepared)
         })
@@ -5335,7 +5341,7 @@ async fn routing_owner_loop(
             .config_reader
             .prepare_reload(
                 old.clone(),
-                mutation.path().to_path_buf(),
+                path.clone(),
                 Some(mutation.detached_read_path()),
             )
             .await
@@ -5678,7 +5684,8 @@ fn startup_publication_lock(
     let mutation = util::PersistenceLock::acquire(config_path)?;
     let latest = load_config_for_reload_at(mutation.io_path(), mutation.path())?;
     mutation
-        .verify_selected_directory()
+        .detached_read_path()
+        .verify_config_selection(config_path)
         .context("Configuration changed during startup; refusing to publish stale routing")?;
     if !latest.settings.routing_enabled {
         return Ok(None);
@@ -6002,9 +6009,11 @@ async fn run_daemon() -> Result<()> {
         tracing::info!("test mode: skipping firewall mutations (ipset/iptables)");
         None
     } else {
+        // Use the path resolved and checked during bounded admission. A
+        // second lookup here could hang startup or follow a newer alias.
+        let receipt = state::FirewallReceipt::new(publication.path(), &config.settings)?;
         state::write_pidfile(&resources.pid_path, std::process::id())?;
         resources.pid_written = true;
-        let receipt = state::FirewallReceipt::new(&watch_config_path, &config.settings)?;
         let backend = resources.prepare_firewall(receipt)?;
         on_acquired_firewall(backend, |_| {
             commit_target_outcomes(
@@ -10426,6 +10435,31 @@ mod tests {
     }
 
     #[test]
+    fn startup_receipt_keeps_the_admitted_path_after_alias_replacement() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("admitted.toml");
+        let alias = dir.path().join("selected.toml");
+        let config = startup_admission_config();
+        std::fs::write(&path, toml::to_string(&config)?)?;
+        symlink(&path, &alias)?;
+        let expected = std::fs::canonicalize(&path)?;
+        let publication = startup_publication_lock(&config, &alias)?.context("not admitted")?;
+
+        // Retarget even the original filename. Resolving either path now
+        // would attach the admitted firewall to a different configuration.
+        let replacement = dir.path().join("next.toml");
+        std::fs::write(&replacement, "targets = []")?;
+        std::fs::rename(&path, dir.path().join("saved.toml"))?;
+        symlink(&replacement, &path)?;
+        assert_ne!(std::fs::canonicalize(&alias)?, expected);
+        let receipt = state::FirewallReceipt::new(publication.path(), &config.settings)?;
+        assert_eq!(receipt.config_path, expected);
+        Ok(())
+    }
+
+    #[test]
     fn startup_admission_keeps_writers_excluded_until_publication_finishes() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
@@ -10737,6 +10771,41 @@ mod tests {
             requested.settings.listen_port,
             "pending restart values remain on disk"
         );
+    }
+
+    #[tokio::test]
+    async fn reload_rejects_a_disable_from_a_retargeted_file_alias() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let work = tempfile::tempdir()?;
+        let selected = work.path().join("config.toml");
+        let disabled = work.path().join("disabled.toml");
+        let enabled = work.path().join("enabled.toml");
+        let next = work.path().join("next");
+        let old = Arc::new(startup_admission_config());
+        let mut stopped = (*old).clone();
+        stopped.settings.routing_enabled = false;
+        std::fs::write(&disabled, toml::to_string(&stopped)?)?;
+        std::fs::write(&enabled, toml::to_string(old.as_ref())?)?;
+        symlink(&disabled, &selected)?;
+        let mutation = util::PersistenceLock::acquire(&selected)?;
+        let reader = DaemonConfigReader::new();
+        let read = || {
+            reader.prepare_reload(
+                old.clone(),
+                selected.clone(),
+                Some(mutation.detached_read_path()),
+            )
+        };
+        let (initial, _) = read().await?.context("disable request was not read")?;
+        assert!(!initial.settings.routing_enabled);
+        symlink(&enabled, &next)?;
+        std::fs::rename(next, &selected)?;
+        let err = read().await.expect_err("detached disable was accepted");
+        assert!(format!("{err:#}").contains("Configuration selection changed"));
+        drop(mutation);
+        assert!(load_config_for_reload(&selected)?.settings.routing_enabled);
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

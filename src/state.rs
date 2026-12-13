@@ -1820,14 +1820,15 @@ pub struct FirewallReceipt {
 }
 
 impl FirewallReceipt {
-    pub fn new(config_path: &Path, settings: &crate::config::Settings) -> Result<Self> {
+    /// The caller supplies the resolved path from the admitted configuration
+    /// transaction. Receipt creation must never reopen the watched alias.
+    pub fn new(resolved_path: &Path, settings: &crate::config::Settings) -> Result<Self> {
         let receipt = Self {
             schema_version: 2,
             identity: ProcessIdentity::current()?,
             network_namespace: Some(NetworkNamespace::current()?),
             firewall_backend: None,
-            config_path: std::fs::canonicalize(config_path)
-                .context("Failed resolving firewall owner's configuration path")?,
+            config_path: resolved_path.to_path_buf(),
             chain_name: settings.chain_name.clone(),
             ipset_name: settings.ipset_name.clone(),
             listen_port: settings.listen_port,
