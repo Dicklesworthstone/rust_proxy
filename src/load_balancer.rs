@@ -42,7 +42,6 @@ struct WeightedEntry {
 }
 
 struct SelectionScheduler {
-    round_robin_counter: AtomicUsize,
     schedules: Mutex<VecDeque<WeightedSchedule>>,
     max_cached_subsets: usize,
 }
@@ -71,6 +70,8 @@ impl SelectionStats {
 ///
 /// Thread-safe and designed for concurrent access from the proxy handler.
 pub struct LoadBalancer {
+    /// Next configured position for a newly admitted round-robin connection.
+    round_robin_cursor: AtomicUsize,
     /// Independent schedules keep retries fair without changing admission order.
     primary_scheduler: SelectionScheduler,
     fallback_scheduler: SelectionScheduler,
@@ -84,6 +85,7 @@ impl LoadBalancer {
     /// Create a new load balancer.
     pub fn new() -> Self {
         Self {
+            round_robin_cursor: AtomicUsize::new(0),
             primary_scheduler: SelectionScheduler::new(1),
             // A failing connection can traverse several recurring candidate
             // sets. Preserve their independent credits with bounded storage.
@@ -161,6 +163,11 @@ impl LoadBalancer {
         state: &StateStore,
         preferred: Option<&str>,
     ) -> Option<String> {
+        if strategy == LoadBalanceStrategy::RoundRobin {
+            let id = self.select_round_robin(proxies, state).await?;
+            self.record_selection(&id);
+            return Some(id);
+        }
         self.select_with_scheduler(&self.primary_scheduler, strategy, proxies, state, preferred)
             .await
     }
@@ -210,7 +217,9 @@ impl LoadBalancer {
 
         let selected = match strategy {
             LoadBalanceStrategy::Single => self.select_single(preferred, &healthy),
-            LoadBalanceStrategy::RoundRobin => scheduler.select_round_robin(&healthy),
+            // Only retries reach this arm. Each recurring subset gets its
+            // own equal-weight rotation, independent of the admission cursor.
+            LoadBalanceStrategy::RoundRobin => scheduler.select_balanced(&healthy, false),
             LoadBalanceStrategy::LeastLatency => self.select_least_latency(&healthy, state).await,
             LoadBalanceStrategy::Weighted => scheduler.select_weighted(&healthy),
         };
@@ -244,9 +253,42 @@ impl LoadBalancer {
             .map(|p| p.id.clone())
     }
 
-    #[cfg(test)]
-    fn select_round_robin(&self, healthy: &[&ProxyConfig]) -> Option<String> {
-        self.primary_scheduler.select_round_robin(healthy)
+    /// Advance through configured positions, skipping unavailable peers.
+    /// Indexing a compacted healthy list can skip the next healthy proxy
+    /// whenever a preceding peer goes down, even starving it indefinitely.
+    async fn select_round_robin(
+        &self,
+        proxies: &[ProxyConfig],
+        state: &StateStore,
+    ) -> Option<String> {
+        // Admissions have an immutable health snapshot. Normally one lookup
+        // suffices; no allocation or scan of the remaining pool is needed.
+        let mut cursor = self.round_robin_cursor.load(Ordering::Relaxed);
+        loop {
+            let start = if cursor < proxies.len() { cursor } else { 0 };
+            let mut selected = None;
+            for index in (start..proxies.len()).chain(0..start) {
+                if matches!(
+                    state.get_health_status(&proxies[index].id).await,
+                    HealthStatus::Healthy | HealthStatus::Unknown
+                ) {
+                    selected = Some(index);
+                    break;
+                }
+            }
+            let index = selected?;
+            // Another admission may have taken this turn during the lookup.
+            // The cursor never exceeds the length of the selecting config.
+            match self.round_robin_cursor.compare_exchange(
+                cursor,
+                index + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(proxies[index].id.clone()),
+                Err(current) => cursor = current,
+            }
+        }
     }
 
     /// Select proxy with lowest latency (LeastLatency strategy).
@@ -289,41 +331,19 @@ impl LoadBalancer {
         self.primary_scheduler.select_weighted(healthy)
     }
 
-    /// Reset the round-robin counters when the proxy list changes significantly.
+    /// Restart primary rotation from the first configured proxy.
     #[allow(dead_code)]
     pub fn reset_round_robin(&self) {
-        self.primary_scheduler
-            .round_robin_counter
-            .store(0, Ordering::Relaxed);
-        self.fallback_scheduler
-            .round_robin_counter
-            .store(0, Ordering::Relaxed);
+        self.round_robin_cursor.store(0, Ordering::Relaxed);
     }
 }
 
 impl SelectionScheduler {
     fn new(max_cached_subsets: usize) -> Self {
         Self {
-            round_robin_counter: AtomicUsize::new(0),
             schedules: Mutex::new(VecDeque::new()),
             max_cached_subsets,
         }
-    }
-
-    /// Cycle through eligible proxies; atomics preserve concurrent rotation.
-    fn select_round_robin(&self, healthy: &[&ProxyConfig]) -> Option<String> {
-        if healthy.is_empty() {
-            return None;
-        }
-        if self.max_cached_subsets > 1 {
-            // Equal scheduling weights give each recurring retry subset its
-            // own round robin instead of coupling unrelated subset lengths.
-            return self.select_balanced(healthy, false);
-        }
-        let idx = self.round_robin_counter.fetch_add(1, Ordering::Relaxed);
-        healthy
-            .get(idx % healthy.len())
-            .map(|proxy| proxy.id.clone())
     }
 
     /// Smooth weighted round robin distributes requests throughout each cycle.
@@ -440,22 +460,74 @@ mod tests {
         assert_eq!(selected, Some("explicit-priority".to_string()));
     }
 
-    #[test]
-    fn test_round_robin_cycles() {
+    #[tokio::test]
+    async fn test_round_robin_cycles() {
         let balancer = LoadBalancer::new();
+        let state = StateStore::new_for_testing();
 
         let proxies = [
             make_proxy("a", None, 100),
             make_proxy("b", None, 100),
             make_proxy("c", None, 100),
         ];
-        let refs: Vec<_> = proxies.iter().collect();
+        for id in ["a", "b", "c", "a", "b", "c"] {
+            assert_eq!(
+                balancer
+                    .select_round_robin(&proxies, &state)
+                    .await
+                    .as_deref(),
+                Some(id)
+            );
+        }
+        // A shorter pool on reload must wrap an out-of-range cursor.
+        assert_eq!(
+            balancer
+                .select_round_robin(&proxies[..2], &state)
+                .await
+                .as_deref(),
+            Some("a")
+        );
+        balancer
+            .round_robin_cursor
+            .store(usize::MAX, Ordering::Relaxed);
+        assert_eq!(
+            balancer
+                .select_round_robin(&proxies, &state)
+                .await
+                .as_deref(),
+            Some("a")
+        );
+        assert_eq!(balancer.round_robin_cursor.load(Ordering::Relaxed), 1);
+    }
 
-        // Should cycle through a, b, c, a, b, c, ...
-        assert_eq!(balancer.select_round_robin(&refs), Some("a".to_string()));
-        assert_eq!(balancer.select_round_robin(&refs), Some("b".to_string()));
-        assert_eq!(balancer.select_round_robin(&refs), Some("c".to_string()));
-        assert_eq!(balancer.select_round_robin(&refs), Some("a".to_string()));
+    #[tokio::test]
+    async fn round_robin_does_not_starve_healthy_peers_during_recurring_outages() {
+        let balancer = LoadBalancer::new();
+        let state = StateStore::new_for_testing();
+        let proxies =
+            ["edge-a", "steady-b", "steady-c", "edge-d"].map(|id| make_proxy(id, None, 100));
+        // On even turns all peers qualify. On odd turns only B and C do.
+        // A global counter modulo the filtered length routes A,C,C,C forever.
+        for turn in 0..40 {
+            for id in ["edge-a", "edge-d"] {
+                state
+                    .record_health_check(id, turn % 2 == 0, None, None, 1)
+                    .await;
+            }
+            let selected = balancer
+                .select_proxy(LoadBalanceStrategy::RoundRobin, &proxies, &state, None)
+                .await;
+            let expected = match turn {
+                0 => "edge-a",
+                n if n % 2 == 1 => "steady-b",
+                _ => "steady-c",
+            };
+            assert_eq!(selected.as_deref(), Some(expected), "turn {turn}");
+        }
+        let stats = balancer.get_stats();
+        assert_eq!(stats.selections["steady-b"], 20);
+        assert_eq!(stats.selections["steady-c"], 19);
+        assert_eq!(stats.total, 40);
     }
 
     #[test]
@@ -983,13 +1055,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_empty_proxies() {
+    #[tokio::test]
+    async fn test_empty_proxies() {
         let balancer = LoadBalancer::new();
+        let state = StateStore::new_for_testing();
         let refs: Vec<&ProxyConfig> = vec![];
 
         assert_eq!(balancer.select_single(None, &refs), None);
-        assert_eq!(balancer.select_round_robin(&refs), None);
+        assert_eq!(balancer.select_round_robin(&[], &state).await, None);
         assert_eq!(balancer.select_weighted(&refs), None);
     }
 
@@ -1237,7 +1310,7 @@ mod tests {
         assert_eq!(s3, Some("proxy-a".to_string())); // cycles back
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_concurrent_round_robin() {
         use crate::state::StateStore;
         use std::sync::Arc;
@@ -1301,9 +1374,10 @@ mod tests {
         assert_eq!(counts.get("proxy-c"), Some(&33));
     }
 
-    #[test]
-    fn test_single_proxy_always_selected() {
+    #[tokio::test]
+    async fn test_single_proxy_always_selected() {
         let balancer = LoadBalancer::new();
+        let state = StateStore::new_for_testing();
         let proxies = [make_proxy("only-one", None, 100)];
         let refs: Vec<_> = proxies.iter().collect();
 
@@ -1314,7 +1388,7 @@ mod tests {
                 Some("only-one".to_string())
             );
             assert_eq!(
-                balancer.select_round_robin(&refs),
+                balancer.select_round_robin(&proxies, &state).await,
                 Some("only-one".to_string())
             );
             assert_eq!(

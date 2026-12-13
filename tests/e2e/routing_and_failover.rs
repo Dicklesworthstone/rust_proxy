@@ -2411,6 +2411,64 @@ async fn daemon_load_balancing_routes_without_samples_and_with_boundary_weights(
     Ok(())
 }
 
+/// A failed proxy must not take the next healthy proxy's turn with it.
+/// Check every CONNECT, since aggregate counts hide a skipped turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn round_robin_keeps_the_next_healthy_turn_through_exclusion_and_recovery() -> Result<()> {
+    require_non_root();
+    let primary = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let secondary = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let third = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    let home = failover_config(primary.port, secondary.port, port)?;
+    let path = runtime_config_path(&home);
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
+    let mut peer = config["proxies"][1].clone();
+    peer["id"] = "third".into();
+    peer["url"] = format!("http://{}", third.addr).into();
+    peer["priority"] = 200.into();
+    config["proxies"]
+        .as_array_mut()
+        .context("proxy fixture")?
+        .push(peer);
+    config["settings"]["load_balance_strategy"] = "round_robin".into();
+    config["settings"]["consecutive_failures_threshold"] = 1.into();
+    std::fs::write(path, toml::to_string(&config)?)?;
+    let mut daemon = spawn_runtime_daemon(&home)?;
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let counts = || [&primary, &secondary, &third].map(client_connect_count);
+    for (phase, expected) in [
+        ("healthy", &[[1, 0, 0]][..]),
+        ("unhealthy", &[[1, 1, 0], [1, 1, 1]][..]),
+        ("healthy", &[[2, 1, 1], [2, 2, 1], [2, 2, 2]][..]),
+    ] {
+        primary.set_behavior(if phase == "healthy" {
+            MockBehavior::TunnelEcho
+        } else {
+            MockBehavior::Failing {
+                error: MockError::AuthRequired,
+            }
+        });
+        wait_runtime(&home, &mut daemon, |status| {
+            let health = &status["daemon"]["snapshot"]["proxy_health"];
+            status["daemon_running"] == true
+                && health["primary"]["health_status"] == phase
+                && health["secondary"]["health_status"] == "healthy"
+                && health["third"]["health_status"] == "healthy"
+        })
+        .await?;
+        for &expected_counts in expected {
+            anyhow::ensure!(
+                drive_tunnel(address, Duration::from_secs(3)).await?,
+                "round-robin tunnel failed"
+            );
+            assert_eq!(counts(), expected_counts, "primary {phase}");
+        }
+    }
+    assert!(graceful_shutdown(&mut daemon.0)?.success());
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn weighted_outage_never_revives_zero_weight_and_reloads_preserve_eligibility() -> Result<()>
 {

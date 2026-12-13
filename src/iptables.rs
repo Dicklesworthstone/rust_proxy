@@ -4803,10 +4803,8 @@ wait
                                 &exclusions,
                             )
                         };
-                        let rejected = matches!(
-                            fault,
-                            "already-present" | "remove-rule" | "replace-marker"
-                        );
+                        let rejected =
+                            matches!(fault, "already-present" | "remove-rule" | "replace-marker");
                         assert_eq!(
                             result.is_err(),
                             rejected,
@@ -4879,9 +4877,8 @@ wait
         fn racing_spawn(program: &str, args: &[&str], payload: Option<&str>) -> Result<String> {
             if program == "iptables-restore"
                 && payload.is_some_and(|transaction| {
-                    transaction.contains(
-                        "-A OWNED -m comment --comment rust_proxy:v1:owned_targets ",
-                    )
+                    transaction
+                        .contains("-A OWNED -m comment --comment rust_proxy:v1:owned_targets ")
                 })
             {
                 FIREWALL_MODEL.with(|slot| {
@@ -4921,7 +4918,10 @@ wait
                         Ok(())
                     })
                 });
-                assert!(result.is_err(), "{fault} must reject acquisition publication");
+                assert!(
+                    result.is_err(),
+                    "{fault} must reject acquisition publication"
+                );
                 assert_eq!(
                     checkpoints.borrow().last(),
                     Some(&RoutingAcquisition::BothSets),
