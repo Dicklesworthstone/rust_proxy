@@ -300,8 +300,8 @@ impl InventoryFixture {
         let iptables = format!(
             r#"#!/bin/sh
 case "$*" in
-    '-t nat -S INVENTORY_CHAIN') exec /bin/cat "${{0%/*}}/chain.rules" ;;
-    '-t nat -S OUTPUT') printf '%s\n' '-P OUTPUT ACCEPT' '-A OUTPUT -j INVENTORY_CHAIN' ;;
+    '--wait 2 -t nat -S INVENTORY_CHAIN') exec /bin/cat "${{0%/*}}/chain.rules" ;;
+    '--wait 2 -t nat -S OUTPUT') printf '%s\n' '-P OUTPUT ACCEPT' '-A OUTPUT -j INVENTORY_CHAIN' ;;
     '-t nat -C INVENTORY_CHAIN -p tcp -m set --match-set inventory_targets dst -j REDIRECT --to-ports {port}') exit 0 ;;
     *) printf 'unexpected iptables inspection: %s\n' "$*" >&2; exit 64 ;;
 esac

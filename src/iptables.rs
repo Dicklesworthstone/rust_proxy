@@ -471,6 +471,13 @@ fn spawn_with_limits(
 
     // ubs:ignore[rust.security.command-executable] — private callers choose literal iptables/ipset; config data is passed only as argv.
     let mut command = Command::new(program);
+    // Legacy xtables serializes even read-only listings. A simultaneous
+    // status query must not abort startup, invalidate a live generation, or
+    // prevent jump removal. Wait inside the helper so a mutation is never
+    // replayed. The enclosing operation deadline still bounds this wait.
+    if program == "iptables" && args.starts_with(&["-t", "nat"]) {
+        command.args(["--wait", "2"]);
+    }
     command.args(args).env("LC_ALL", "C").process_group(0);
     command.stdin(if stdin_payload.is_some() {
         Stdio::piped()

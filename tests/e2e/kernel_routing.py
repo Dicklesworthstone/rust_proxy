@@ -541,6 +541,38 @@ def qualify_foreign_acquisition(binary, env, config, baseline, mode):
     print(f"PASS {mode} foreign chain preserved through acquisition and cleanup refusal", flush=True)
 
 
+def qualify_legacy_inspection_wait(binary, env, daemon):
+    # This is the private /run mounted by isolated(). Hold the actual legacy
+    # lock until the status helper has opened it, then let that same command
+    # finish. A failed inspection must never be accepted as a successful one.
+    with Path(env["XTABLES_LOCKFILE"]).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with subprocess.Popen([binary, "status", "--json"], env=env, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as status:
+            def inspecting():
+                for children in Path(f"/proc/{status.pid}/task").glob("*/children"):
+                    try:
+                        for pid in children.read_text().split():
+                            for fd in Path(f"/proc/{pid}/fd").iterdir():
+                                if os.path.samestat(fd.stat(), os.fstat(lock.fileno())):
+                                    return True
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                return False
+
+            try:
+                wait_for(status, "status inspection waiting for xtables", inspecting)
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            output, errors = status.communicate(timeout=8)
+            require(status.returncode == 0, f"legacy status failed: {errors}")
+            observed = json.loads(output)
+            require(observed["rules_active"] is True
+                    and observed["daemon"]["snapshot"]["identity"]["pid"] == daemon.pid,
+                    "legacy inspection lost the live generation during lock contention")
+    print("PASS legacy inspection waits for the xtables lock", flush=True)
+
+
 def qualify_publication_race(binary, env, config, baseline, phase, scenario_prefix=""):
     scenario = f"{scenario_prefix}publication-{phase}"
     chain, ipset, _ = FIRST
@@ -559,6 +591,8 @@ def qualify_publication_race(binary, env, config, baseline, phase, scenario_pref
                         return (status["daemon_running"] and status["rules_active"]
                                 and status["daemon"]["snapshot"]["identity"]["pid"] == daemon.pid)
                     wait_for(daemon, "routing before concurrent publication", ready)
+                    if scenario_prefix == "legacy-":
+                        qualify_legacy_inspection_wait(binary, env, daemon)
                     exchange("selected.test", UPSTREAM, "target forwarding before publication race")
                     (fixture / "armed").touch()
                     # A different literal upstream changes the exclusion list.
@@ -614,6 +648,9 @@ def qualify_publication_race(binary, env, config, baseline, phase, scenario_pref
                 if daemon.poll() is None:
                     daemon.kill()
                     daemon.wait(timeout=3)
+                if sys.exc_info()[0]:
+                    daemon_log.seek(0)
+                    print(daemon_log.read(), file=sys.stderr)
 
 
 def qualify_acquisition_crash(binary, env, config, log, baseline, changed, scenario_prefix=""):
