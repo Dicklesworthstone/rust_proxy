@@ -6535,8 +6535,9 @@ async fn ping_generation<P, F>(
 async fn ping_proxy(host: &str, port: u16, timeout_ms: u64) -> Result<f64> {
     let timeout = util::format_timeout(timeout_ms)?;
     let start = Instant::now();
-    let connect = proxy::connect_latency_tcp(host, port);
-    let stream = tokio::time::timeout(timeout, connect)
+    let deadline = start.checked_add(timeout).context("Invalid ping timeout")?;
+    let connect = proxy::connect_latency_tcp_until(host, port, deadline);
+    let stream = tokio::time::timeout_at(deadline, connect)
         .await
         .context("Ping timed out")??;
     drop(stream);

@@ -25,6 +25,21 @@ use crate::state::{RuntimeState, StateStore, TrafficRecorder};
 const TRY_ALL_TIMEOUT_PER_PROXY_SECS: u64 = 10;
 const CONNECT_HEADER_LIMIT: usize = 16 * 1024;
 const MAX_CONNECTIONS: usize = 256;
+const MAX_PARALLEL_ADDRESSES: usize = 4;
+const MAX_ADDRESS_DELAY: Duration = Duration::from_millis(250);
+
+fn tcp_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_secs(5)
+}
+
+/// A probe or a failover candidate may have less time left than one normal
+/// stagger. Spend at most half the remaining budget filling the initial
+/// window, leaving time for the last socket to complete its operation.
+fn address_launch_delay(deadline: tokio::time::Instant, alternatives: usize) -> Duration {
+    let slots = alternatives.clamp(1, MAX_PARALLEL_ADDRESSES - 1) as u32;
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    MAX_ADDRESS_DELAY.min(remaining / 2 / slots)
+}
 
 /// A published firewall generation determines which unmarked IPv4 dials are
 /// safe. DNS may change between refresh and connection establishment; a newly
@@ -100,20 +115,29 @@ enum ConnectionPurpose {
 /// forwarding keeps the address inventory through CONNECT establishment.
 #[cfg(test)]
 pub async fn connect_daemon_tcp(host: &str, port: u16) -> Result<TcpStream> {
-    connect_daemon_tcp_for(host, port, ConnectionPurpose::Forwarding).await
+    connect_daemon_tcp_for(host, port, ConnectionPurpose::Forwarding, tcp_deadline()).await
 }
 
 /// Keep health and diagnostic DNS work out of the capacity reserved for tunnels,
 /// while retaining exactly the daemon's socket marks and routing exclusions.
 #[cfg(test)]
 pub(crate) async fn connect_probe_tcp(host: &str, port: u16) -> Result<TcpStream> {
-    connect_daemon_tcp_for(host, port, ConnectionPurpose::Probe).await
+    connect_daemon_tcp_for(host, port, ConnectionPurpose::Probe, tcp_deadline()).await
+}
+
+#[cfg(test)]
+pub(crate) async fn connect_latency_tcp(host: &str, port: u16) -> Result<TcpStream> {
+    connect_latency_tcp_until(host, port, tcp_deadline()).await
 }
 
 /// Latency sampling shares the daemon's routing safety and address fallback,
 /// but its native DNS work cannot consume health or forwarding reservations.
-pub(crate) async fn connect_latency_tcp(host: &str, port: u16) -> Result<TcpStream> {
-    connect_daemon_tcp_for(host, port, ConnectionPurpose::Latency).await
+pub(crate) async fn connect_latency_tcp_until(
+    host: &str,
+    port: u16,
+    deadline: tokio::time::Instant,
+) -> Result<TcpStream> {
+    connect_daemon_tcp_for(host, port, ConnectionPurpose::Latency, deadline).await
 }
 
 async fn resolve_daemon_endpoint(
@@ -137,9 +161,10 @@ async fn connect_daemon_tcp_for(
     host: &str,
     port: u16,
     purpose: ConnectionPurpose,
+    deadline: tokio::time::Instant,
 ) -> Result<TcpStream> {
     let (addresses, policy) = resolve_daemon_endpoint(host, port, purpose).await?;
-    connect_approved_addresses(addresses, &policy).await
+    connect_approved_addresses_until(addresses, &policy, deadline).await
 }
 
 /// Preserve the same DNS and firewall generation after the first TCP success.
@@ -155,9 +180,10 @@ async fn connect_daemon_upstream(
     host: &str,
     port: u16,
     purpose: ConnectionPurpose,
+    deadline: tokio::time::Instant,
 ) -> Result<ConnectedUpstream> {
     let (addresses, policy) = resolve_daemon_endpoint(host, port, purpose).await?;
-    connect_approved_upstream(addresses, &policy).await
+    connect_approved_upstream_until(addresses, &policy, deadline).await
 }
 
 /// A health probe succeeds only when its complete operation succeeds. Keep
@@ -174,9 +200,13 @@ where
     Fut: std::future::Future<Output = Result<T>> + Send,
 {
     tokio::time::timeout_at(deadline, async {
-        let connected =
-            connect_daemon_upstream(&upstream.host, upstream.port, ConnectionPurpose::Probe)
-                .await?;
+        let connected = connect_daemon_upstream(
+            &upstream.host,
+            upstream.port,
+            ConnectionPurpose::Probe,
+            deadline,
+        )
+        .await?;
         run_upstream_attempts(
             connected,
             deadline,
@@ -204,7 +234,8 @@ where
 {
     tokio::time::timeout_at(deadline, async {
         let connected =
-            connect_approved_upstream(addresses, &DaemonSocketPolicy::default()).await?;
+            connect_approved_upstream_until(addresses, &DaemonSocketPolicy::default(), deadline)
+                .await?;
         run_upstream_attempts(
             connected,
             deadline,
@@ -217,12 +248,13 @@ where
     .context("Proxy health probe timed out")?
 }
 
-async fn connect_approved_upstream(
+async fn connect_approved_upstream_until(
     addresses: Vec<SocketAddr>,
     policy: &DaemonSocketPolicy,
+    deadline: tokio::time::Instant,
 ) -> Result<ConnectedUpstream> {
     let candidates = approved_endpoints(addresses, policy)?;
-    let socket = connect_resolved(&candidates, policy.mark).await?;
+    let socket = connect_resolved(&candidates, policy.mark, deadline).await?;
     let alternatives = if candidates.len() == 1 {
         VecDeque::new()
     } else {
@@ -242,19 +274,29 @@ async fn connect_approved_upstream(
     })
 }
 
-/// Supplemental CLI probes intentionally use ordinary direct sockets, while
-/// sharing the probe resolver quota and address fallback behavior.
+#[cfg(test)]
 pub(crate) async fn connect_direct_tcp(host: &str, port: u16) -> Result<TcpStream> {
-    let addresses = crate::dns::lookup_probe_socket_addrs(host, port).await?;
-    connect_approved_addresses(addresses, &DaemonSocketPolicy::default()).await
+    connect_direct_tcp_until(host, port, tcp_deadline()).await
 }
 
-async fn connect_approved_addresses(
+/// Supplemental CLI probes intentionally use ordinary direct sockets, while
+/// sharing the probe resolver quota and address fallback behavior.
+pub(crate) async fn connect_direct_tcp_until(
+    host: &str,
+    port: u16,
+    deadline: tokio::time::Instant,
+) -> Result<TcpStream> {
+    let addresses = crate::dns::lookup_probe_socket_addrs(host, port).await?;
+    connect_approved_addresses_until(addresses, &DaemonSocketPolicy::default(), deadline).await
+}
+
+async fn connect_approved_addresses_until(
     addresses: Vec<SocketAddr>,
     policy: &DaemonSocketPolicy,
+    deadline: tokio::time::Instant,
 ) -> Result<TcpStream> {
     let candidates = approved_endpoints(addresses, policy)?;
-    connect_resolved(&candidates, policy.mark).await
+    connect_resolved(&candidates, policy.mark, deadline).await
 }
 
 fn canonical_endpoint(address: SocketAddr) -> SocketAddr {
@@ -328,15 +370,18 @@ fn interleave_addresses(
 // success wins *before* any CONNECT, authentication, or application bytes
 // are sent. Dropping these futures closes losing sockets on success or on
 // cancellation by the caller's existing overall deadline.
-async fn connect_resolved(addresses: &[SocketAddr], mark: u32) -> Result<TcpStream> {
-    const ADDRESS_DELAY: Duration = Duration::from_millis(250);
-    const MAX_PARALLEL_ADDRESSES: usize = 4;
+async fn connect_resolved(
+    addresses: &[SocketAddr],
+    mark: u32,
+    deadline: tokio::time::Instant,
+) -> Result<TcpStream> {
     let (&first, remaining) = addresses
         .split_first()
         .context("Upstream resolved to no socket addresses")?;
     if remaining.is_empty() {
         return dial_address(first, mark).await;
     }
+    let address_delay = address_launch_delay(deadline, remaining.len());
     let mut candidates = interleave_addresses(first, remaining.iter().copied());
     let mut pending: VecDeque<(
         SocketAddr,
@@ -383,7 +428,7 @@ async fn connect_resolved(addresses: &[SocketAddr], mark: u32) -> Result<TcpStre
                         pending.remove(replacement);
                     }
                     pending.push_back((address, Box::pin(dial_address(address, mark))));
-                    next_launch = tokio::time::Instant::now() + ADDRESS_DELAY;
+                    next_launch = tokio::time::Instant::now() + address_delay;
                 }
             }
             else => return Err(last_error.unwrap_or_else(|| anyhow!("Upstream resolved to no socket addresses"))),
@@ -1677,7 +1722,7 @@ async fn connect_tunnel_once(
     deadline: tokio::time::Instant,
 ) -> Result<(UpstreamStream, Vec<u8>)> {
     // TCP retries retain the endpoint's approved alternatives for CONNECT.
-    let connected = connect_with_retry(upstream, retry_config, purpose).await?;
+    let connected = connect_with_retry(upstream, retry_config, purpose, deadline).await?;
     finish_upstream_tunnel(connected, upstream, target_host, target_port, deadline).await
 }
 
@@ -1848,8 +1893,6 @@ where
     F: Fn(TcpStream) -> Fut + Clone + Send,
     Fut: std::future::Future<Output = Result<T>> + Send,
 {
-    const ADDRESS_DELAY: Duration = Duration::from_millis(250);
-    const MAX_PARALLEL_TUNNELS: usize = 4;
     const FALLBACK_ADDRESS_BUDGET: Duration = Duration::from_secs(1);
     let ConnectedUpstream {
         socket,
@@ -1867,7 +1910,7 @@ where
     // Other sockets also retain their deadline unless queued addresses need
     // their slots; a drained queue never imposes a separate response timeout.
     let selected = socket.peer_addr()?;
-    let mut pending = VecDeque::with_capacity(MAX_PARALLEL_TUNNELS);
+    let mut pending = VecDeque::with_capacity(MAX_PARALLEL_ADDRESSES);
     pending.push_back((
         pending_upstream_attempt(
             std::future::ready(Ok(socket)),
@@ -1878,10 +1921,12 @@ where
         selected,
         None::<tokio::time::Instant>,
     ));
-    let mut next_launch = tokio::time::Instant::now() + ADDRESS_DELAY;
+    // TCP and DNS have already consumed part of the caller's budget.
+    let address_delay = address_launch_delay(deadline, alternatives.len());
+    let mut next_launch = tokio::time::Instant::now() + address_delay;
     let mut last_error = None;
     loop {
-        let recycle = if !alternatives.is_empty() && pending.len() == MAX_PARALLEL_TUNNELS {
+        let recycle = if !alternatives.is_empty() && pending.len() == MAX_PARALLEL_ADDRESSES {
             let mut protected_families = [false; 2];
             pending
                 .iter()
@@ -1918,7 +1963,7 @@ where
                 }
             }
             _ = tokio::time::sleep_until(next_launch),
-                if !alternatives.is_empty() && pending.len() < MAX_PARALLEL_TUNNELS =>
+                if !alternatives.is_empty() && pending.len() < MAX_PARALLEL_ADDRESSES =>
             {
                 if let Some(address) = alternatives.pop_front() {
                     // Record when this slot may be reused under pressure.
@@ -1942,7 +1987,7 @@ where
                         address,
                         Some(recycle_at),
                     ));
-                    next_launch = tokio::time::Instant::now() + ADDRESS_DELAY;
+                    next_launch = tokio::time::Instant::now() + address_delay;
                 }
             }
             _ = tokio::time::sleep_until(recycle.map_or(deadline, |(_, at)| at)),
@@ -2137,6 +2182,7 @@ async fn connect_with_retry(
     upstream: &UpstreamProxy,
     config: &RetryConfig,
     purpose: ConnectionPurpose,
+    deadline: tokio::time::Instant,
 ) -> Result<ConnectedUpstream> {
     let host = upstream.host.as_str();
     let port = upstream.port;
@@ -2144,9 +2190,10 @@ async fn connect_with_retry(
     let mut backoff_ms = config.initial_backoff_ms;
 
     for attempt in 0..=config.max_retries {
-        let connected = tokio::time::timeout(
-            Duration::from_secs(5),
-            connect_daemon_upstream(host, port, purpose),
+        let attempt_deadline = tcp_deadline();
+        let connected = tokio::time::timeout_at(
+            attempt_deadline,
+            connect_daemon_upstream(host, port, purpose, deadline.min(attempt_deadline)),
         )
         .await
         .context("Upstream TCP connect timed out")
@@ -3246,6 +3293,20 @@ mod tests {
         }
     }
 
+    async fn connect_approved_upstream(
+        addresses: Vec<SocketAddr>,
+        policy: &DaemonSocketPolicy,
+    ) -> Result<ConnectedUpstream> {
+        connect_approved_upstream_until(addresses, policy, tcp_deadline()).await
+    }
+
+    async fn connect_approved_addresses(
+        addresses: Vec<SocketAddr>,
+        policy: &DaemonSocketPolicy,
+    ) -> Result<TcpStream> {
+        connect_approved_addresses_until(addresses, policy, tcp_deadline()).await
+    }
+
     async fn address_pool(count: u8) -> Result<(Vec<TcpListener>, Vec<SocketAddr>)> {
         let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let port = first.local_addr()?.port();
@@ -3311,6 +3372,83 @@ mod tests {
                 .with_no_client_auth(),
         );
         Ok((server, client))
+    }
+
+    #[tokio::test]
+    async fn short_probe_deadline_reaches_fourth_address_after_stalled_tcp_connects() -> Result<()>
+    {
+        let mut blocked = Vec::new();
+        for _ in 0..3 {
+            blocked.push(saturated_listener().await);
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let expected = listener.local_addr()?;
+        let mut addresses: Vec<_> = blocked.iter().map(|peer| peer.2).collect();
+        addresses.push(expected);
+        // Three fixed 250 ms delays would consume the entire probe before
+        // attempting the only reachable address.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+        let socket =
+            probe_resolved_upstream_addresses(
+                addresses,
+                deadline,
+                |socket| async move { Ok(socket) },
+            )
+            .await?;
+        assert_eq!(socket.peer_addr()?, expected);
+        assert_approved_socket_relays(socket, &listener, b"short TCP probe").await
+    }
+
+    #[tokio::test]
+    async fn short_probe_deadline_reaches_fourth_address_after_stalled_tls() -> Result<()> {
+        let (listeners, addresses) = address_pool(4).await?;
+        let expected = addresses[3];
+        let mut upstream = address_pool_upstream(expected.port());
+        upstream.host = "localhost".into();
+        upstream.tls = true;
+        let (server, client) = tls_upstream_fixture()?;
+        let mut peers = JoinSet::new();
+        for listener in listeners {
+            let server = server.clone();
+            peers.spawn(async move {
+                let (mut socket, _) = listener.accept().await?;
+                if socket.local_addr()? == expected {
+                    let mut tls = tokio_rustls::TlsAcceptor::from(server)
+                        .accept(socket)
+                        .await?;
+                    read_address_connect(&mut tls).await?;
+                    tls.write_all(b"HTTP/1.1 200 Established\r\n\r\n").await?;
+                    tls.flush().await?;
+                } else {
+                    // Each losing socket must close after sending only TLS.
+                    let mut wire = Vec::new();
+                    socket.read_to_end(&mut wire).await?;
+                    assert_eq!(wire.first(), Some(&22));
+                    assert!(!wire.windows(8).any(|bytes| bytes == b"CONNECT "));
+                }
+                Ok::<_, anyhow::Error>(())
+            });
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+        let (socket, _) = probe_resolved_upstream_addresses(addresses, deadline, |socket| async {
+            let transport = upgrade_proxy_socket_with_config(
+                socket,
+                &upstream,
+                std::future::ready(Ok(client.clone())),
+            )
+            .await?;
+            connect_proxy_on_transport(transport, &upstream, "target.invalid", 443).await
+        })
+        .await?;
+        assert_eq!(socket.peer_addr()?, expected);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(result) = peers.join_next().await {
+                result??;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
     }
 
     #[tokio::test]
@@ -4463,9 +4601,11 @@ mod tests {
         let working = TcpListener::bind("127.0.0.1:0").await?;
         // Every slot is stalled before the usable address gets a turn.
         let candidates = [stalled, stalled, stalled, stalled, working.local_addr()?];
-        let mut client =
-            tokio::time::timeout(Duration::from_secs(4), connect_resolved(&candidates, 0))
-                .await??;
+        let mut client = tokio::time::timeout(
+            Duration::from_secs(4),
+            connect_resolved(&candidates, 0, tcp_deadline()),
+        )
+        .await??;
         assert_eq!(client.peer_addr()?, working.local_addr()?);
         client.write_all(b"working").await?;
         let (mut server, _) = working.accept().await?;
@@ -4638,6 +4778,7 @@ mod tests {
                     max_backoff_ms: 20,
                 },
                 ConnectionPurpose::Forwarding,
+                tcp_deadline(),
             ),
         )
         .await

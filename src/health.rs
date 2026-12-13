@@ -15,7 +15,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
-use tokio::time::{timeout, Instant};
+use tokio::time::Instant;
 
 /// Bound simultaneous sockets without letting a silent proxy delay its peers.
 pub(crate) const MAX_CONCURRENT_HEALTH_CHECKS: usize = 32;
@@ -281,7 +281,9 @@ pub async fn check_target_reachable(
     };
     // Use the same bounded resolver and address racing as forwarding without
     // selecting a proxy or inheriting the daemon's firewall socket policy.
-    let result = timeout(timeout_dur, crate::proxy::connect_direct_tcp(host, port)).await;
+    let deadline = start + timeout_dur;
+    let connect = crate::proxy::connect_direct_tcp_until(host, port, deadline);
+    let result = tokio::time::timeout_at(deadline, connect).await;
     let latency_ms = start.elapsed().as_millis() as f64;
     match result {
         Ok(Ok(_)) => HealthCheckResult {
@@ -1443,6 +1445,7 @@ mod tests {
     use crate::config::ProxyAuth;
     use base64::Engine as _;
     use tokio::io::AsyncReadExt;
+    use tokio::time::timeout;
 
     /// Existing first-sweep assertions drive the same production scheduler.
     /// Only this harness stops after each proxy has published once; admission,
