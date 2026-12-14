@@ -5918,7 +5918,7 @@ async fn routing_owner_loop(
             // Explicit intent works for load balancing too, where an absent
             // active_proxy can be a valid running configuration. Kernel
             // absence alone must never be mislabeled intentional shutdown.
-            let upstream_outcomes = match upstream_outcomes {
+            let mut upstream_outcomes = match upstream_outcomes {
                 Ok(outcomes) => outcomes,
                 Err(error) => {
                     tracing::warn!(%error, "Routing refresh rejected; keeping applied configuration");
@@ -5929,6 +5929,7 @@ async fn routing_owner_loop(
                     continue;
                 }
             };
+            let upstream_dns = std::mem::take(&mut upstream_outcomes.upstream_dns);
             if let Err(error) = context.commit_routes(
                 &cfg,
                 &mut targets,
@@ -5954,6 +5955,10 @@ async fn routing_owner_loop(
                     "Cannot publish the committed daemon socket policy: {error}"
                 ))
             })?;
+            // Rejected or superseded stages never populate fallback. This
+            // accepted native observation keeps its original age, and its
+            // addresses are now covered by the committed socket policy.
+            upstream_dns.publish();
         }
         let sources = targets
             .snapshot_sources()
@@ -6427,7 +6432,7 @@ async fn run_daemon() -> Result<()> {
     // Unmarked production sockets still require every upstream exclusion.
     // An independently exempt daemon can retain a failed backup as stale,
     // provided at least one upstream has a known route for usable startup.
-    let upstream_outcomes = tokio::select! {
+    let mut upstream_outcomes = tokio::select! {
         outcomes = upstream_source_outcomes(&config) => outcomes?,
         _ = sigint.recv() => return Ok(()),
         _ = sigterm.recv() => return Ok(()),
@@ -6566,7 +6571,7 @@ async fn run_daemon() -> Result<()> {
             |success| history.source_boot_nanos(success),
         )
     });
-    let (mut target_inventory, recovered_upstreams) = match recovered {
+    let (mut target_inventory, mut recovered_upstreams) = match recovered {
         Some(Ok(inventories)) => inventories,
         Some(Err(error)) => {
             tracing::warn!(%error, "Ignoring invalid historical source members; startup requires fresh source answers");
@@ -6574,6 +6579,22 @@ async fn run_daemon() -> Result<()> {
         }
         None => (RouteInventory::default(), RouteInventory::default()),
     };
+    let mut upstream_dns = std::mem::take(&mut upstream_outcomes.upstream_dns);
+    let mut restart_seeds = match restart_history.as_ref() {
+        Some(history) => restart_dns_seeds(
+            &config,
+            &history.prior_config,
+            &recovered_upstreams,
+            |success| history.source_age(success),
+        )?,
+        None => Vec::new(),
+    };
+    reserve_startup_upstream_dns(
+        &config,
+        &mut upstream_dns,
+        &mut recovered_upstreams,
+        &mut restart_seeds,
+    )?;
     let (upstream_inventory, upstream_excludes) = stage_upstream_outcomes(
         &recovered_upstreams,
         upstream_outcomes,
@@ -6629,12 +6650,7 @@ async fn run_daemon() -> Result<()> {
         // DNS failure. Seed only matching old/current endpoints after the
         // current firewall generation and socket policy have been verified.
         // Any failure still unwinds through DaemonResources before readiness.
-        for seed in restart_dns_seeds(
-            &config,
-            &history.prior_config,
-            &recovered_upstreams,
-            |success| history.source_age(success),
-        )? {
+        for seed in restart_seeds {
             anyhow::ensure!(
                 history
                     .source_age(seed.succeeded_at)
@@ -6655,6 +6671,10 @@ async fn run_daemon() -> Result<()> {
             tracing::warn!(host = %seed.host, port = seed.port, age_secs = seed.minimum_age.as_secs(), "Restart retained a recent upstream DNS answer after fresh resolution failed");
         }
     }
+    // Startup discovery must help the first connection, even with probes
+    // disabled. Publish only after admission and all historical age checks;
+    // the shared endpoint budget reserved capacity for these native answers.
+    upstream_dns.publish();
     let initial_sources = target_inventory
         .snapshot_sources()
         .into_iter()
@@ -7265,6 +7285,7 @@ type SourceOutcome = (RouteSource, Result<HashSet<String>>);
 struct SourceOutcomes {
     outcomes: Vec<SourceOutcome>,
     observations: HashMap<RouteSource, routing::SourceObservation>,
+    upstream_dns: dns::UpstreamDnsPublication,
 }
 
 impl SourceOutcomes {
@@ -7605,6 +7626,41 @@ fn restart_dns_seeds(
     Ok(seeds)
 }
 
+fn select_startup_dns_endpoints(
+    config: &AppConfig,
+    eligible: &HashSet<(String, u16)>,
+) -> Result<HashSet<(String, u16)>> {
+    Ok(upstream_source_endpoints(config)?
+        .into_iter()
+        .filter(|endpoint| eligible.contains(endpoint))
+        .take(dns::MAX_CACHED_UPSTREAMS)
+        .collect())
+}
+
+/// Native discovery and optional restart history share one cache. Reserve
+/// exact endpoints together, with the active proxy first, before admitting
+/// recovered routes. Otherwise backup history could consume every slot and
+/// either reject a usable startup or leave its freshly resolved active proxy
+/// unable to serve the first connection during a subsequent DNS outage.
+fn reserve_startup_upstream_dns(
+    config: &AppConfig,
+    native: &mut dns::UpstreamDnsPublication,
+    recovered: &mut RouteInventory,
+    seeds: &mut Vec<RestartDnsSeed>,
+) -> Result<()> {
+    let mut eligible = native.cacheable_endpoints();
+    eligible.extend(seeds.iter().map(|seed| (seed.host.clone(), seed.port)));
+    let selected = select_startup_dns_endpoints(config, &eligible)?;
+    native.retain_endpoints(&selected);
+    seeds.retain(|seed| selected.contains(&(seed.host.clone(), seed.port)));
+    let retained_hosts: HashSet<_> = seeds.iter().map(|seed| seed.host.as_str()).collect();
+    recovered.sources.retain(|source, _| match source {
+        RouteSource::Upstream(host) => retained_hosts.contains(host.as_str()),
+        _ => false,
+    });
+    Ok(())
+}
+
 impl RouteInventory {
     fn snapshot_inventory(&self, upstreams: &Self) -> routing::AppliedRouteInventory {
         let mut sources: Vec<_> = self
@@ -7714,21 +7770,45 @@ impl RouteInventory {
     }
 }
 
-async fn upstream_source_outcomes(config: &AppConfig) -> Result<SourceOutcomes> {
-    let mut hosts = config
+fn upstream_source_endpoints(config: &AppConfig) -> Result<Vec<(String, u16)>> {
+    let active = config.active_proxy.as_deref();
+    let preferred = config
         .proxies
         .iter()
-        .map(|proxy| proxy::UpstreamProxy::from_config(proxy).map(|proxy| proxy.host))
-        .collect::<Result<Vec<_>>>()?;
-    hosts.sort();
-    hosts.dedup();
-    let report = dns::resolve_parallel(&hosts).await;
+        .filter(|proxy| Some(proxy.id.as_str()) == active);
+    let remaining = config
+        .proxies
+        .iter()
+        .filter(|proxy| Some(proxy.id.as_str()) != active);
+    let mut seen = HashSet::new();
+    let mut endpoints = Vec::new();
+    for configured in preferred.chain(remaining) {
+        let proxy = proxy::UpstreamProxy::from_config(configured)?;
+        let endpoint = (proxy.host, proxy.port);
+        if seen.insert(endpoint.clone()) {
+            endpoints.push(endpoint);
+        }
+    }
+    Ok(endpoints)
+}
+
+async fn upstream_source_outcomes(config: &AppConfig) -> Result<SourceOutcomes> {
+    let endpoints = upstream_source_endpoints(config)?;
+    let (report, upstream_dns) = dns::resolve_upstream_endpoints(&endpoints).await;
     tracing::info!(
         success_ratio = report.success_ratio(),
         total_failure = report.total_failure(),
         "Upstream DNS generation resolved"
     );
-    Ok(upstream_outcomes_from_report(hosts, &report))
+    let mut seen = HashSet::new();
+    let hosts = endpoints
+        .into_iter()
+        .map(|(host, _)| host)
+        .filter(|host| seen.insert(host.clone()))
+        .collect();
+    let mut outcomes = upstream_outcomes_from_report(hosts, &report);
+    outcomes.upstream_dns = upstream_dns;
+    Ok(outcomes)
 }
 
 fn upstream_outcomes_from_report(
@@ -11403,6 +11483,54 @@ mod tests {
             .await?;
             assert_eq!(recovered.as_deref(), Some("previous routing publication"));
             assert_eq!(reads.load(Ordering::SeqCst), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn startup_dns_selection_reserves_active_endpoint_across_native_and_history() -> Result<()> {
+        for shared_host in [false, true] {
+            let mut config = AppConfig {
+                proxies: (0..dns::MAX_CACHED_UPSTREAMS)
+                    .map(|index| {
+                        let host = if shared_host {
+                            "startup-backup.invalid".to_owned()
+                        } else {
+                            format!("startup-backup-{index}.invalid")
+                        };
+                        restart_test_proxy(&format!("backup-{index}"), &host, 3000 + index as u16)
+                    })
+                    .collect(),
+                active_proxy: Some("fresh-active".into()),
+                ..AppConfig::default()
+            };
+            config.proxies.push(restart_test_proxy(
+                "fresh-active",
+                "fresh-startup.invalid",
+                8443,
+            ));
+            config.proxies.push(restart_test_proxy(
+                "duplicate-active",
+                "fresh-startup.invalid",
+                8443,
+            ));
+            let endpoints = upstream_source_endpoints(&config)?;
+            assert_eq!(endpoints[0], ("fresh-startup.invalid".into(), 8443));
+            assert_eq!(endpoints.len(), dns::MAX_CACHED_UPSTREAMS + 1);
+            let eligible: HashSet<_> = endpoints.iter().cloned().collect();
+            let selected = select_startup_dns_endpoints(&config, &eligible)?;
+            assert_eq!(selected.len(), dns::MAX_CACHED_UPSTREAMS);
+            assert!(
+                selected.contains(&endpoints[0]),
+                "historical backups displaced the active native answer"
+            );
+            assert!(!selected.contains(endpoints.last().unwrap()));
+            // Choosing a failed historical endpoint as active has the same
+            // priority; a large native backup pool cannot displace it either.
+            config.active_proxy = Some(format!("backup-{}", dns::MAX_CACHED_UPSTREAMS - 1));
+            let selected = select_startup_dns_endpoints(&config, &eligible)?;
+            assert!(selected.contains(endpoints.last().unwrap()));
+            assert!(!selected.contains(&endpoints[0]));
         }
         Ok(())
     }

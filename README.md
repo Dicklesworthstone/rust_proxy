@@ -1056,6 +1056,14 @@ capped at half the caller's remaining connection budget, so a resolver outage
 leaves time to establish the tunnel. Without a usable saved answer, the usual
 resolver and connection deadlines apply.
 
+Successful upstream discovery during startup, reload, and periodic refresh also
+supplies this cache. The first client can therefore use a startup answer during
+a subsequent DNS outage even when health and latency probes are disabled.
+Discovery answers become available only after the matching routing generation
+and socket policy are accepted; rejected or superseded changes cannot replace
+the applied cache. Publication preserves the resolver's original completion
+time, IPv4/IPv6 address order, and IPv6 scope information.
+
 The cache is process-local and bounded to 256 endpoints with at most 64 addresses
 per saved answer. Fresh successful resolution replaces the previous IPv4/IPv6
 answer; a successful empty answer clears it. An answer with more than 64 addresses
@@ -1120,9 +1128,9 @@ discovery succeeds. Startup still verifies its listener and complete current
 firewall generation before readiness. It then seeds the upstream connector's
 bounded cache with only the original allowance remaining. This covers saved
 IPv4 upstream addresses; an older IPv6-only answer has no persisted socket
-address to restore. The selected proxy is prioritized when more historical
-endpoints exist than the 256-entry cache can hold. Unusable optional backups
-continue through the normal partial-upstream admission policy.
+address to restore. Fresh and historical answers share the same 256-endpoint
+budget, with the selected proxy prioritized before optional backups. Unusable
+optional backups continue through the normal partial-upstream admission policy.
 
 ### Degradation timing
 

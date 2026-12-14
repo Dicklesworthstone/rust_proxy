@@ -23,9 +23,10 @@
 //!
 //! NO-CLAIM: these tests prove daemon-path routing/failover behavior through
 //! the test seam only. They make NO claim about ipset/iptables rule placement,
-//! resolver behavior, or exact failover-tick timing — only eventuality and
-//! ordering (some traffic reaches the failing proxy before exclusion; the
-//! surviving proxy serves successful tunnels afterwards).
+//! or exact failover-tick timing — only eventuality and ordering (some traffic
+//! reaches the failing proxy before exclusion; the surviving proxy serves
+//! successful tunnels afterwards). The DNS outage case additionally controls
+//! the native resolver for one upstream hostname with a process-local fixture.
 
 use anyhow::{Context, Result};
 use std::net::SocketAddr;
@@ -391,6 +392,150 @@ fn runtime_signal(daemon: &ManagedDaemon, signal: &str) -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     anyhow::ensure!(output.status.success(), "process control failed");
+    Ok(())
+}
+
+fn upstream_dns_outage_library() -> Result<&'static Path> {
+    use std::io::Write as _;
+    use std::sync::OnceLock;
+
+    static LIBRARY: OnceLock<std::result::Result<PathBuf, String>> = OnceLock::new();
+    let library = LIBRARY.get_or_init(|| {
+        let compile = || -> Result<PathBuf> {
+            let work = TempDir::new()?.keep();
+            let library = work.join("upstream-dns-outage.so");
+            let mut compiler = Command::new("cc")
+                .args([
+                    "-std=c11", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror", "-x",
+                    "c", "-", "-o",
+                ])
+                .arg(&library)
+                .arg("-ldl")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .context("DNS outage fixture requires a working C compiler (cc)")?;
+            compiler
+                .stdin
+                .take()
+                .context("C compiler has no input pipe")?
+                .write_all(include_str!("upstream_dns_outage.c").as_bytes())?;
+            let output = compiler.wait_with_output()?;
+            anyhow::ensure!(
+                output.status.success(),
+                "DNS outage fixture compilation failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(library)
+        };
+        compile().map_err(|error| format!("{error:#}"))
+    });
+    match library {
+        Ok(path) => Ok(path.as_path()),
+        Err(error) => anyhow::bail!("cannot prepare DNS outage fixture: {error}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_discovery_keeps_first_tunnels_usable_during_upstream_dns_outage() -> Result<()> {
+    require_non_root();
+    let alpha = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let beta = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    let home = activation_config("alpha", alpha.port, beta.port, port)?;
+    let host = "discovered-upstream.invalid";
+    let config_path = runtime_config_path(&home);
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&config_path)?)?;
+    for (index, upstream_port) in [alpha.port, beta.port].into_iter().enumerate() {
+        config["proxies"][index]["url"] = format!("http://{host}:{upstream_port}").into();
+    }
+    let settings = config["settings"]
+        .as_table_mut()
+        .context("settings fixture")?;
+    settings.insert("auto_failover".into(), false.into());
+    settings.insert("connect_max_retries".into(), 0.into());
+    std::fs::write(&config_path, toml::to_string(&config)?)?;
+
+    let mode_path = home._temp.path().join("dns-mode");
+    let log_path = home._temp.path().join("dns-lookups.log");
+    let stderr = home._temp.path().join("dns-daemon.stderr.log");
+    let state_dir = home._temp.path().join(".state/rust_proxy");
+    std::fs::write(&mode_path, "ready\n")?;
+    let mut daemon = ManagedDaemon(spawn_daemon_with_env(
+        &home,
+        &stderr,
+        &[
+            (
+                "LD_PRELOAD",
+                upstream_dns_outage_library()?
+                    .to_str()
+                    .context("library path")?,
+            ),
+            ("RUST_PROXY_TEST_DNS_HOST", host),
+            (
+                "RUST_PROXY_TEST_DNS_MODE",
+                mode_path.to_str().context("mode path")?,
+            ),
+            (
+                "RUST_PROXY_TEST_DNS_LOG",
+                log_path.to_str().context("log path")?,
+            ),
+            (
+                "RUST_PROXY_CONFIG",
+                config_path.to_str().context("config path")?,
+            ),
+            (
+                "RUST_PROXY_STATE_DIR",
+                state_dir.to_str().context("state path")?,
+            ),
+        ],
+    )?);
+    // Never probe the proxy listener for readiness: even an empty connection
+    // under this seam would establish a tunnel and warm the connector cache.
+    wait_runtime(&home, &mut daemon, |status| {
+        status["daemon_running"] == true
+    })
+    .await?;
+    assert_eq!(alpha.request_count(), 0);
+    assert_eq!(beta.request_count(), 0);
+    assert_eq!(std::fs::read_to_string(&log_path)?, "ready\n");
+
+    std::fs::write(&mode_path, "outage\n")?;
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    anyhow::ensure!(
+        drive_tunnel(address, Duration::from_secs(3))
+            .await
+            .with_context(|| format!(
+                "first client after resolver outage: {}",
+                read_stderr(&stderr)
+            ))?,
+        "first client lost the startup DNS answer: {}",
+        read_stderr(&stderr)
+    );
+    assert_eq!(client_connect_count(&alpha), 1);
+    assert_eq!(client_connect_count(&beta), 0);
+    assert_eq!(std::fs::read_to_string(&log_path)?, "ready\noutage\n");
+
+    // Both exact hostname/port endpoints were discovered before traffic.
+    // Activating the untouched second port during the outage must use its
+    // own cached socket address rather than borrowing the first proxy's port.
+    runtime_cli(&home, &["activate", "beta"])?;
+    wait_runtime(&home, &mut daemon, |status| {
+        status["effective_proxy"] == "beta"
+    })
+    .await?;
+    anyhow::ensure!(
+        drive_tunnel(address, Duration::from_secs(3)).await?,
+        "second configured endpoint lost the startup DNS answer"
+    );
+    assert_eq!(client_connect_count(&alpha), 1);
+    assert_eq!(client_connect_count(&beta), 1);
+    let lookups = std::fs::read_to_string(&log_path)?;
+    assert_eq!(lookups, "ready\noutage\noutage\n");
+    assert!(graceful_shutdown(&mut daemon.0)?.success());
+    assert!(read_stderr(&stderr).contains("using its last successful answer"));
     Ok(())
 }
 

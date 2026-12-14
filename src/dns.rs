@@ -65,6 +65,12 @@ struct UpstreamDnsObservation {
     epoch: Arc<()>,
 }
 
+#[derive(Clone)]
+struct UpstreamDiscoveryObservation {
+    epoch: Option<Arc<()>>,
+    eviction_generation: u64,
+}
+
 /// Preserve the original native lookup's start through forwarding coalescing.
 /// A caller joining an older worker must not relabel that answer as a newer
 /// observation after a health lookup has replaced or invalidated the cache.
@@ -100,6 +106,18 @@ fn observe_native_lookup(
 }
 
 impl UpstreamDnsEntry {
+    fn new(now: Instant) -> Self {
+        Self {
+            epoch: Arc::new(()),
+            last_success_started_at: None,
+            last_native_lookup: None,
+            addresses: Vec::new(),
+            succeeded_at: None,
+            used_at: now,
+            warned_at: None,
+        }
+    }
+
     fn usable(&self, now: Instant) -> bool {
         !self.addresses.is_empty()
             && self
@@ -114,6 +132,10 @@ impl UpstreamDnsEntry {
 #[derive(Default)]
 pub(crate) struct UpstreamDnsCache {
     entries: parking_lot::Mutex<HashMap<(String, u16), UpstreamDnsEntry>>,
+    // Read and advance only while holding entries. An originally absent key
+    // has no epoch to retain; any intervening eviction may have discarded a
+    // newer empty observation, so its delayed discovery cannot repopulate it.
+    eviction_generation: std::sync::atomic::AtomicU64,
 }
 
 static UPSTREAM_DNS_CACHE: LazyLock<UpstreamDnsCache> = LazyLock::new(UpstreamDnsCache::default);
@@ -208,19 +230,13 @@ impl UpstreamDnsCache {
                 .map(|(key, _)| key.clone());
             if let Some(oldest) = oldest {
                 entries.remove(&oldest);
+                self.eviction_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         let entry = entries
             .entry(key.clone())
-            .or_insert_with(|| UpstreamDnsEntry {
-                epoch: Arc::new(()),
-                last_success_started_at: None,
-                last_native_lookup: None,
-                addresses: Vec::new(),
-                succeeded_at: None,
-                used_at: now,
-                warned_at: None,
-            });
+            .or_insert_with(|| UpstreamDnsEntry::new(now));
         entry.used_at = now;
         (
             UpstreamDnsObservation {
@@ -228,6 +244,78 @@ impl UpstreamDnsCache {
             },
             entry.usable(now),
         )
+    }
+
+    /// Snapshot lifetimes before discovery without creating or touching an
+    /// entry. A rejected stage leaves cache admission and recency unchanged.
+    fn observe_discovery(&self, host: &str, port: u16) -> UpstreamDiscoveryObservation {
+        let entries = self.entries.lock();
+        UpstreamDiscoveryObservation {
+            epoch: entries
+                .get(&(host.to_owned(), port))
+                .map(|entry| entry.epoch.clone()),
+            eviction_generation: self
+                .eviction_generation
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    /// Only committed upstream discovery may enter the connector cache.
+    /// Background refresh updates existing endpoints but never evicts a
+    /// foreground entry to make room for an unused configured backup.
+    fn publish_discovery(
+        &self,
+        host: &str,
+        port: u16,
+        staged: &UpstreamDiscoveryObservation,
+        answer: &NativeDnsAnswer,
+        now: Instant,
+    ) {
+        if !upstream_cache_key_supported(host, port) {
+            return;
+        }
+        let key = (host.to_owned(), port);
+        let observation = {
+            let mut entries = self.entries.lock();
+            match staged.epoch.as_ref() {
+                Some(epoch)
+                    if !entries
+                        .get(&key)
+                        .is_some_and(|entry| Arc::ptr_eq(epoch, &entry.epoch)) =>
+                {
+                    return;
+                }
+                None if staged.eviction_generation
+                    != self
+                        .eviction_generation
+                        .load(std::sync::atomic::Ordering::Relaxed) =>
+                {
+                    return;
+                }
+                _ => {}
+            }
+            if !entries.contains_key(&key)
+                && (entries.len() >= MAX_CACHED_UPSTREAMS
+                    || answer.addresses.is_empty()
+                    || answer.addresses.len() > MAX_CACHED_UPSTREAM_ADDRESSES
+                    || now.saturating_duration_since(answer.observed.monotonic)
+                        >= UPSTREAM_DNS_FALLBACK_AGE)
+            {
+                // An absent entry has no in-flight lookup or older answer to
+                // invalidate. Do not spend capacity on unusable observations.
+                return;
+            }
+            let entry = entries
+                .entry(key.clone())
+                .or_insert_with(|| UpstreamDnsEntry::new(now));
+            UpstreamDnsObservation {
+                epoch: entry.epoch.clone(),
+            }
+        };
+        // Preserve the worker's identity and original observation time. A
+        // later foreground success/empty answer wins over delayed staging;
+        // publishing the same native answer twice cannot renew its lifetime.
+        self.remember(&key, &observation, answer, now);
     }
 
     fn remember(
@@ -456,6 +544,124 @@ pub(crate) async fn lookup_upstream_with_fallback(
     UPSTREAM_DNS_CACHE
         .lookup_observed(host, port, deadline, lookup)
         .await
+}
+
+/// Successful native upstream answers staged alongside a routing generation.
+/// Dropping a rejected or superseded stage has no cache effects. Full socket
+/// addresses retain resolver ordering and IPv6 scope, unlike route inventory.
+#[derive(Default)]
+pub(crate) struct UpstreamDnsPublication {
+    answers: Vec<StagedUpstreamAnswer>,
+}
+
+struct StagedUpstreamAnswer {
+    host: String,
+    ports: Vec<(u16, UpstreamDiscoveryObservation)>,
+    answer: NativeDnsAnswer,
+}
+
+impl UpstreamDnsPublication {
+    /// Startup shares the bounded cache with optional historical answers.
+    /// Reserve only usable native answers, without renewing their lifetime.
+    pub(crate) fn cacheable_endpoints(&self) -> HashSet<(String, u16)> {
+        let now = Instant::now();
+        self.answers
+            .iter()
+            .filter(|staged| {
+                let answer = &staged.answer;
+                !answer.addresses.is_empty()
+                    && answer.addresses.len() <= MAX_CACHED_UPSTREAM_ADDRESSES
+                    && now.saturating_duration_since(answer.observed.monotonic)
+                        < UPSTREAM_DNS_FALLBACK_AGE
+            })
+            .flat_map(|staged| {
+                let host = &staged.host;
+                staged
+                    .ports
+                    .iter()
+                    .filter(move |(port, _)| upstream_cache_key_supported(host, *port))
+                    .map(move |(port, _)| (host.clone(), *port))
+            })
+            .collect()
+    }
+
+    pub(crate) fn retain_endpoints(&mut self, selected: &HashSet<(String, u16)>) {
+        for staged in &mut self.answers {
+            let host = &staged.host;
+            staged
+                .ports
+                .retain(|(port, _)| selected.contains(&(host.clone(), *port)));
+        }
+        self.answers.retain(|staged| !staged.ports.is_empty());
+    }
+
+    /// Call only after the matching firewall generation and socket policy are
+    /// committed, before exposing its configuration to new connections.
+    pub(crate) fn publish(self) {
+        self.publish_into(&UPSTREAM_DNS_CACHE);
+    }
+
+    fn publish_into(self, cache: &UpstreamDnsCache) {
+        for StagedUpstreamAnswer {
+            host,
+            ports,
+            mut answer,
+        } in self.answers
+        {
+            for (port, observation) in ports {
+                // Discovery resolves a hostname once at port zero. Setting
+                // the configured port preserves IPv6 flow and scope IDs.
+                for address in &mut answer.addresses {
+                    address.set_port(port);
+                }
+                cache.publish_discovery(&host, port, &observation, &answer, Instant::now());
+            }
+        }
+    }
+}
+
+/// Resolve upstreams with the normal background quotas, while retaining the
+/// native results for publication after routing admission. Target discovery
+/// continues to use resolve_parallel and cannot populate upstream fallback.
+pub(crate) async fn resolve_upstream_endpoints(
+    endpoints: &[(String, u16)],
+) -> (DnsResolutionReport, UpstreamDnsPublication) {
+    resolve_upstream_endpoints_with_lookup(endpoints, &UPSTREAM_DNS_CACHE, |host| async move {
+        resolve_with_retry(&host, DNS_LOOKUP_TIMEOUT).await
+    })
+    .await
+}
+
+async fn resolve_upstream_endpoints_with_lookup<F>(
+    endpoints: &[(String, u16)],
+    cache: &UpstreamDnsCache,
+    lookup: impl Fn(String) -> F,
+) -> (DnsResolutionReport, UpstreamDnsPublication)
+where
+    F: Future<Output = Result<NativeDnsAnswer>>,
+{
+    let mut ports_by_host: HashMap<&str, Vec<(u16, UpstreamDiscoveryObservation)>> = HashMap::new();
+    let mut domains = Vec::new();
+    for (host, port) in endpoints {
+        let ports = ports_by_host.entry(host.as_str()).or_insert_with(|| {
+            domains.push(host.clone());
+            Vec::new()
+        });
+        if !ports.iter().any(|(configured, _)| configured == port) {
+            ports.push((*port, cache.observe_discovery(host, *port)));
+        }
+    }
+    let mut publication = UpstreamDnsPublication::default();
+    let report =
+        resolve_parallel_with_observer(&domains, MAX_CONCURRENT_DNS, lookup, |host, answer| {
+            publication.answers.push(StagedUpstreamAnswer {
+                host: host.to_owned(),
+                ports: ports_by_host[host].clone(),
+                answer: answer.clone(),
+            });
+        })
+        .await;
+    (report, publication)
 }
 
 /// Report from parallel DNS resolution containing resolved and failed domains
@@ -944,6 +1150,18 @@ async fn resolve_parallel_with_lookup<F>(
 where
     F: Future<Output = Result<NativeDnsAnswer>>,
 {
+    resolve_parallel_with_observer(domains, max_concurrent, lookup, |_, _| {}).await
+}
+
+async fn resolve_parallel_with_observer<F>(
+    domains: &[String],
+    max_concurrent: usize,
+    lookup: impl Fn(String) -> F,
+    mut observe: impl FnMut(&str, &NativeDnsAnswer),
+) -> DnsResolutionReport
+where
+    F: Future<Output = Result<NativeDnsAnswer>>,
+{
     let start = Instant::now();
     let total_domains = domains.len();
 
@@ -981,6 +1199,7 @@ where
     for (domain, result) in domains.iter().zip(results) {
         match result.expect("completed DNS batch has one result per hostname") {
             Ok(answer) => {
+                observe(domain, &answer);
                 let ips: Vec<_> = answer
                     .addresses
                     .iter()
@@ -1048,6 +1267,358 @@ mod tests {
 
     fn upstream_dns_error() -> anyhow::Error {
         std::io::Error::new(std::io::ErrorKind::NotFound, "controlled resolver failure").into()
+    }
+
+    #[tokio::test]
+    async fn upstream_discovery_commits_full_native_answers_for_exact_endpoints() -> Result<()> {
+        let cache = UpstreamDnsCache::default();
+        let host = "Proxy.Discovery.invalid";
+        let scoped = SocketAddr::V6(std::net::SocketAddrV6::new("fe80::7".parse()?, 0, 23, 7));
+        let addresses = vec![scoped, "192.0.2.9:0".parse()?];
+        let answer = NativeDnsAnswer::new(addresses.clone());
+        let observed = answer.observed;
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let endpoints = vec![
+            (host.to_owned(), 3128),
+            (host.to_owned(), 8443),
+            (host.to_owned(), 3128),
+        ];
+        let (report, publication) =
+            resolve_upstream_endpoints_with_lookup(&endpoints, &cache, |resolved| {
+                assert_eq!(resolved, host);
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::future::ready(Ok(answer.clone()))
+            })
+            .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(report.total_domains, 1);
+        assert_eq!(report.observations, vec![observed]);
+        // Successful discovery alone is not an admitted routing generation.
+        assert!(cache
+            .lookup(host, 3128, upstream_deadline(), async {
+                Err(upstream_dns_error())
+            })
+            .await
+            .is_err());
+        publication.publish_into(&cache);
+        for port in [3128, 8443] {
+            let expected: Vec<_> = addresses
+                .iter()
+                .copied()
+                .map(|mut address| {
+                    address.set_port(port);
+                    address
+                })
+                .collect();
+            let fallback = cache
+                .lookup(host, port, upstream_deadline(), async {
+                    Err(upstream_dns_error())
+                })
+                .await?;
+            assert_eq!(
+                fallback, expected,
+                "lost resolver order, IPv6 scope or port"
+            );
+            assert_eq!(
+                cache.entries.lock()[&(host.to_owned(), port)].succeeded_at,
+                Some(observed.monotonic),
+                "publication cannot make the native answer younger"
+            );
+        }
+        for (other_host, port) in [
+            ("proxy.discovery.invalid", 3128),
+            ("Proxy.Discovery.invalid.", 3128),
+            (host, 443),
+        ] {
+            assert!(cache
+                .lookup(other_host, port, upstream_deadline(), async {
+                    Err(upstream_dns_error())
+                })
+                .await
+                .is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discarded_discovery_keeps_the_applied_answer_and_refresh_replaces_it() -> Result<()> {
+        let cache = UpstreamDnsCache::default();
+        let host = "proxy.discovery-reload.invalid";
+        let endpoints = [(host.to_owned(), 3128)];
+        let stage = |address: SocketAddr| {
+            resolve_upstream_endpoints_with_lookup(&endpoints, &cache, move |_| {
+                std::future::ready(Ok(NativeDnsAnswer::new(vec![address])))
+            })
+        };
+        let (_, initial) = stage("192.0.2.1:0".parse()?).await;
+        initial.publish_into(&cache);
+        let original = cache.entries.lock()[&(host.to_owned(), 3128)].succeeded_at;
+        let (_, rejected) = stage("192.0.2.2:0".parse()?).await;
+        drop(rejected);
+        assert_eq!(
+            cache
+                .lookup(host, 3128, upstream_deadline(), async {
+                    Err(upstream_dns_error())
+                })
+                .await?,
+            vec!["192.0.2.1:3128".parse::<SocketAddr>()?]
+        );
+        assert_eq!(
+            cache.entries.lock()[&(host.to_owned(), 3128)].succeeded_at,
+            original
+        );
+        // A later committed refresh supplies a usable answer even though no
+        // forwarding/health/latency lookup has ever succeeded in this cache.
+        let (_, refreshed) = stage("192.0.2.3:0".parse()?).await;
+        refreshed.publish_into(&cache);
+        assert_eq!(
+            cache
+                .lookup(host, 3128, upstream_deadline(), async {
+                    Err(upstream_dns_error())
+                })
+                .await?,
+            vec!["192.0.2.3:3128".parse::<SocketAddr>()?]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_discovery_reservation_leaves_room_for_selected_history() -> Result<()> {
+        let cache = UpstreamDnsCache::default();
+        let active = ("active.discovery.invalid".to_owned(), 3128);
+        let backup = ("backup.discovery.invalid".to_owned(), 8443);
+        let endpoints = [backup.clone(), active.clone()];
+        let answer = NativeDnsAnswer::new(vec!["192.0.2.1:0".parse()?]);
+        let observed = answer.observed.monotonic;
+        let (_, mut native) = resolve_upstream_endpoints_with_lookup(&endpoints, &cache, |_| {
+            std::future::ready(Ok(answer.clone()))
+        })
+        .await;
+        assert_eq!(
+            native.cacheable_endpoints(),
+            endpoints.into_iter().collect()
+        );
+        // Startup selected the active native endpoint and historical peers;
+        // this unselected native backup must not consume a reserved slot.
+        native.retain_endpoints(&[active.clone()].into_iter().collect());
+        assert_eq!(
+            native.cacheable_endpoints(),
+            [active.clone()].into_iter().collect()
+        );
+        let wall_now = Utc::now();
+        let now = Instant::now();
+        for index in 0..MAX_CACHED_UPSTREAMS - 1 {
+            assert!(cache.seed_at(
+                (&format!("history-{index}.invalid"), 3128),
+                vec!["198.51.100.1:3128".parse()?],
+                wall_now - chrono::Duration::seconds(90),
+                Duration::from_secs(90),
+                wall_now,
+                now,
+            ));
+        }
+        native.publish_into(&cache);
+        let entries = cache.entries.lock();
+        assert_eq!(entries.len(), MAX_CACHED_UPSTREAMS);
+        assert_eq!(entries[&active].succeeded_at, Some(observed));
+        assert_eq!(
+            entries[&active].addresses,
+            vec!["192.0.2.1:3128".parse::<SocketAddr>()?]
+        );
+        assert!(!entries.contains_key(&backup));
+        assert!(entries.contains_key(&("history-0.invalid".into(), 3128)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delayed_discovery_cannot_supersede_newer_foreground_answers_or_empty_results(
+    ) -> Result<()> {
+        let host = "proxy.discovery-order.invalid";
+        let endpoints = [(host.to_owned(), 3128)];
+        for replacement in [vec!["192.0.2.2:3128".parse()?], Vec::new()] {
+            let cache = UpstreamDnsCache::default();
+            let (_, delayed) = resolve_upstream_endpoints_with_lookup(&endpoints, &cache, |_| {
+                std::future::ready(Ok(NativeDnsAnswer::new(vec!["192.0.2.1:0"
+                    .parse()
+                    .unwrap()])))
+            })
+            .await;
+            assert_eq!(
+                cache
+                    .lookup(host, 3128, upstream_deadline(), async {
+                        Ok(replacement.clone())
+                    })
+                    .await?,
+                replacement
+            );
+            delayed.publish_into(&cache);
+            let fallback = cache
+                .lookup(host, 3128, upstream_deadline(), async {
+                    Err(upstream_dns_error())
+                })
+                .await;
+            if replacement.is_empty() {
+                assert!(fallback.is_err(), "delayed staging revived an empty answer");
+            } else {
+                assert_eq!(fallback?, replacement);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_observation_does_not_admit_or_touch_cache_entries() {
+        let cache = UpstreamDnsCache::default();
+        let host = "unadmitted.discovery.invalid";
+        let absent = cache.observe_discovery(host, 3128);
+        assert!(absent.epoch.is_none());
+        assert!(cache.entries.lock().is_empty());
+        let key = (host.to_owned(), 3128);
+        let original = Instant::now();
+        cache.begin(&key, original);
+        let present = cache.observe_discovery(host, 3128);
+        let entries = cache.entries.lock();
+        assert!(Arc::ptr_eq(
+            present.epoch.as_ref().unwrap(),
+            &entries[&key].epoch
+        ));
+        assert_eq!(entries[&key].used_at, original);
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delayed_discovery_cannot_revive_an_empty_answer_after_cache_eviction() -> Result<()> {
+        let host = "evicted.discovery.invalid";
+        let key = (host.to_owned(), 3128);
+        for existed_before_discovery in [false, true] {
+            let cache = UpstreamDnsCache::default();
+            if existed_before_discovery {
+                cache
+                    .lookup(host, 3128, upstream_deadline(), async {
+                        Ok(vec!["192.0.2.1:3128".parse()?])
+                    })
+                    .await?;
+            }
+            let (_, staged) =
+                resolve_upstream_endpoints_with_lookup(std::slice::from_ref(&key), &cache, |_| {
+                    std::future::ready(Ok(NativeDnsAnswer::new(vec!["192.0.2.2:0"
+                        .parse()
+                        .unwrap()])))
+                })
+                .await;
+            cache
+                .lookup(host, 3128, upstream_deadline(), async { Ok(Vec::new()) })
+                .await?;
+            // Real foreground admission evicts the invalidation tombstone.
+            // A later failed request recreates the key with a different epoch.
+            for index in 0..MAX_CACHED_UPSTREAMS {
+                cache.begin(&(format!("pressure-{index}.invalid"), 3128), Instant::now());
+            }
+            assert!(!cache.entries.lock().contains_key(&key));
+            assert!(cache
+                .lookup(host, 3128, upstream_deadline(), async {
+                    Err(upstream_dns_error())
+                })
+                .await
+                .is_err());
+            staged.publish_into(&cache);
+            let fallback = cache
+                .lookup(host, 3128, upstream_deadline(), async {
+                    Err(upstream_dns_error())
+                })
+                .await;
+            assert!(fallback.is_err(), "older discovery revived a newer empty answer after eviction (initial entry: {existed_before_discovery})");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_publication_preserves_expiry_and_does_not_evict_foreground_entries() -> Result<()>
+    {
+        let cache = UpstreamDnsCache::default();
+        let host = "proxy.discovery-age.invalid";
+        let answer = NativeDnsAnswer::new(vec!["192.0.2.1:3128".parse()?]);
+        let original = answer.observed.monotonic;
+        let observation = cache.observe_discovery(host, 3128);
+        cache.publish_discovery(
+            host,
+            3128,
+            &observation,
+            &answer,
+            original + Duration::from_secs(299),
+        );
+        cache.publish_discovery(
+            host,
+            3128,
+            &observation,
+            &answer,
+            original + Duration::from_secs(300),
+        );
+        {
+            let entries = cache.entries.lock();
+            let entry = &entries[&(host.to_owned(), 3128)];
+            assert_eq!(entry.succeeded_at, Some(original));
+            assert!(entry.usable(original + Duration::from_secs(299)));
+            assert!(!entry.usable(original + Duration::from_secs(300)));
+        }
+        cache.publish_discovery(
+            "expired.discovery.invalid",
+            3128,
+            &cache.observe_discovery("expired.discovery.invalid", 3128),
+            &answer,
+            original + UPSTREAM_DNS_FALLBACK_AGE,
+        );
+        assert_eq!(cache.entries.lock().len(), 1);
+        for index in 1..MAX_CACHED_UPSTREAMS {
+            let key = (format!("foreground-{index}.invalid"), 3128);
+            let (observation, _) = cache.begin(&key, original);
+            cache.remember(&key, &observation, &answer, original);
+        }
+        cache.publish_discovery(
+            "new-backup.invalid",
+            3128,
+            &cache.observe_discovery("new-backup.invalid", 3128),
+            &answer,
+            original,
+        );
+        let entries = cache.entries.lock();
+        assert_eq!(entries.len(), MAX_CACHED_UPSTREAMS);
+        assert!(!entries.contains_key(&("new-backup.invalid".into(), 3128)));
+        assert!(entries.contains_key(&("foreground-1.invalid".into(), 3128)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fresh_empty_or_oversized_discovery_invalidates_saved_fallback() -> Result<()> {
+        let host = "proxy.discovery-invalidate.invalid";
+        let endpoints = [(host.to_owned(), 3128)];
+        for addresses in [
+            Vec::new(),
+            (0..=MAX_CACHED_UPSTREAM_ADDRESSES)
+                .map(|index| SocketAddr::from(([192, 0, 2, index as u8], 0)))
+                .collect(),
+        ] {
+            let cache = UpstreamDnsCache::default();
+            cache
+                .lookup(host, 3128, upstream_deadline(), async {
+                    Ok(vec!["198.51.100.1:3128".parse()?])
+                })
+                .await?;
+            let (report, fresh) =
+                resolve_upstream_endpoints_with_lookup(&endpoints, &cache, |_| {
+                    std::future::ready(Ok(NativeDnsAnswer::new(addresses.clone())))
+                })
+                .await;
+            assert_eq!(report.resolved[0].1.len(), addresses.len());
+            fresh.publish_into(&cache);
+            assert!(cache
+                .lookup(host, 3128, upstream_deadline(), async {
+                    Err(upstream_dns_error())
+                })
+                .await
+                .is_err());
+        }
+        Ok(())
     }
 
     #[tokio::test]
