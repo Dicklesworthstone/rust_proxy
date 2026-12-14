@@ -237,7 +237,7 @@ impl InventoryFixture {
         let mut temporary_header = header.clone();
         let mut members = "192.0.2.7\n203.0.113.0/24\n127.0.0.0/8\n".to_string();
         match fault {
-            "marked" => {}
+            "marked" | "nft-active" | "nft-dormant" | "nft-missing" | "nft-unreadable" => {}
             "unmarked" => {
                 rules = rules.replace(
                     "-A INVENTORY_CHAIN -m mark --mark 0x52500001 -j RETURN\n",
@@ -297,9 +297,15 @@ impl InventoryFixture {
                 format!("Name: {name}\nType: hash:net\nHeader: {options}\nMembers:\n{entries}"),
             )?;
         }
+        let backend = if fault.starts_with("nft-") {
+            "nf_tables"
+        } else {
+            "legacy"
+        };
         let iptables = format!(
             r#"#!/bin/sh
 case "$*" in
+    '--version') printf '%s\n' 'iptables v1.8.11 ({backend})' ;;
     '--wait 2 -t nat -S INVENTORY_CHAIN') exec /bin/cat "${{0%/*}}/chain.rules" ;;
     '--wait 2 -t nat -S OUTPUT') printf '%s\n' '-P OUTPUT ACCEPT' '-A OUTPUT -j INVENTORY_CHAIN' ;;
     '-t nat -C INVENTORY_CHAIN -p tcp -m set --match-set inventory_targets dst -j REDIRECT --to-ports {port}') exit 0 ;;
@@ -314,7 +320,26 @@ case "$*" in
     *) printf 'unexpected ipset inspection: %s\n' "$*" >&2; exit 64 ;;
 esac
 "#;
-        for (name, script) in [("iptables", iptables.as_str()), ("ipset", ipset)] {
+        let inventory = match fault {
+            "nft-active" => r#"{"nftables":[{"table":{"family":"ip","name":"nat"}}]}"#,
+            "nft-dormant" => {
+                r#"{"nftables":[{"table":{"family":"ip","name":"nat","flags":"dormant"}}]}"#
+            }
+            "nft-missing" => r#"{"nftables":[]}"#,
+            _ => "",
+        };
+        let nft = format!(
+            r#"#!/bin/sh
+[ "$*" = "-j list tables" ] || exit 64
+[ -n '{inventory}' ] || exit 1
+printf '%s\n' '{inventory}'
+"#
+        );
+        for (name, script) in [
+            ("iptables", iptables.as_str()),
+            ("ipset", ipset),
+            ("nft", nft.as_str()),
+        ] {
             let path = self.empty_path.join(name);
             std::fs::write(&path, script)?;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
@@ -571,6 +596,9 @@ async fn test_and_status_require_complete_kernel_routing_instead_of_redirect_pre
     for fault in [
         "marked",
         "unmarked",
+        "nft-active",
+        "nft-dormant",
+        "nft-missing",
         "unconditional-return",
         "unconditional-drop",
         "udp-exclusion",
@@ -582,7 +610,7 @@ async fn test_and_status_require_complete_kernel_routing_instead_of_redirect_pre
         fixture.install_firewall_inspection(fault)?;
         fixture.refresh_heartbeat()?;
         fixture.publish(true)?;
-        let complete = matches!(fault, "marked" | "unmarked");
+        let complete = matches!(fault, "marked" | "unmarked" | "nft-active");
         let status = fixture.machine(&["status"], "json").await?;
         assert_eq!(status["rules_active"], complete, "{fault}: {status}");
 
@@ -622,10 +650,11 @@ async fn test_and_status_require_complete_kernel_routing_instead_of_redirect_pre
 }
 
 #[tokio::test]
-async fn test_and_status_refuse_extended_ipsets_instead_of_certifying_direct_traffic() -> Result<()>
-{
+async fn test_and_status_refuse_unverified_kernel_state_instead_of_certifying_direct_traffic(
+) -> Result<()> {
     let mut fixture = InventoryFixture::new()?;
     for fault in [
+        "nft-unreadable",
         "set-counters",
         "set-timeout",
         "set-forceadd",

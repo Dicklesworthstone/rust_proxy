@@ -818,9 +818,26 @@ fn require_matching_backends() -> Result<FirewallBackend> {
     Ok(backend)
 }
 
-fn require_active_nft_table(table: &serde_json::Value) -> Result<()> {
+/// Diagnostics inspect the selected reader without requiring a restore tool.
+/// A daemon transaction also has to agree with its acquired backend.
+fn inspection_backend() -> Result<FirewallBackend> {
+    if RECORDED_BACKEND.get().is_some() {
+        require_matching_backends()
+    } else {
+        parse_firewall_backend("iptables", &run("iptables", &["--version"])?)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NftNatTable {
+    Missing,
+    Active,
+    Dormant,
+}
+
+fn nft_table_state(table: &serde_json::Value) -> Result<NftNatTable> {
     let Some(flags) = table.get("flags") else {
-        return Ok(());
+        return Ok(NftNatTable::Active);
     };
     // nft emits one flag as a string and multiple flags as an array. A dormant
     // table unregisters its hooks: valid-looking chains cannot forward traffic.
@@ -833,17 +850,53 @@ fn require_active_nft_table(table: &serde_json::Value) -> Result<()> {
         flags.iter().all(serde_json::Value::is_string),
         "Cannot verify nft table ip nat: malformed table flags"
     );
-    anyhow::ensure!(
-        !flags.iter().any(|flag| flag.as_str() == Some("dormant")),
-        "Refusing routing acquisition in dormant nft table ip nat: its hooks are inactive; preserve the existing table and explicitly activate it before starting"
-    );
+    if flags.iter().any(|flag| flag.as_str() == Some("dormant")) {
+        return Ok(NftNatTable::Dormant);
+    }
     // owner/persist tables belong to another netlink owner; future flags also
     // need an explicit compatibility decision before acquiring resources.
     anyhow::ensure!(
         flags.is_empty(),
-        "Refusing routing acquisition in nft table ip nat with unsupported table flags: {flags:?}"
+        "Cannot verify nft table ip nat with unsupported table flags: {flags:?}"
     );
-    Ok(())
+    Ok(NftNatTable::Active)
+}
+
+/// The iptables view can retain the entire ruleset after the native table's
+/// hooks have been disabled. Query just the table inventory, never the rules
+/// of unrelated tables, during acquisition and live generation readback.
+fn inspect_nft_nat_table() -> Result<NftNatTable> {
+    let tables = run("nft", &["-j", "list", "tables"]).context(
+        "The iptables nf_tables backend requires nft to inspect NAT table hooks; install the nftables package",
+    )?;
+    let tables: serde_json::Value =
+        serde_json::from_str(&tables).context("Could not parse nft table inventory")?;
+    let entries = tables
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+        .context("nft table inventory omitted its nftables array")?;
+    let mut state = NftNatTable::Missing;
+    for entry in entries {
+        let Some(table) = entry.get("table") else {
+            continue;
+        };
+        let family = table
+            .get("family")
+            .and_then(serde_json::Value::as_str)
+            .context("nft table inventory contains a table without a family")?;
+        let name = table
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .context("nft table inventory contains a table without a name")?;
+        if family == "ip" && name == "nat" {
+            anyhow::ensure!(
+                state == NftNatTable::Missing,
+                "nft table inventory contains duplicate ip nat tables"
+            );
+            state = nft_table_state(table)?;
+        }
+    }
+    Ok(state)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -863,36 +916,14 @@ impl ChainAcquisition {
             return Ok(Self::Legacy);
         }
 
-        let tables = run("nft", &["-j", "list", "tables"]).context(
-            "The iptables nf_tables backend requires nft for exclusive, crash-recoverable chain acquisition; install the nftables package",
-        )?;
-        let tables: serde_json::Value =
-            serde_json::from_str(&tables).context("Could not parse nft table inventory")?;
-        let entries = tables
-            .get("nftables")
-            .and_then(serde_json::Value::as_array)
-            .context("nft table inventory omitted its nftables array")?;
-        let mut table_exists = false;
-        for entry in entries {
-            let Some(table) = entry.get("table") else {
-                continue;
-            };
-            let family = table
-                .get("family")
-                .and_then(serde_json::Value::as_str)
-                .context("nft table inventory contains a table without a family")?;
-            let name = table
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .context("nft table inventory contains a table without a name")?;
-            if family == "ip" && name == "nat" {
-                require_active_nft_table(table)?;
-                table_exists = true;
-            }
-        }
-        Ok(Self::NfTables {
-            create_table: !table_exists,
-        })
+        let create_table = match inspect_nft_nat_table()? {
+            NftNatTable::Missing => true,
+            NftNatTable::Active => false,
+            NftNatTable::Dormant => bail!(
+                "Refusing routing acquisition in dormant nft table ip nat: its hooks are inactive; preserve the existing table and explicitly activate it before starting"
+            ),
+        };
+        Ok(Self::NfTables { create_table })
     }
 
     fn backend(self) -> FirewallBackend {
@@ -1956,7 +1987,7 @@ fn read_owned_routing_generation(
     let _deadline = OperationDeadline::within(COMMAND_TIMEOUT);
     validate_chain_name(chain)?;
     validate_ipset_name(ipset)?;
-    verify_recorded_backend()?;
+    let backend = inspection_backend()?;
     let Some(rules) = read_chain_rules(chain)? else {
         return Ok(None);
     };
@@ -1978,10 +2009,18 @@ fn read_owned_routing_generation(
     if !output_jump_active(chain)? {
         return Ok(None);
     }
+    // Keep this check out of teardown: inactive hooks still leave owned
+    // rules and sets that must be recoverable without enabling the table.
+    if backend == FirewallBackend::NfTables && inspect_nft_nat_table()? != NftNatTable::Active {
+        return Ok(None);
+    }
     // A coordinated alternatives switch can expose an identically shaped
     // chain in another firewall while both IPv4 backends share the same
     // ipsets. Require the acquired backend through the final OUTPUT read.
-    verify_recorded_backend()?;
+    anyhow::ensure!(
+        inspection_backend()? == backend,
+        "Firewall backend changed during routing inspection"
+    );
     Ok(Some(OwnedRoutingGeneration {
         upstream_exclusions: excluded,
         target_entries,
@@ -2724,6 +2763,33 @@ wait
     ) -> Result<String> {
         let fault = GENERATION_INSPECTION_FAULT.with(Cell::get);
         match (program, args) {
+            ("iptables" | "iptables-restore", ["--version"]) => {
+                let backend = if fault.starts_with("nft-") {
+                    "nf_tables"
+                } else {
+                    "legacy"
+                };
+                Ok(format!("{program} v1.8.11 ({backend})"))
+            }
+            ("nft", ["-j", "list", "tables"]) => {
+                let table = match fault {
+                    "nft-permission" => {
+                        return Err(test_command_failure("nft", 1, "Permission denied"))
+                    }
+                    "nft-malformed" => return Ok("invalid inventory".into()),
+                    "nft-missing" => return Ok(r#"{"nftables":[]}"#.into()),
+                    "nft-active" => serde_json::json!([]),
+                    "nft-dormant" => serde_json::json!("dormant"),
+                    "nft-dormant-array" => serde_json::json!(["dormant"]),
+                    "nft-unsupported" => serde_json::json!("future-flag"),
+                    _ => bail!("unexpected native nft inspection for {fault}"),
+                };
+                Ok(serde_json::json!({"nftables":[
+                    {"table":{"family":"ip6","name":"nat","flags":"dormant"}},
+                    {"table":{"family":"ip","name":"nat","flags":table}}
+                ]})
+                .to_string())
+            }
             ("iptables", ["-t", "nat", "-S", "VERIFY_CHAIN"]) => {
                 if fault == "chain-absent" {
                     return Err(test_command_failure(
@@ -2846,6 +2912,37 @@ wait
                 ))
             }
             _ => bail!("Unexpected generation inspection: {program} {args:?}"),
+        }
+    }
+
+    #[test]
+    fn live_nft_generation_requires_active_native_hooks_even_with_intact_rules() {
+        for (fault, active) in [
+            ("nft-active", Some(true)),
+            ("nft-dormant", Some(false)),
+            ("nft-dormant-array", Some(false)),
+            ("nft-missing", Some(false)),
+            ("nft-unsupported", None),
+            ("nft-malformed", None),
+            ("nft-permission", None),
+        ] {
+            GENERATION_INSPECTION_FAULT.set(fault);
+            with_test_spawn(generation_inspection_command, || {
+                let status = routing_rules_active("VERIFY_CHAIN", "verify_set", 12345);
+                assert_eq!(status.ok(), active, "status: {fault}");
+                let _guard = RecordedBackendGuard::enter(Some(FirewallBackend::NfTables)).unwrap();
+                let readback = owned_routing_generation(
+                    "VERIFY_CHAIN",
+                    "verify_set",
+                    12345,
+                    Some(SelfExemption::Mark(DIRECT_BYPASS_MARK)),
+                );
+                assert_eq!(
+                    readback.map(|generation| generation.is_some()).ok(),
+                    active,
+                    "daemon: {fault}"
+                );
+            });
         }
     }
 

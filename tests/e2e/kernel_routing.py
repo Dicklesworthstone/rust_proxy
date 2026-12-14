@@ -989,6 +989,9 @@ def isolated(binary, namespace_fds):
                 qualify_acquisition_crash(binary, env, config, log, baseline, changed)
             if "(nf_tables)" in run("iptables", "--version"):
                 qualify_dormant_table(binary, env, config, baseline)
+                write_config(config, FIRST)
+                qualify_daemon(binary, env, log, FIRST, baseline, None,
+                               scenario="drift-dormant", output_drift="dormant")
                 qualify_legacy_acquisition(binary, env, config, log)
                 require(firewall() == baseline, "legacy acquisition changed the native firewall")
         finally:
@@ -1123,6 +1126,32 @@ def qualify_failed_restart(binary, env, config, baseline, failure):
 
 
 def qualify_output_drift(binary, daemon, env, chain, baseline, drift):
+    if drift == "dormant":
+        # All iptables rules and members stay in place. Only the native
+        # hooks change, so an iptables-only readback would look healthy.
+        installed = firewall()
+        try:
+            run("nft", "-f", "-", input="add table ip nat { flags dormant; }\n")
+            require(firewall() == installed, "dormant flag changed the iptables view")
+            exchange("selected.test", CLIENT, "dormant NAT hooks stop redirecting target traffic")
+            status = json.loads(run(binary, "status", "--json", env=env))
+            require(status["daemon_running"] and status["rules_active"] is False,
+                    "status certified dormant hooks or lost the live listener")
+            daemon.send_signal(signal.SIGHUP)
+            require(daemon.wait(timeout=15) > 0, "reload accepted a dormant NAT table")
+            require(firewall() == baseline and not RECEIPT.exists() and not PID_FILE.exists(),
+                    "dormant routing cleanup changed foreign state or left owned resources")
+            tables = json.loads(run("nft", "-j", "list", "tables"))["nftables"]
+            require(any(table.get("family") == "ip" and table.get("name") == "nat"
+                        and table.get("flags") in ("dormant", ["dormant"])
+                        for table in (entry.get("table", {}) for entry in tables)),
+                    "daemon reactivated the administrator's dormant NAT table")
+        finally:
+            # Restore only the fixture's flag, after checking the daemon left it alone.
+            run("nft", "-f", "-", input="add table ip nat\n")
+        print("PASS live dormant NAT detected with inactive hooks and foreign rules preserved",
+              flush=True)
+        return
     if drift == "changed-chain":
         # Stop the owner without cleanup, then make a legitimate independent
         # change underneath its still-valid marker. Recovery must immediately
