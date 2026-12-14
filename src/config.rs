@@ -522,6 +522,9 @@ pub struct Settings {
     /// Close a tunnel after this many seconds without payload I/O; 0 disables it.
     #[serde(default)]
     pub connection_idle_timeout_secs: u64,
+    /// Allow admitted tunnels this many seconds to finish when stopping; 0 aborts them.
+    #[serde(default = "default_shutdown_drain_timeout_secs")]
+    pub shutdown_drain_timeout_secs: u64,
     pub dns_refresh_secs: u64,
     pub ping_interval_secs: u64,
     pub ping_timeout_ms: u64,
@@ -597,9 +600,14 @@ pub struct Settings {
 
 pub(crate) const MAX_CONNECTIONS_LIMIT: usize = 65_535;
 pub(crate) const MAX_CONNECTION_IDLE_TIMEOUT_SECS: u64 = 365 * 24 * 60 * 60;
+pub(crate) const MAX_SHUTDOWN_DRAIN_TIMEOUT_SECS: u64 = 300;
 
 fn default_max_connections() -> usize {
     256
+}
+
+fn default_shutdown_drain_timeout_secs() -> u64 {
+    2
 }
 
 fn default_connect_max_retries() -> u32 {
@@ -673,6 +681,7 @@ impl Default for Settings {
             listen_port: 12345,
             max_connections: default_max_connections(),
             connection_idle_timeout_secs: 0,
+            shutdown_drain_timeout_secs: default_shutdown_drain_timeout_secs(),
             dns_refresh_secs: 300,
             ping_interval_secs: 60,
             ping_timeout_ms: 1500,
@@ -1883,6 +1892,11 @@ fn diff_settings(old: &Settings, new: &Settings, diff: &mut ConfigDiff) {
             old.connection_idle_timeout_secs.to_string(),
             new.connection_idle_timeout_secs.to_string(),
         ),
+        (
+            "shutdown_drain_timeout_secs",
+            old.shutdown_drain_timeout_secs.to_string(),
+            new.shutdown_drain_timeout_secs.to_string(),
+        ),
     ] {
         if old_value != new_value {
             diff.settings_changed.push(SettingChange {
@@ -2586,6 +2600,7 @@ pub(crate) mod tests {
         assert_eq!(settings.listen_port, 12345);
         assert_eq!(settings.max_connections, 256);
         assert_eq!(settings.connection_idle_timeout_secs, 0);
+        assert_eq!(settings.shutdown_drain_timeout_secs, 2);
         assert_eq!(settings.dns_refresh_secs, 300);
         assert_eq!(settings.ping_interval_secs, 60);
         assert_eq!(settings.ping_timeout_ms, 1500);
@@ -2617,6 +2632,7 @@ pub(crate) mod tests {
         let configured = Settings {
             max_connections: MAX_CONNECTIONS_LIMIT,
             connection_idle_timeout_secs: MAX_CONNECTION_IDLE_TIMEOUT_SECS,
+            shutdown_drain_timeout_secs: MAX_SHUTDOWN_DRAIN_TIMEOUT_SECS,
             ..Settings::default()
         };
         let encoded = toml::to_string(&configured)?;
@@ -2626,9 +2642,11 @@ pub(crate) mod tests {
         let fields = omitted.as_table_mut().expect("serialized settings table");
         fields.remove("max_connections");
         fields.remove("connection_idle_timeout_secs");
+        fields.remove("shutdown_drain_timeout_secs");
         let restored: Settings = toml::from_str(&toml::to_string(&omitted)?)?;
         assert_eq!(restored.max_connections, 256);
         assert_eq!(restored.connection_idle_timeout_secs, 0);
+        assert_eq!(restored.shutdown_drain_timeout_secs, 2);
         Ok(())
     }
 
@@ -2638,6 +2656,7 @@ pub(crate) mod tests {
         let mut new = old.clone();
         new.settings.max_connections = 512;
         new.settings.connection_idle_timeout_secs = 120;
+        new.settings.shutdown_drain_timeout_secs = 60;
         let diff = diff_configs(&old, &new);
         assert!(!diff.requires_restart());
         assert_eq!(
@@ -2652,6 +2671,11 @@ pub(crate) mod tests {
                     name: "connection_idle_timeout_secs".into(),
                     old_value: "0".into(),
                     new_value: "120".into(),
+                },
+                SettingChange {
+                    name: "shutdown_drain_timeout_secs".into(),
+                    old_value: "2".into(),
+                    new_value: "60".into(),
                 },
             ]
         );

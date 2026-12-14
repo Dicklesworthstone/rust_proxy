@@ -981,7 +981,7 @@ pub async fn run_proxy_with_load_balancing(
     state: Arc<StateStore>,
     runtime: Arc<RuntimeState>,
     load_balancer: Arc<LoadBalancer>,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<Option<Duration>>,
 ) -> Result<()> {
     let config = config_rx.borrow().clone();
     let addr = listener.local_addr()?;
@@ -994,16 +994,29 @@ pub async fn run_proxy_with_load_balancing(
     // An admission can be waiting for the configuration publisher or a state
     // snapshot after accept(). Cancel the entire admission on shutdown so
     // these waits cannot hold the listener open and postpone tunnel draining.
-    let outcome = tokio::select! {
+    let (outcome, drain_timeout) = tokio::select! {
         biased;
-        _ = shutdown_rx.wait_for(|stop| *stop) => Ok(()),
+        stop = shutdown_rx.wait_for(Option::is_some) => {
+            // The owner captures the applied setting after stopping config
+            // publication and withdrawing new-flow routing. A failed routing
+            // withdrawal supplies zero so shutdown still joins every child.
+            let budget = stop.ok().and_then(|stop| *stop).unwrap_or(Duration::ZERO);
+            (Ok(()), budget)
+        },
         result = accept_connections(
             &listener, &config_rx, &state, &runtime, &load_balancer, &mut connections
-        ) => result,
+        ) => (result, Duration::ZERO),
     };
     drop(listener);
-    // Allow established tunnels up to two seconds to finish.
-    if tokio::time::timeout(Duration::from_secs(2), async {
+    // A listener failure or an explicit zero budget closes admitted sockets
+    // immediately. Every aborted child is joined before the owner's final
+    // statistics flush, including connections still establishing an upstream.
+    if drain_timeout.is_zero() {
+        connections.abort_all();
+        while connections.join_next().await.is_some() {}
+        return outcome;
+    }
+    if tokio::time::timeout(drain_timeout, async {
         while let Some(result) = connections.join_next().await {
             if let Err(err) = result {
                 tracing::warn!(error = %err, "Connection task failed while draining");
@@ -5555,7 +5568,7 @@ mod tests {
         let _publisher = gate.write().await;
         let references_before_admission = Arc::strong_count(&gate);
         let (_config, config_rx) = tokio::sync::watch::channel(Arc::new(AppConfig::default()));
-        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(None);
         let daemon = tokio::spawn(run_proxy_with_load_balancing(
             listener,
             config_rx,
@@ -5573,7 +5586,7 @@ mod tests {
         })
         .await
         .context("connection never reached the locked admission gate")?;
-        shutdown.send(true)?;
+        shutdown.send(Some(Duration::ZERO))?;
         tokio::time::timeout(Duration::from_secs(2), daemon).await???;
         assert_eq!(client.read(&mut [0u8; 1]).await?, 0);
         assert!(TcpStream::connect(addr).await.is_err());

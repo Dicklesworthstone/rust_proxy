@@ -373,6 +373,18 @@ pub fn validate_settings(settings: &Settings) -> Vec<ValidationResult> {
             .with_id("connection_idle_timeout_secs"),
         );
     }
+    if settings.shutdown_drain_timeout_secs > crate::config::MAX_SHUTDOWN_DRAIN_TIMEOUT_SECS {
+        results.push(
+            ValidationResult::error(
+                "settings",
+                format!(
+                    "shutdown_drain_timeout_secs must be between 0 and {} (0 closes admitted connections immediately)",
+                    crate::config::MAX_SHUTDOWN_DRAIN_TIMEOUT_SECS
+                ),
+            )
+            .with_id("shutdown_drain_timeout_secs"),
+        );
+    }
 
     for (name, value) in [
         ("listen_port", u64::from(settings.listen_port)),
@@ -1123,6 +1135,29 @@ mod tests {
             assert!(validate_settings(&settings).iter().any(|result| {
                 result.severity == ValidationSeverity::Error
                     && result.id.as_deref() == Some("connection_idle_timeout_secs")
+            }));
+        }
+    }
+
+    #[test]
+    fn shutdown_drain_accepts_immediate_stop_and_rejects_unbounded_budgets() {
+        for budget in [0, 2, crate::config::MAX_SHUTDOWN_DRAIN_TIMEOUT_SECS] {
+            let settings = Settings {
+                shutdown_drain_timeout_secs: budget,
+                ..Settings::default()
+            };
+            assert!(!validate_settings(&settings)
+                .iter()
+                .any(|result| result.severity == ValidationSeverity::Error));
+        }
+        for budget in [crate::config::MAX_SHUTDOWN_DRAIN_TIMEOUT_SECS + 1, u64::MAX] {
+            let settings = Settings {
+                shutdown_drain_timeout_secs: budget,
+                ..Settings::default()
+            };
+            assert!(validate_settings(&settings).iter().any(|result| {
+                result.severity == ValidationSeverity::Error
+                    && result.id.as_deref() == Some("shutdown_drain_timeout_secs")
             }));
         }
     }

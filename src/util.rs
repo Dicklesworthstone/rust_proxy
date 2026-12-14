@@ -1347,7 +1347,8 @@ ExecStopPost={binary} cleanup-stale --recorded-only
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=30
+# Maximum live tunnel drain (300s), bounded routing cleanup and final flush.
+TimeoutStopSec=330
 
 User={user}
 Group={group}
@@ -2473,7 +2474,7 @@ mod tests {
             "Group=root",
             "Restart=on-failure",
             "RestartSec=5",
-            "TimeoutStopSec=30",
+            "TimeoutStopSec=330",
             "StandardOutput=journal",
             "StandardError=journal",
             "SyslogIdentifier=rust_proxy",
@@ -2595,6 +2596,7 @@ mod tests {
         for directive in [
             "Type=",
             "NotifyAccess=",
+            "TimeoutStopSec=",
             "AmbientCapabilities=",
             "CapabilityBoundingSet=",
         ] {

@@ -477,6 +477,7 @@ or prevent normal shutdown.
 | Connection retry limits and backoff | Apply to newly accepted connections |
 | `max_connections` | Adjust admission immediately; lowering the limit preserves existing tunnels |
 | `connection_idle_timeout_secs` | Capture the new idle policy for newly admitted connections |
+| `shutdown_drain_timeout_secs` | Use the applied budget when the daemon next stops |
 | Listen port, chain and ipset names | Require restart; keep the running resource names and port |
 | Metrics enable, bind, port and path | Require restart; keep the running endpoint settings |
 
@@ -874,6 +875,8 @@ connect_max_backoff_ms = 5000
 max_connections = 256
 # Seconds without payload I/O before closing a tunnel; 0 disables idle expiry
 connection_idle_timeout_secs = 0
+# Maximum seconds for accepted tunnels to finish on shutdown; 0 cancels immediately
+shutdown_drain_timeout_secs = 2
 ```
 
 ### Connection capacity and idle expiry
@@ -898,6 +901,32 @@ Each admitted connection keeps the idle policy it received at admission; changin
 or disabling expiry affects subsequent connections. For example, use
 `max_connections = 512` and `connection_idle_timeout_secs = 120` to admit up to
 512 connections while expiring new tunnels after two minutes without payload I/O.
+
+### Graceful shutdown and tunnel draining
+
+`settings.shutdown_drain_timeout_secs` sets how long accepted connections may
+finish after SIGINT, SIGTERM, or an applied deactivation. The default is 2 seconds;
+values from 0 through 300 are valid. Zero cancels outstanding tunnels and upstream
+establishments immediately. The setting reloads live: an acknowledged
+`rust_proxy reload --wait` applies the budget used by the next stop. A simultaneous
+edit that disables routing uses the previously applied budget, so reload a longer
+budget before requesting deactivation.
+
+Shutdown first stops routing publishers and withdraws owned firewall routing
+while the listener remains available. New connections then follow the host's
+remaining routing policy. Already established, conntracked tunnels can continue
+forwarding and completing half-closed responses within the drain budget. The
+daemon retains its PID, recovery receipt and exclusive ownership through draining
+and the bounded final statistics flush, preventing a replacement from taking over
+mid-transfer. Once the budget expires, remaining work is cancelled and joined;
+counters preserve bytes actually delivered. If routing withdrawal fails, the
+daemon cancels tunnels immediately, retries bounded cleanup and reports failure.
+
+Generated and bundled systemd units allow 330 seconds for the maximum drain and
+bounded cleanup. Existing installations using longer drain budgets must update
+their unit and run `systemctl daemon-reload` so an older manager timeout does not
+cut the drain short. The daemon exits as soon as its admitted connections finish;
+it does not wait out the configured budget unnecessarily.
 
 ### Metrics endpoint
 
@@ -1175,7 +1204,7 @@ sudo systemctl stop rust_proxy
 - Hardened units allow writes to `/run` for the daemon pidfile, ownership lock, and firewall recovery record. Firewall commands use the shared host lock at `/run/xtables.lock`.
 - The hardened service retains `CAP_DAC_OVERRIDE` to access private operator config/state paths and `CAP_CHOWN` to preserve their ownership on replacement. Files are populated and chmodded before ownership transfer; `CAP_FOWNER` is not required.
 - `systemctl start` waits for the daemon to bind its listeners, apply routing and publish its initial status. Startup errors fail the start job. Large target inventories or slow DNS can take longer; systemd's configured `TimeoutStartSec` governs this wait and can be adjusted in a unit drop-in.
-- Preparing and rechecking startup configuration, loading saved state, and publishing the initial service status each have a ten-second startup budget and respond to SIGINT/SIGTERM. A failed initial publication rolls back startup without sending readiness to systemd. Shutdown drains tunnels, cleans up routing and awaits final state persistence. The process can then exit even when a cancelled native read is still blocked.
+- Preparing and rechecking startup configuration, loading saved state, and publishing the initial service status each have a ten-second startup budget and respond to SIGINT/SIGTERM. A failed initial publication rolls back startup without sending readiness to systemd. Shutdown withdraws routing for new flows, drains accepted tunnels within the applied budget and awaits final state persistence before releasing ownership. The process can then exit even when a cancelled native read is still blocked.
 - The daemon serves committed routes while publishing its first status and while waiting for room in systemd's notification queue. Once the status is durable, it has up to ten seconds to deliver readiness. A stop signal interrupts the wait. If the manager remains unavailable, startup fails and the daemon cleans up its routing.
 - A stalled configuration read during reload leaves the applied configuration and existing routing in use. Configuration reads and runtime identity checks run in bounded native workers outside the routing generation gate; a timed-out worker retains its slot until it exits, preventing repeated reloads from accumulating blocked readers. Watcher polling also stays off runtime worker threads so shutdown can reach cleanup while the configuration filesystem is unavailable.
 - The installed unit asks systemd to restart a failed daemon after five seconds.

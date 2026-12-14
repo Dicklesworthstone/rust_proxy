@@ -5844,6 +5844,7 @@ struct DaemonResources {
     ownership: Option<state::DaemonOwnership>,
     firewall: Option<state::FirewallReceipt>,
     firewall_started: bool,
+    firewall_withdrawn: bool,
     receipt_path: PathBuf,
     pid_path: PathBuf,
     pid_written: bool,
@@ -5886,25 +5887,38 @@ impl DaemonResources {
             .context("Acquired firewall receipt is missing its backend")
     }
 
+    /// Stop redirecting new flows while retaining the PID, receipt and lifetime
+    /// lock. Existing conntrack entries and accepted sockets can finish before
+    /// another daemon is allowed to acquire this routing namespace.
+    fn withdraw_routing(&mut self) -> Result<()> {
+        if let Some(receipt) = &self.firewall {
+            anyhow::ensure!(
+                self.firewall_started,
+                "Firewall preparation did not establish ownership; retaining receipt {} and PID file {} for inspection and cleanup-stale recovery",
+                self.receipt_path.display(),
+                self.pid_path.display()
+            );
+            if !self.firewall_withdrawn {
+                receipt.require_network_namespace()?;
+                let _deadline = iptables::OperationDeadline::cleanup();
+                let backend = iptables::RecordedBackendGuard::enter(receipt.firewall_backend)?;
+                iptables::clear_rules(&receipt.chain_name, &receipt.ipset_name)?;
+                backend.verify()?;
+                self.firewall_withdrawn = true;
+            }
+        }
+        Ok(())
+    }
+
     fn cleanup(&mut self) -> Result<()> {
+        let withdrawal = self.withdraw_routing();
         // Consume the in-memory attempt so Drop does not repeat a failed,
         // potentially slow cleanup. Its on-disk receipt survives every error
         // until a later owner successfully removes the recorded resources.
         let pid_written = std::mem::take(&mut self.pid_written);
         let receipt = self.firewall.take();
-        if let Some(receipt) = &receipt {
-            anyhow::ensure!(
-                std::mem::take(&mut self.firewall_started),
-                "Firewall preparation did not establish ownership; retaining receipt {} and PID file {} for inspection and cleanup-stale recovery",
-                self.receipt_path.display(),
-                self.pid_path.display()
-            );
-            receipt.require_network_namespace()?;
-            let _deadline = iptables::OperationDeadline::cleanup();
-            let backend = iptables::RecordedBackendGuard::enter(receipt.firewall_backend)?;
-            iptables::clear_rules(&receipt.chain_name, &receipt.ipset_name)?;
-            backend.verify()?;
-        }
+        self.firewall_started = false;
+        withdrawal?;
         if pid_written {
             state::remove_owned_pidfile(&self.pid_path, std::process::id())?;
         }
@@ -6067,6 +6081,7 @@ async fn run_daemon() -> Result<()> {
         },
         firewall: None,
         firewall_started: false,
+        firewall_withdrawn: false,
         receipt_path: PathBuf::from(state::DEFAULT_FIREWALL_RECEIPT_PATH),
         pid_path: PathBuf::from(state::DEFAULT_PID_PATH),
         pid_written: false,
@@ -6466,7 +6481,7 @@ async fn run_daemon() -> Result<()> {
     // Proxy task: consumes the config bus; each accepted connection
     // snapshots the latest validated config (hot-reload pickup).
     let runtime_arc = Arc::new(runtime_state.clone());
-    let (proxy_shutdown_tx, proxy_shutdown_rx) = tokio::sync::watch::channel(false);
+    let (proxy_shutdown_tx, proxy_shutdown_rx) = tokio::sync::watch::channel(None);
     let mut proxy_task = tokio::spawn(proxy::run_proxy_with_load_balancing(
         listener,
         config_rx.clone(),
@@ -6646,7 +6661,6 @@ async fn run_daemon() -> Result<()> {
     };
     // Release any in-progress snapshot and generation guards before teardown.
     drop(notify_manager);
-    let _ = proxy_shutdown_tx.send(true);
     observation_task.abort();
     let _ = observation_task.await;
     runtime_state.set_ready(false).await;
@@ -6658,6 +6672,22 @@ async fn run_daemon() -> Result<()> {
         routing_task.abort();
         let _ = routing_task.await;
     }
+    // No publisher may recreate routing after this point. Keep the listener
+    // open until new-flow redirection is withdrawn, then drain the sockets
+    // already accepted under the applied generation. Hold recovery evidence
+    // and lifetime ownership through the final accounting flush below.
+    let withdrawal_result = resources.withdraw_routing();
+    let drain_timeout = match &withdrawal_result {
+        Ok(()) => Duration::from_secs(config_rx.borrow().settings.shutdown_drain_timeout_secs),
+        Err(error) => {
+            tracing::error!(
+                %error,
+                "Routing withdrawal failed; closing tunnels before retrying cleanup"
+            );
+            Duration::ZERO
+        }
+    };
+    let _ = proxy_shutdown_tx.send(Some(drain_timeout));
     if let Some(ping_task) = ping_task {
         ping_task.abort();
         let _ = ping_task.await;
@@ -6679,32 +6709,21 @@ async fn run_daemon() -> Result<()> {
     let proxy_stop = if proxy_finished {
         Ok(())
     } else {
-        match tokio::time::timeout(Duration::from_secs(3), &mut proxy_task).await {
+        match tokio::time::timeout(drain_timeout + Duration::from_secs(1), &mut proxy_task).await {
             Ok(Ok(result)) => result,
             Ok(Err(err)) => Err(anyhow::anyhow!("Proxy task failed during shutdown: {err}")),
             Err(_) => {
                 proxy_task.abort();
                 let _ = proxy_task.await;
                 Err(anyhow::anyhow!(
-                    "Proxy shutdown exceeded its three-second budget"
+                    "Proxy shutdown exceeded its {}-second drain and cancellation budget",
+                    drain_timeout.as_secs() + 1
                 ))
             }
         }
     };
     flush_task.abort();
     let _ = flush_task.await;
-    let cleanup_result = if notification_pending && outcome.is_ok() {
-        resources
-            .cleanup()
-            .context("Interrupted service startup could not finish cleanup")
-    } else {
-        resources.cleanup()
-    };
-    if !test_mode && cleanup_result.is_ok() {
-        tracing::info!("Owned firewall and pidfile cleanup completed");
-    } else if test_mode {
-        tracing::info!("test mode: skipping iptables cleanup");
-    }
     // A cancelled flush caller leaves its owned persistence worker intact.
     // Bound shutdown even if that worker is stuck in native filesystem I/O;
     // main exits after the final publication without waiting for detached I/O.
@@ -6725,6 +6744,18 @@ async fn run_daemon() -> Result<()> {
             Err(error)
         }
     };
+    let cleanup_result = if notification_pending && outcome.is_ok() {
+        resources
+            .cleanup()
+            .context("Interrupted service startup could not finish cleanup")
+    } else {
+        resources.cleanup()
+    };
+    if !test_mode && cleanup_result.is_ok() {
+        tracing::info!("Owned firewall and pidfile cleanup completed");
+    } else if test_mode {
+        tracing::info!("test mode: skipping iptables cleanup");
+    }
     let stopped_publication = publish_live_runtime(
         &runtime_state,
         &state,
@@ -6741,6 +6772,7 @@ async fn run_daemon() -> Result<()> {
     }
     outcome
         .and(proxy_stop)
+        .and(withdrawal_result)
         .and(cleanup_result)
         .and(flush_result)
 }
@@ -12738,6 +12770,7 @@ mod tests {
                 receipt_path: receipt_path.clone(),
                 pid_path: pid_path.clone(),
                 firewall_started: false,
+                firewall_withdrawn: false,
                 pid_written: true,
             };
             assert!(resources.prepare_firewall(receipt.clone()).is_err());
@@ -12772,6 +12805,7 @@ mod tests {
                 receipt_path: receipt_path.clone(),
                 pid_path: pid_path.clone(),
                 firewall_started: false,
+                firewall_withdrawn: false,
                 pid_written: true,
             };
             let error = resources
@@ -12996,6 +13030,7 @@ mod tests {
                 ownership: Some(state::DaemonOwnership::acquire(&self.lock_path)?),
                 firewall: None,
                 firewall_started: false,
+                firewall_withdrawn: false,
                 receipt_path: self.receipt_path.clone(),
                 pid_path: self.pid_path.clone(),
                 pid_written: false,
@@ -13942,6 +13977,49 @@ mod tests {
     }
 
     #[test]
+    fn routing_withdrawal_preserves_ownership_until_drain_finalization() -> Result<()> {
+        let fixture = CleanupReceiptFixture::new()?;
+        fixture.publish(true)?;
+        fixture.prepare_backend(false);
+        let mut resources = DaemonResources {
+            ownership: Some(state::DaemonOwnership::acquire(&fixture.lock_path)?),
+            firewall: Some(fixture.receipt.clone()),
+            firewall_started: true,
+            firewall_withdrawn: false,
+            receipt_path: fixture.receipt_path.clone(),
+            pid_path: fixture.pid_path.clone(),
+            pid_written: true,
+        };
+        iptables::with_test_spawn(receipt_cleanup_backend, || -> Result<()> {
+            resources.withdraw_routing()?;
+            assert!(resources.firewall_withdrawn);
+            assert_eq!(
+                state::FirewallReceipt::load(&fixture.receipt_path)?,
+                Some(fixture.receipt.clone())
+            );
+            assert_eq!(
+                state::read_pidfile(&fixture.pid_path),
+                Some(std::process::id())
+            );
+            assert!(state::DaemonOwnership::acquire(&fixture.lock_path).is_err());
+            let withdrawn_commands = CLEANUP_COMMANDS.with(|commands| commands.borrow().len());
+            resources.cleanup()?;
+            assert!(!fixture.receipt_path.exists());
+            assert!(!fixture.pid_path.exists());
+            assert!(state::DaemonOwnership::acquire(&fixture.lock_path).is_err());
+            // Finalization must not reclaim names that were already released;
+            // another application may have created objects under them meanwhile.
+            CLEANUP_COMMANDS.with(|commands| {
+                assert_eq!(commands.borrow().len(), withdrawn_commands);
+            });
+            Ok(())
+        })?;
+        drop(resources);
+        assert!(state::DaemonOwnership::acquire(&fixture.lock_path).is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn startup_resource_drop_keeps_receipt_and_pid_when_firewall_cleanup_fails() -> Result<()> {
         for fail in [true, false] {
             let fixture = CleanupReceiptFixture::new()?;
@@ -13954,6 +14032,7 @@ mod tests {
                     ownership: Some(ownership),
                     firewall: Some(fixture.receipt.clone()),
                     firewall_started: true,
+                    firewall_withdrawn: false,
                     receipt_path: fixture.receipt_path.clone(),
                     pid_path: fixture.pid_path.clone(),
                     pid_written: true,

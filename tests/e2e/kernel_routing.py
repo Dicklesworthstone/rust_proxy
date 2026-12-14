@@ -25,6 +25,7 @@ TARGET = "198.18.0.3"
 CONTROL = "198.18.0.4"
 FEED = "198.18.0.5"
 ORIGIN_PORT = 18080
+DRAIN_PORT = 18081
 PROXY_PORT = 13128
 PID_FILE = Path("/run/rust_proxy.pid")
 RECEIPT = Path("/run/rust_proxy.firewall.json")
@@ -64,6 +65,26 @@ async def peer(ready, log, upstream=UPSTREAM, target=TARGET, control=CONTROL):
         finally:
             writer.close()
 
+    async def drain_origin(reader, writer):
+        try:
+            address = writer.get_extra_info("peername")[0].encode()
+            while data := await asyncio.wait_for(reader.readline(), timeout=12):
+                writer.write(address + b" " + data)
+                await writer.drain()
+            # A response after the client's FIN proves that draining preserves
+            # half-close semantics, not only bidirectional traffic before EOF.
+            writer.write(b"drain complete\n")
+            await writer.drain()
+        finally:
+            writer.close()
+
+    async def relay(reader, writer):
+        while data := await asyncio.wait_for(reader.read(16384), timeout=12):
+            writer.write(data)
+            await writer.drain()
+        writer.write_eof()
+        await writer.drain()
+
     async def connect(reader, writer):
         backend = None
         try:
@@ -78,18 +99,22 @@ async def peer(ready, log, upstream=UPSTREAM, target=TARGET, control=CONTROL):
                 return
             with log.open("ab") as stream:
                 stream.write(request)
-            destinations = {f"CONNECT {ip}:{ORIGIN_PORT} HTTP/1.1\r\n".encode(): ip
+            destinations = {f"CONNECT {ip}:{ORIGIN_PORT} HTTP/1.1\r\n".encode(): (ip, ORIGIN_PORT)
                             for ip in (target, control)}
+            destinations[f"CONNECT {target}:{DRAIN_PORT} HTTP/1.1\r\n".encode()] = (target, DRAIN_PORT)
             if request not in destinations:
                 writer.write(b"HTTP/1.1 403 Forbidden\r\n\r\n")
                 await writer.drain()
                 return
             await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=4)
             receiver, backend = await asyncio.open_connection(
-                destinations[request], ORIGIN_PORT, local_addr=(upstream, 0)
+                *destinations[request], local_addr=(upstream, 0)
             )
             writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await writer.drain()
+            if destinations[request][1] == DRAIN_PORT:
+                await asyncio.gather(relay(reader, backend), relay(receiver, writer))
+                return
             backend.write(await asyncio.wait_for(reader.readline(), timeout=4))
             await backend.drain()
             writer.write(await asyncio.wait_for(receiver.readline(), timeout=4))
@@ -123,6 +148,7 @@ async def peer(ready, log, upstream=UPSTREAM, target=TARGET, control=CONTROL):
     feed_tls.load_cert_chain(ready.parent / "feed.crt", ready.parent / "feed.key")
     async with await asyncio.start_server(origin, target, ORIGIN_PORT), \
             await asyncio.start_server(origin, control, ORIGIN_PORT), \
+            await asyncio.start_server(drain_origin, target, DRAIN_PORT), \
             await asyncio.start_server(connect, upstream, PROXY_PORT), \
             await asyncio.start_server(provider_feed, FEED, 443, ssl=feed_tls):
         ready.touch()
@@ -426,6 +452,93 @@ allow_direct_fallback = {str(health).lower()}
 degradation_delay_secs = 0
 metrics_enabled = false
 ''')
+
+
+def qualify_graceful_drain(binary, env, config, log, baseline):
+    """Withdraw real NAT before draining, preserving existing conntrack flows."""
+    for stop in (signal.SIGTERM, signal.SIGINT):
+        work = WORK / f"graceful-drain-{stop.name}"
+        work.mkdir()
+        write_config(config, FIRST)
+        with config.open("a") as stream:
+            stream.write("shutdown_drain_timeout_secs = 8\n")
+        run(binary, "targets", "add", "selected.test", env=env)
+        notify = str(work / "notify")
+        local_env = dict(env, RUST_PROXY_STATE_DIR=str(work / "state"), NOTIFY_SOCKET=notify)
+        before_requests = log.read_text().splitlines()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as manager, \
+                (work / "daemon.log").open("w+") as daemon_log:
+            manager.bind(notify)
+            manager.settimeout(15)
+            process = subprocess.Popen([binary, "daemon"], env=local_env,
+                                       stdout=daemon_log, stderr=subprocess.STDOUT)
+            try:
+                require(manager.recv(256) == b"READY=1", "drain fixture missed service readiness")
+                receipt = RECEIPT.read_bytes()
+                pid = PID_FILE.read_bytes()
+                require(int(pid) == process.pid, "drain fixture published another daemon's PID")
+                sent, received = 0, 0
+                with socket.create_connection(("selected.test", DRAIN_PORT), timeout=4) as client, \
+                        client.makefile("rb") as response:
+                    def transfer(label):
+                        nonlocal sent, received
+                        frame = b"\x00\xff" + os.urandom(48).hex().encode() + b"\n"
+                        client.sendall(frame)
+                        expected = UPSTREAM.encode() + b" " + frame
+                        require(response.readline(256) == expected,
+                                f"{label}: established conntrack flow lost its upstream or payload")
+                        sent += len(frame)
+                        received += len(expected)
+
+                    transfer("before stop")
+                    stopped_at = time.monotonic()
+                    process.send_signal(stop)
+                    wait_for(process, "new-flow routing withdrawal before tunnel drain",
+                             lambda: firewall() == baseline)
+                    require(RECEIPT.read_bytes() == receipt and PID_FILE.read_bytes() == pid,
+                            "routing withdrawal prematurely finalized ownership")
+                    for command in ([binary, "daemon"],
+                                    [binary, "cleanup-stale", "--recorded-only"]):
+                        refused = subprocess.run(command, env=local_env, text=True,
+                                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                                 timeout=4)
+                        require(refused.returncode > 0,
+                                f"competing owner entered during live drain: {refused.stdout}")
+                        require(RECEIPT.read_bytes() == receipt and PID_FILE.read_bytes() == pid
+                                and firewall() == baseline,
+                                "competing owner changed draining daemon's recovery evidence")
+                    exchange("selected.test", CLIENT, "new traffic stays direct during drain")
+                    # Pass both old hard-coded deadlines without relying on a
+                    # delayed stop signal or a replacement upstream connection.
+                    remaining = stopped_at + 3.25 - time.monotonic()
+                    if remaining > 0:
+                        time.sleep(remaining)
+                    require(process.poll() is None, "daemon exited at the old drain deadline")
+                    transfer("after old drain deadline")
+                    client.shutdown(socket.SHUT_WR)
+                    tail = b"drain complete\n"
+                    require(response.readline(256) == tail,
+                            "server's response after client half-close was truncated")
+                    received += len(tail)
+                    require(response.read(1) == b"", "completed tunnel did not deliver EOF")
+                require(process.wait(timeout=4) == 0, "completed drain did not exit normally")
+                counters = json.loads((work / "state" / "state.json").read_text())["proxies"]["peer"]
+                require((counters["bytes_sent"], counters["bytes_received"]) == (sent, received),
+                        f"final drain accounting lost or duplicated bytes: {counters}")
+                require(log.read_text().splitlines()
+                        == before_requests + [f"CONNECT {TARGET}:{DRAIN_PORT} HTTP/1.1"],
+                        "drain replayed traffic or proxied a new direct connection")
+                require(firewall() == baseline and not PID_FILE.exists() and not RECEIPT.exists(),
+                        "completed drain retained owned resources or changed foreign routing")
+                print(f"PASS {stop.name} withdraws new-flow routing, preserves live tunnels "
+                      "and ownership, and flushes exact final bytes", flush=True)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=3)
+                if sys.exc_info()[0]:
+                    daemon_log.seek(0)
+                    print(daemon_log.read(), file=sys.stderr)
 
 
 def qualify_source_only_startup(binary, env, config, log, baseline):
@@ -1136,6 +1249,8 @@ def isolated(binary, namespace_fds):
             require(firewall() == baseline, "failed-reload exercise left routing behind")
 
             qualify_restart_routing_outage(binary, env, log, baseline)
+
+            qualify_graceful_drain(binary, env, config, log, baseline)
 
             qualify_service_post_stop(binary, env, log, baseline, "post-stop-root", "invalid")
             qualify_capability_service(binary, env, log, baseline)

@@ -73,9 +73,9 @@ SyslogIdentifier=rust_proxy
 # Create /etc/rust_proxy.env with: PROXY_USER=xxx PROXY_PASS=yyy
 EnvironmentFile=-/etc/rust_proxy.env
 
-# Kill signal and timeout
+# Maximum live tunnel drain (300s), bounded routing cleanup and final flush.
 KillSignal=SIGINT
-TimeoutStopSec=30
+TimeoutStopSec=330
 
 [Install]
 WantedBy=multi-user.target

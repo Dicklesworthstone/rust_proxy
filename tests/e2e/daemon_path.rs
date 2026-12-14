@@ -883,6 +883,237 @@ async fn sigint_and_sigterm_drain_an_open_tunnel_and_exit_normally() -> Result<(
 }
 
 #[tokio::test]
+async fn reloaded_shutdown_budget_preserves_a_transfer_past_the_old_deadline() -> Result<()> {
+    require_non_root();
+    let mock = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let listen_port = free_listen_port();
+    let home = write_test_config(mock.port, listen_port)?;
+    let config_path = home._temp.path().join(".config/rust_proxy/config.toml");
+    let state_dir = home._temp.path().join(".state/rust_proxy");
+    let stderr_path = home._temp.path().join("drain-daemon.stderr.log");
+    let notify_path = home._temp.path().join("notify");
+    let receiver = tokio::net::UnixDatagram::bind(&notify_path)?;
+    let mut child = daemon_command(&home, true, &stderr_path)?
+        .env("NOTIFY_SOCKET", &notify_path)
+        .spawn()?;
+    let result: Result<()> = async {
+        let mut message = [0; 64];
+        let count =
+            tokio::time::timeout(Duration::from_secs(5), receiver.recv(&mut message)).await??;
+        assert_eq!(&message[..count], b"READY=1");
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], listen_port));
+        let mut client = TcpStream::connect(address).await?;
+        client.write_all(PAYLOAD).await?;
+        let mut echoed = vec![0; PAYLOAD.len()];
+        tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut echoed)).await??;
+        assert_eq!(echoed, PAYLOAD);
+
+        // Change the stop policy after this tunnel was established. The next
+        // stop must use the applied generation, not admission/startup config.
+        let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&config_path)?)?;
+        config["settings"]
+            .as_table_mut()
+            .context("settings table")?
+            .insert("shutdown_drain_timeout_secs".into(), 6.into());
+        std::fs::write(&config_path, toml::to_string(&config)?)?;
+        let reload = tokio::time::timeout(
+            Duration::from_secs(8),
+            tokio::process::Command::new(proxy_binary())
+                .args(["reload", "--wait", "--timeout-secs", "5"])
+                .env("RUST_PROXY_CONFIG", &config_path)
+                .env("RUST_PROXY_STATE_DIR", &state_dir)
+                .env_remove("RUST_PROXY_OUTPUT_FORMAT")
+                .env_remove("TOON_DEFAULT_FORMAT")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??;
+        let reply: serde_json::Value = serde_json::from_slice(&reload.stdout)?;
+        assert!(reload.status.success(), "{reload:?}");
+        assert_eq!(reply["result"], "applied", "{reply}");
+        assert_eq!(reply["pid"], child.id(), "{reply}");
+
+        let stopped = tokio::time::Instant::now();
+        let signal = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .output()?;
+        assert!(signal.status.success(), "{signal:?}");
+        // Both the former two-second tunnel budget and three-second owner
+        // timeout have passed. A live, idle tunnel must still carry new bytes.
+        tokio::time::sleep_until(stopped + Duration::from_millis(3250)).await;
+        assert!(
+            child.try_wait()?.is_none(),
+            "daemon ignored the applied drain budget"
+        );
+        assert!(
+            TcpStream::connect(address).await.is_err(),
+            "shutdown still admitted new clients"
+        );
+        client.write_all(PAYLOAD).await?;
+        let mut later = vec![0; PAYLOAD.len()];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut later)).await??;
+        assert_eq!(later, PAYLOAD, "draining transfer lost bytes");
+        client.shutdown().await?;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), client.read(&mut [0])).await??,
+            0,
+            "half-close did not complete the tunnel"
+        );
+        let status = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    return Ok::<_, anyhow::Error>(status);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+        assert!(status.success(), "{status}");
+        assert!(!read_stderr(&stderr_path).contains("Tunnel drain budget expired"));
+        let requests = mock.get_requests();
+        assert_eq!(
+            requests.len(),
+            1,
+            "drain replayed or admitted another connection: {requests:?}"
+        );
+        assert_eq!(
+            requests[0].request_line,
+            format!("CONNECT {ORIGINAL_DST} HTTP/1.1")
+        );
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state_dir.join("state.json"))?)?;
+        assert_eq!(state["proxies"]["mock"]["bytes_sent"], 2 * PAYLOAD.len());
+        assert_eq!(state["proxies"]["mock"]["bytes_received"], 2 * PAYLOAD.len());
+        Ok(())
+    }
+    .await;
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result.with_context(|| read_stderr(&stderr_path))
+}
+
+#[tokio::test]
+async fn shutdown_budget_bounds_established_and_pending_tunnels_and_flushes_bytes() -> Result<()> {
+    require_non_root();
+    for (budget, signal) in [(0, "-INT"), (1, "-TERM")] {
+        let mock = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+        let listen_port = free_listen_port();
+        let home = write_test_config(mock.port, listen_port)?;
+        let config_path = home._temp.path().join(".config/rust_proxy/config.toml");
+        let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&config_path)?)?;
+        config["settings"]
+            .as_table_mut()
+            .context("settings table")?
+            .insert("shutdown_drain_timeout_secs".into(), budget.into());
+        std::fs::write(&config_path, toml::to_string(&config)?)?;
+        let stderr_path = home._temp.path().join("bounded-drain-daemon.stderr.log");
+        let notify_path = home._temp.path().join("notify");
+        let receiver = tokio::net::UnixDatagram::bind(&notify_path)?;
+        let mut child = daemon_command(&home, true, &stderr_path)?
+            .env("NOTIFY_SOCKET", &notify_path)
+            .spawn()?;
+        let result: Result<()> = async {
+            let mut message = [0; 64];
+            let count =
+                tokio::time::timeout(Duration::from_secs(5), receiver.recv(&mut message)).await??;
+            assert_eq!(&message[..count], b"READY=1");
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], listen_port));
+            let mut established = TcpStream::connect(address).await?;
+            established.write_all(PAYLOAD).await?;
+            let mut echoed = vec![0; PAYLOAD.len()];
+            tokio::time::timeout(Duration::from_secs(3), established.read_exact(&mut echoed))
+                .await??;
+            assert_eq!(echoed, PAYLOAD);
+            mock.set_behavior(MockBehavior::Failing {
+                error: crate::common::mock_proxy::MockError::Timeout,
+            });
+            let mut pending = TcpStream::connect(address).await?;
+            pending.write_all(PAYLOAD).await?;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while mock.get_requests().len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+
+            let stopped = tokio::time::Instant::now();
+            let sent = Command::new("kill")
+                .args([signal, &child.id().to_string()])
+                .output()?;
+            assert!(sent.status.success(), "{sent:?}");
+            let close_budget = if budget == 0 {
+                Duration::from_millis(1500)
+            } else {
+                Duration::from_secs(3)
+            };
+            tokio::time::timeout(close_budget, async {
+                for client in [&mut established, &mut pending] {
+                    match client.read(&mut [0]).await {
+                        Ok(0) => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::ConnectionAborted
+                            ) => {}
+                        result => anyhow::bail!(
+                            "stop left a tunnel open or relayed pending bytes: {result:?}"
+                        ),
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .context("configured stop did not bound admitted connections")??;
+            if budget == 1 {
+                assert!(
+                    stopped.elapsed() >= Duration::from_secs(1),
+                    "nonzero drain was skipped"
+                );
+            }
+            let status = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(status) = child.try_wait()? {
+                        return Ok::<_, anyhow::Error>(status);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await??;
+            assert!(status.success(), "{status}");
+            assert!(
+                TcpStream::connect(address).await.is_err(),
+                "listener survived stop"
+            );
+            let requests = mock.get_requests();
+            assert_eq!(
+                requests.len(),
+                2,
+                "shutdown started unexpected upstream attempts: {requests:?}"
+            );
+            assert!(requests
+                .iter()
+                .all(|request| request.request_line == format!("CONNECT {ORIGINAL_DST} HTTP/1.1")));
+            let state: serde_json::Value = serde_json::from_slice(&std::fs::read(
+                home._temp.path().join(".state/rust_proxy/state.json"),
+            )?)?;
+            assert_eq!(state["proxies"]["mock"]["bytes_sent"], PAYLOAD.len());
+            assert_eq!(state["proxies"]["mock"]["bytes_received"], PAYLOAD.len());
+            Ok(())
+        }
+        .await;
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result.with_context(|| read_stderr(&stderr_path))?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn sigterm_bounds_final_flush_with_a_stalled_native_state_reader() -> Result<()> {
     use std::os::fd::AsRawFd;
 
