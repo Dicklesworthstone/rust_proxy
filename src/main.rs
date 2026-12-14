@@ -544,162 +544,154 @@ async fn async_main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    config::select_command_paths(cli.config, cli.state_dir)?;
+    let (command_name, output) = command_output(&cli.command);
+    let result = async {
+        // Select output first: an invalid explicit path is still a failure of
+        // the parsed command and must honor its requested machine format.
+        config::select_command_paths(cli.config, cli.state_dir)?;
+        dispatch_command(cli.command, &output).await
+    }
+    .await;
+    if let (Some(command_name), Err(error)) = (command_name, &result) {
+        output.print_command_failure(command_name, error);
+    }
+    // Preserve the original failure and exit status. stderr retains its
+    // diagnostic chain, including when a command already emitted its result.
+    result
+}
 
-    match cli.command {
-        Commands::Init {
-            force,
-            output: args,
-        } => {
-            let output =
-                OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
-            init_config(force, &output)?
-        }
-        Commands::Proxy { command } => {
-            let (ProxyCmd::List(args)
-            | ProxyCmd::Add { output: args, .. }
-            | ProxyCmd::Update { output: args, .. }
-            | ProxyCmd::Remove { output: args, .. }) = &command;
-            let output =
-                OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
-            proxy_cmd(command, &output)?
-        }
-        Commands::Targets { command } => {
-            let (TargetCmd::List(args)
-            | TargetCmd::Add { output: args, .. }
-            | TargetCmd::Remove { output: args, .. }
-            | TargetCmd::Ranges { output: args, .. }
-            | TargetCmd::Routes { output: args, .. }) = &command;
-            let output =
-                OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
-            targets_cmd(command, &output)?
-        }
-        Commands::List(args) => {
-            let output =
-                OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
-            list_cmd(&output)?
-        }
-        Commands::Activate {
-            id,
-            select,
-            run,
-            output: args,
-        } => {
-            let output =
-                OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
-            activate_cmd(id, select, run, &output).await?
-        }
-        Commands::Deactivate {
-            keep_rules,
-            dry_run,
-            output: args,
-        } => {
-            let output =
-                OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
-            deactivate_cmd(keep_rules, dry_run, &output)?
-        }
-        Commands::CleanupStale {
-            recorded_only,
-            output: args,
-        } => {
-            let output =
-                OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
-            cleanup_stale_cmd(recorded_only, &output)?
-        }
-        Commands::Service { action } => {
-            let (ServiceAction::Install { output: args, .. }
-            | ServiceAction::Uninstall { output: args, .. }
-            | ServiceAction::Generate { machine: args, .. }) = &action;
-            let output =
-                OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
-            service_cmd(action, &output)?
-        }
-        Commands::Daemon => run_daemon().await?,
-        Commands::Reload {
-            wait,
-            timeout_secs,
-            output: args,
-        } => {
-            let output =
-                OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
-            reload_cmd(
-                &output,
-                wait.then(|| Duration::from_secs(timeout_secs.unwrap_or(30))),
-            )
-            .await?
-        }
-        Commands::Status(args) => {
-            let output =
-                OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
-            status_cmd(&output)?
-        }
-        Commands::Diagnose(args) => {
-            let output =
-                OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
-            diagnose_cmd(&output).await?
-        }
+/// Choose one dispatcher for both the command and its failure boundary.
+/// Daemon logs and raw completion scripts keep their existing stream contract.
+fn command_output(command: &Commands) -> (Option<&'static str>, OutputDispatcher) {
+    let operational = |name: &'static str, args: &OutputArgs| {
+        (
+            Some(name),
+            OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into)),
+        )
+    };
+    match command {
+        Commands::Init { output, .. } => operational("init", output),
+        Commands::Proxy { command } => match command {
+            ProxyCmd::Add { output, .. } => operational("proxy add", output),
+            ProxyCmd::Update { output, .. } => operational("proxy update", output),
+            ProxyCmd::Remove { output, .. } => operational("proxy remove", output),
+            ProxyCmd::List(output) => operational("proxy list", output),
+        },
+        Commands::Targets { command } => match command {
+            TargetCmd::Add { output, .. } => operational("targets add", output),
+            TargetCmd::Remove { output, .. } => operational("targets remove", output),
+            TargetCmd::List(output) => operational("targets list", output),
+            TargetCmd::Ranges { output, .. } => operational("targets ranges", output),
+            TargetCmd::Routes { output, .. } => operational("targets routes", output),
+        },
+        Commands::List(output) => operational("list", output),
+        Commands::Activate { output, .. } => operational("activate", output),
+        Commands::Deactivate { output, .. } => operational("deactivate", output),
+        Commands::CleanupStale { output, .. } => operational("cleanup-stale", output),
+        Commands::Service { action } => match action {
+            ServiceAction::Install { output, .. } => operational("service install", output),
+            ServiceAction::Uninstall { output, .. } => operational("service uninstall", output),
+            ServiceAction::Generate { machine, .. } => operational("service generate", machine),
+        },
+        Commands::Reload { output, .. } => operational("reload", output),
+        Commands::Status(output) => operational("status", output),
+        Commands::Diagnose(output) => operational("diagnose", output),
         Commands::Doctor {
             json,
             format,
             quiet,
-            offline,
-        } => {
-            let output = OutputDispatcher::from_flags(json, quiet, format.map(Into::into));
-            doctor_cmd(&output, offline).await?
-        }
+            ..
+        } => (
+            Some("doctor"),
+            OutputDispatcher::from_flags(*json, *quiet, format.map(Into::into)),
+        ),
         Commands::Check {
-            strict,
             json,
             format,
             quiet,
+            ..
+        } => (
+            Some("check"),
+            OutputDispatcher::from_flags(*json, *quiet, format.map(Into::into)),
+        ),
+        Commands::Test { json, format, .. } => (
+            Some("test"),
+            OutputDispatcher::from_flags(*json, false, format.map(Into::into)),
+        ),
+        Commands::Trace { json, format, .. } => (
+            Some("trace"),
+            OutputDispatcher::from_flags(*json, false, format.map(Into::into)),
+        ),
+        Commands::Ping { json, format, .. } => (
+            Some("ping"),
+            OutputDispatcher::from_flags(*json, false, format.map(Into::into)),
+        ),
+        Commands::Completions {
+            action: Some(CompletionAction::Install { output, .. }),
+            ..
+        } => operational("completions install", output),
+        Commands::Completions {
+            action: Some(CompletionAction::Uninstall { output, .. }),
+            ..
+        } => operational("completions uninstall", output),
+        Commands::Daemon
+        | Commands::Completions {
+            action: None | Some(CompletionAction::Generate { .. }),
+            ..
+        } => (None, OutputDispatcher::default()),
+    }
+}
+
+async fn dispatch_command(command: Commands, output: &OutputDispatcher) -> Result<()> {
+    match command {
+        Commands::Init { force, .. } => init_config(force, output),
+        Commands::Proxy { command } => proxy_cmd(command, output),
+        Commands::Targets { command } => targets_cmd(command, output),
+        Commands::List(_) => list_cmd(output),
+        Commands::Activate {
+            id, select, run, ..
+        } => activate_cmd(id, select, run, output).await,
+        Commands::Deactivate {
+            keep_rules,
+            dry_run,
+            ..
+        } => deactivate_cmd(keep_rules, dry_run, output),
+        Commands::CleanupStale { recorded_only, .. } => cleanup_stale_cmd(recorded_only, output),
+        Commands::Service { action } => service_cmd(action, output),
+        Commands::Daemon => run_daemon().await,
+        Commands::Reload {
+            wait, timeout_secs, ..
+        } => {
+            reload_cmd(
+                output,
+                wait.then(|| Duration::from_secs(timeout_secs.unwrap_or(30))),
+            )
+            .await
+        }
+        Commands::Status(_) => status_cmd(output),
+        Commands::Diagnose(_) => diagnose_cmd(output).await,
+        Commands::Doctor { offline, .. } => doctor_cmd(output, offline).await,
+        Commands::Check {
+            strict,
             test_connectivity,
             validate_health_target,
-        } => {
-            let output = OutputDispatcher::from_flags(json, quiet, format.map(Into::into));
-            check_cmd(strict, test_connectivity, validate_health_target, &output).await?
-        }
+            ..
+        } => check_cmd(strict, test_connectivity, validate_health_target, output).await,
         Commands::Test {
             url,
-            json,
-            format,
             verbose,
             no_dns,
-        } => {
-            let output = OutputDispatcher::from_flags(json, false, format.map(Into::into));
-            test_cmd(&url, verbose, no_dns, &output).await?
-        }
-        Commands::Trace {
-            target,
-            json,
-            format,
-            tls,
-        } => {
-            let output = OutputDispatcher::from_flags(json, false, format.map(Into::into));
-            trace_cmd(&target, tls, &output).await?
-        }
+            ..
+        } => test_cmd(&url, verbose, no_dns, output).await,
+        Commands::Trace { target, tls, .. } => trace_cmd(&target, tls, output).await,
         Commands::Ping {
             proxy_id,
-            json,
-            format,
             count,
             interval_ms,
-        } => {
-            let output = OutputDispatcher::from_flags(json, false, format.map(Into::into));
-            ping_cmd(proxy_id, count, interval_ms, &output).await?
-        }
-        Commands::Completions { shell, action } => {
-            let output = match &action {
-                Some(
-                    CompletionAction::Install { output: args, .. }
-                    | CompletionAction::Uninstall { output: args, .. },
-                ) => OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into)),
-                _ => OutputDispatcher::from_flags(false, false, None),
-            };
-            completions_cmd(shell, action, &output)?
-        }
+            ..
+        } => ping_cmd(proxy_id, count, interval_ms, output).await,
+        Commands::Completions { shell, action } => completions_cmd(shell, action, output),
     }
-
-    Ok(())
 }
 
 fn init_config(force: bool, output: &OutputDispatcher) -> Result<()> {

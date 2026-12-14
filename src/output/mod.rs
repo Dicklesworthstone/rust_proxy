@@ -37,6 +37,7 @@ use rich_rust::prelude::*;
 use rich_rust::renderables::Renderable;
 use serde::Serialize;
 use std::io::{self, IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Output mode determines how content is rendered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,6 +296,9 @@ pub struct OutputDispatcher {
     format: OutputFormat,
     /// Console is only created for Human mode to save resources.
     console: Option<Console>,
+    /// A command may publish detailed failure evidence before returning Err.
+    /// Its failure boundary must not append a second machine document.
+    machine_result_emitted: AtomicBool,
 }
 
 impl OutputDispatcher {
@@ -311,6 +315,7 @@ impl OutputDispatcher {
             mode,
             format,
             console,
+            machine_result_emitted: AtomicBool::new(false),
         }
     }
 
@@ -379,6 +384,7 @@ impl OutputDispatcher {
         }
         if let Some(output) = self.encode_machine(value, true) {
             println!("{output}");
+            self.machine_result_emitted.store(true, Ordering::Relaxed);
         }
     }
 
@@ -391,7 +397,31 @@ impl OutputDispatcher {
         }
         if let Some(output) = self.encode_machine(value, false) {
             println!("{output}");
+            self.machine_result_emitted.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Supply a machine result when a parsed operational command fails before
+    /// publishing one. Existing command-specific results retain their schema,
+    /// including a saved activation request followed by a daemon startup error.
+    /// Human and quiet errors continue through the command's stderr boundary.
+    pub fn print_command_failure(&self, command: &str, error: &anyhow::Error) {
+        if !self.mode.is_json() || self.machine_result_emitted.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut failure = serde_json::json!({
+            "code": "command_failed",
+            "message": error.to_string(),
+        });
+        let causes: Vec<_> = error.chain().skip(1).map(ToString::to_string).collect();
+        if !causes.is_empty() {
+            failure["causes"] = serde_json::json!(causes);
+        }
+        self.print_json(&serde_json::json!({
+            "ok": false,
+            "command": command,
+            "error": failure,
+        }));
     }
 
     fn encode_machine<T: Serialize>(&self, value: &T, pretty: bool) -> Option<String> {

@@ -782,6 +782,16 @@ installation reports unit publication and manager reload separately from
 starting or enabling the service. Previews include the proposed actions and
 leave configuration, files, and service state unchanged.
 
+When a parsed command fails before producing a result, machine output includes
+`ok: false`, the command name, and an `error` object with the stable code
+`command_failed`, its message, and any underlying `causes`. This covers errors
+such as a duplicate proxy, an invalid target, unavailable configuration, or a
+failed service operation. JSON/TOON selection and environment preferences apply
+to failures as well as successes. Commands that already produced a detailed
+diagnostic report keep that one report; a second error document is not appended.
+Always check the exit status as well as the result: for example, `activate --run`
+can save and report the selection before daemon startup subsequently fails.
+
 Shell completion **generation** (`completions bash` or `completions generate bash`)
 emits the raw script, since stdout is its file payload. Help/version output,
 quiet-mode silence, and the long-running daemon log stream are also separate

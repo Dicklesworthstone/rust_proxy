@@ -291,6 +291,37 @@ fn cli_8bnf_machine(
     Ok(value)
 }
 
+fn cli_8bnf_failure(
+    output: &std::process::Output,
+    format: &str,
+    command: &str,
+) -> anyhow::Result<serde_json::Value> {
+    assert_eq!(output.status.code(), Some(1));
+    let payload = cli_8bnf_machine(output, format)?;
+    let message = payload["error"]["message"]
+        .as_str()
+        .context("command failure is missing its message")?;
+    assert!(!message.is_empty());
+    let mut error = serde_json::json!({
+        "code": "command_failed",
+        "message": message,
+    });
+    if let Some(causes) = payload["error"].get("causes") {
+        let causes = causes.as_array().context("error causes must be an array")?;
+        assert!(!causes.is_empty(), "empty error causes must be omitted");
+        for cause in causes {
+            assert!(cause.as_str().is_some_and(|cause| !cause.is_empty()));
+        }
+        error["causes"] = causes.clone().into();
+    }
+    // Reject additional fields or a second generic error merged into TOON.
+    assert_eq!(
+        payload,
+        serde_json::json!({"ok": false, "command": command, "error": error})
+    );
+    Ok(payload)
+}
+
 async fn operational_tty_run(
     harness: &TestHarness,
     args: &[&str],
@@ -605,7 +636,11 @@ async fn operational_machine_selection_rejects_prompting_before_mutation() -> an
         toml::to_string(&cli_8bnf_config(&harness)?)?,
     )?;
     let original = std::fs::read(&harness.config_path)?;
-    for flags in [vec![], vec!["--json"], vec!["--format", "toon"]] {
+    for (flags, format) in [
+        (vec![], "json"),
+        (vec!["--json"], "json"),
+        (vec!["--format", "toon"], "toon"),
+    ] {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rust_proxy"));
         command
             .args(["activate", "--select"])
@@ -618,13 +653,184 @@ async fn operational_machine_selection_rejects_prompting_before_mutation() -> an
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), command.output())
             .await
             .context("machine selection waited for an interactive response")??;
-        assert_eq!(result.status.code(), Some(1));
-        assert!(result.stdout.is_empty());
+        let failure = cli_8bnf_failure(&result, format, "activate")?;
+        assert_eq!(
+            failure["error"],
+            serde_json::json!({
+                "code": "command_failed",
+                "message": "Interactive selection requires a terminal and human output; pass a proxy ID when piping or using --json/--format",
+            })
+        );
         assert!(String::from_utf8_lossy(&result.stderr).contains("pass a proxy ID"));
-        cli_8bnf_clean_output(&result);
         assert_eq!(std::fs::read(&harness.config_path)?, original);
         assert!(!harness.state_dir.join("state.json").exists());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn operational_failures_report_exact_machine_envelopes_without_mutation() -> anyhow::Result<()>
+{
+    let harness = TestHarness::new().await?;
+    std::fs::write(
+        &harness.config_path,
+        toml::to_string(&cli_8bnf_config(&harness)?)?,
+    )?;
+    let original = std::fs::read(&harness.config_path)?;
+    for (flags, format) in [
+        (vec![], "json"),
+        (vec!["--json"], "json"),
+        (vec!["--format", "toon"], "toon"),
+    ] {
+        for (mut args, command, message) in [
+            (
+                vec!["proxy", "remove", "missing"],
+                "proxy remove",
+                "Proxy not found: missing",
+            ),
+            (
+                vec!["proxy", "update", "missing", "--weight", "2"],
+                "proxy update",
+                "Proxy not found: missing",
+            ),
+            (
+                vec!["proxy", "add", "test-proxy", "http://127.0.0.1:12345"],
+                "proxy add",
+                "Proxy ID already exists: test-proxy",
+            ),
+            (
+                vec!["proxy", "add", "invalid", "localhost:0"],
+                "proxy add",
+                "Proxy port must be greater than zero",
+            ),
+            (
+                vec!["targets", "remove", "missing.invalid"],
+                "targets remove",
+                "Target not found: missing.invalid",
+            ),
+            (
+                vec!["targets", "add", "EXAMPLE.INVALID."],
+                "targets add",
+                "Target already exists: example.invalid",
+            ),
+        ] {
+            args.extend(flags.iter().copied());
+            let output = cli_8bnf_run(&harness, &args, &[])?;
+            let failure = cli_8bnf_failure(&output, format, command)?;
+            assert_eq!(
+                failure["error"],
+                serde_json::json!({"code": "command_failed", "message": message})
+            );
+            assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+            assert_eq!(std::fs::read(&harness.config_path)?, original);
+            assert!(!harness.state_dir.join("state.json").exists());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn operational_config_failures_report_causes_without_credential_source_lines(
+) -> anyhow::Result<()> {
+    let harness = TestHarness::new().await?;
+    let invalid = "[[proxies]]\nid = \"broken\"\nurl = \"http://failure-private-user:failure-private-password@broken\n";
+    std::fs::write(&harness.config_path, invalid)?;
+    let directory = harness.temp_dir.path().join("config-is-directory");
+    std::fs::create_dir(&directory)?;
+    for format in ["json", "toon"] {
+        let output = cli_8bnf_run(&harness, &["list", "--format", format], &[])?;
+        let failure = cli_8bnf_failure(&output, format, "list")?;
+        assert!(failure["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Failed parsing config "));
+        assert!(failure["error"].get("causes").is_none());
+        for bytes in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            for secret in ["failure-private-user", "failure-private-password"] {
+                assert!(
+                    !text.contains(secret),
+                    "configuration failure exposed a credential"
+                );
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&harness.config_path)?, invalid);
+
+        let output = cli_8bnf_run(
+            &harness,
+            &[
+                "--config",
+                directory.to_str().unwrap(),
+                "proxy",
+                "list",
+                "--format",
+                format,
+            ],
+            &[],
+        )?;
+        let failure = cli_8bnf_failure(&output, format, "proxy list")?;
+        assert_eq!(
+            failure["error"],
+            serde_json::json!({
+                "code": "command_failed",
+                "message": format!("Failed reading config {}", directory.display()),
+                "causes": ["Configuration must be a regular file"],
+            })
+        );
+        assert_eq!(std::fs::read_dir(&directory)?.count(), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn operational_failure_formats_preserve_precedence_and_quiet() -> anyhow::Result<()> {
+    let harness = TestHarness::new().await?;
+    let original = std::fs::read(&harness.config_path)?;
+    for environment in [vec![], vec![("RUST_PROXY_OUTPUT_FORMAT", "toon")]] {
+        let quiet = cli_8bnf_run(
+            &harness,
+            &["--config", "", "check", "--quiet"],
+            &environment,
+        )?;
+        assert_eq!(quiet.status.code(), Some(1));
+        assert!(quiet.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&quiet.stderr)
+            .contains("--config must name a configuration file"));
+        cli_8bnf_clean_output(&quiet);
+    }
+    for (flags, environment, format) in [
+        (vec!["--json"], vec![], "json"),
+        (vec!["--format", "toon"], vec![], "toon"),
+        (
+            vec!["--json"],
+            vec![("RUST_PROXY_OUTPUT_FORMAT", "toon")],
+            "toon",
+        ),
+        (
+            vec!["--format", "json"],
+            vec![("RUST_PROXY_OUTPUT_FORMAT", "toon")],
+            "json",
+        ),
+        (
+            vec!["--json"],
+            vec![("TOON_DEFAULT_FORMAT", "toon")],
+            "toon",
+        ),
+    ] {
+        let mut args = vec!["--state-dir", "", "check", "--quiet"];
+        args.extend(flags);
+        let output = cli_8bnf_run(&harness, &args, &environment)?;
+        let failure = cli_8bnf_failure(&output, format, "check")?;
+        assert_eq!(
+            failure["error"],
+            serde_json::json!({
+                "code": "command_failed",
+                "message": "--state-dir must name a state directory",
+            })
+        );
+    }
+    assert_eq!(std::fs::read(&harness.config_path)?, original);
+    assert!(!harness.state_dir.join("state.json").exists());
     Ok(())
 }
 
@@ -666,8 +872,52 @@ async fn operational_machine_diagnostics_and_reload_errors_keep_structured_resul
         let reload = cli_8bnf_run(&harness, &args, &[])?;
         assert_eq!(reload.status.code(), Some(1));
         let reload = cli_8bnf_machine(&reload, format)?;
-        assert_eq!(reload["signal_sent"], false);
-        assert_eq!(reload["result"], "unconfirmed");
+        let reason = reload["reason"]
+            .as_str()
+            .context("missing reload failure reason")?;
+        assert!(!reason.is_empty());
+        assert_eq!(
+            reload,
+            serde_json::json!({
+                "signal_sent": false,
+                "result": "unconfirmed",
+                "reason": reason,
+            })
+        );
+
+        let mut args = vec!["trace", "http://127.0.0.1:8080/"];
+        args.extend(flags.iter().copied());
+        let trace = cli_8bnf_run(&harness, &args, &[])?;
+        assert_eq!(trace.status.code(), Some(1));
+        let trace = cli_8bnf_machine(&trace, format)?;
+        let mut fields: Vec<_> = trace
+            .as_object()
+            .context("trace did not emit a diagnostic object")?
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            [
+                "dns_error",
+                "input",
+                "proxy",
+                "resolved_ips",
+                "selection",
+                "steps",
+                "success",
+                "target",
+                "total_ms",
+            ]
+        );
+        assert_eq!(trace["success"], false);
+        assert_eq!(trace["resolved_ips"], serde_json::json!(["127.0.0.1"]));
+        assert!(trace["dns_error"].is_null());
+        assert!(trace["proxy"].is_null());
+        assert_eq!(trace["steps"][0]["status"], "ok");
+        assert_eq!(trace["steps"][1]["name"], "Proxy selection");
+        assert_eq!(trace["steps"][1]["status"], "failed");
         assert_eq!(std::fs::read(&harness.config_path)?, original);
     }
     Ok(())
@@ -991,8 +1241,11 @@ async fn cli_8bnf_invalid_arguments_and_target_errors_are_explicit() -> anyhow::
     ] {
         let output = cli_8bnf_run(&harness, &["test", target, "--json", "--no-dns"], &[])?;
         assert_eq!(output.status.code(), Some(1), "invalid target {target:?}");
-        cli_8bnf_clean_output(&output);
-        assert!(output.stdout.is_empty());
+        let failure = cli_8bnf_failure(&output, "json", "test")?;
+        assert!(failure["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid target domain"));
         assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid target domain"));
         for secret in ["public-user", "public-password"] {
             assert!(!String::from_utf8_lossy(&output.stdout).contains(secret));
@@ -2707,9 +2960,9 @@ async fn proxy_inventory_machine_outputs_and_atomic_endpoint_admission() -> anyh
         ],
     ] {
         let result = run(&args)?;
-        assert!(!result.status.success());
-        assert!(result.stdout.is_empty());
+        cli_8bnf_failure(&result, "json", "proxy add")?;
         for secret in ["probe-user", "probe-secret"] {
+            assert!(!String::from_utf8_lossy(&result.stdout).contains(secret));
             assert!(!String::from_utf8_lossy(&result.stderr).contains(secret));
         }
         assert_eq!(std::fs::read(&harness.config_path)?, original);

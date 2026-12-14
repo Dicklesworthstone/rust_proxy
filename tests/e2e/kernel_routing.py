@@ -1948,7 +1948,7 @@ def qualify_target_withdrawal(binary, daemon, env, log, ipset, expected):
     before_requests = log.read_text().splitlines()
 
     removed = json.loads(run(binary, "targets", "remove", "selected.test", env=env))
-    require(removed == {"removed": True, "domain": "selected.test"},
+    require(removed == {"ok": True, "removed": True, "domain": "selected.test"},
             f"target removal was not accepted: {removed}")
     wait_for(daemon, "withdrawal of the last resolved target",
              lambda: applied_sources({"dns:unresolved.test"}, before_generation))
@@ -2062,7 +2062,7 @@ def qualify_daemon(binary, env, log, resources, baseline, stop_signal,
     # Exercise normal custom-domain onboarding, including the canonical name
     # that reaches DNS and the absence of an inferred provider.
     added = json.loads(run(binary, "targets", "add", "Selected.Test.", env=env))
-    require(added == {"added": True, "domain": "selected.test", "provider": None},
+    require(added == {"ok": True, "added": True, "domain": "selected.test", "provider": None},
             f"unexpected custom-domain registration: {added}")
     if verify_target_withdrawal:
         run(binary, "targets", "add", "unresolved.test", env=env)
