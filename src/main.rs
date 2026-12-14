@@ -6094,31 +6094,6 @@ async fn run_daemon() -> Result<()> {
         std::env::var_os("NOTIFY_SOCKET").as_deref(),
     )?;
 
-    // Historical source data is optional, and is never evidence of a live
-    // predecessor or an installed firewall. Read it before this daemon can
-    // replace the publication, under lifetime ownership and a bounded native
-    // reader separate from mandatory configuration admission.
-    let restart_history = if test_mode {
-        None
-    } else {
-        let history_path = watch_config_path.clone();
-        let history_reader = DaemonConfigReader::new();
-        let recovered = tokio::select! {
-            result = history_reader.read("Historical routing inventory", move || {
-                state::load_restart_routing_inventory(&history_path)
-            }) => result,
-            _ = sigint.recv() => return Ok(()),
-            _ = sigterm.recv() => return Ok(()),
-        };
-        match recovered {
-            Ok(history) => history,
-            Err(error) => {
-                tracing::warn!(%error, "Ignoring unusable historical routing inventory; startup requires fresh source answers");
-                None
-            }
-        }
-    };
-
     // Initialize metrics registry (safe to call even if already initialized)
     if let Err(e) = metrics::init_metrics() {
         tracing::warn!(error = %e, "Failed to initialize metrics (continuing without metrics)");
@@ -6253,6 +6228,31 @@ async fn run_daemon() -> Result<()> {
             _ = sigint.recv() => return Ok(()),
             _ = sigterm.recv() => return Ok(()),
         })
+    };
+    // Fresh discovery has no dependency on historical persistence. Only read
+    // optional source evidence after a real failure, while lifetime ownership
+    // still excludes another daemon and before our first runtime publication.
+    // Keep this bounded read outside mandatory configuration admission so a
+    // stop or a newer routing intent can win before firewall acquisition.
+    let restart_history = if test_mode {
+        None
+    } else {
+        let history_path = watch_config_path.clone();
+        let recovered = tokio::select! {
+            result = read_restart_history_for_failures(
+                upstream_outcomes.iter().chain(target_outcomes.iter().flatten()),
+                move || state::load_restart_routing_inventory(&history_path),
+            ) => result,
+            _ = sigint.recv() => return Ok(()),
+            _ = sigterm.recv() => return Ok(()),
+        };
+        match recovered {
+            Ok(history) => history,
+            Err(error) => {
+                tracing::warn!(%error, "Ignoring unusable historical routing inventory; startup requires fresh source answers");
+                None
+            }
+        }
     };
     // Binding is an awaited startup step: a live REDIRECT can never precede a
     // successfully bound local listener. OUTPUT interception needs loopback only.
@@ -6980,6 +6980,24 @@ fn restart_source_failed(outcome: &Result<HashSet<String>>) -> bool {
         .as_ref()
         .err()
         .is_some_and(|error| !error.is::<EmptyUpstreamResolution>())
+}
+
+/// Successful discovery, including an authoritative empty answer, cannot use
+/// old source data. Decide before scheduling native I/O: even acquiring the
+/// optional history's persistence lock must not delay a fresh generation.
+async fn read_restart_history_for_failures<'a, T: Send + 'static>(
+    outcomes: impl IntoIterator<Item = &'a SourceOutcome>,
+    read: impl FnOnce() -> Result<Option<T>> + Send + 'static,
+) -> Result<Option<T>> {
+    if !outcomes
+        .into_iter()
+        .any(|(_, outcome)| restart_source_failed(outcome))
+    {
+        return Ok(None);
+    }
+    DaemonConfigReader::new()
+        .read("Historical routing inventory", read)
+        .await
 }
 
 fn restart_endpoint_identities(config: &AppConfig) -> Result<HashSet<(String, u16)>> {
@@ -10603,6 +10621,8 @@ mod tests {
     #[tokio::test]
     async fn restart_restoration_never_replaces_fresh_empty_ipv6_or_changed_answers() -> Result<()>
     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let (mut config, history, _, _) = restart_test_fixture();
         config.settings.include_cloudflare_ip_ranges = false;
         for answer in [Vec::new(), vec!["2001:db8::5"], vec!["192.0.2.88"]] {
@@ -10629,6 +10649,25 @@ mod tests {
                     }
                 })
                 .await;
+            let reads = Arc::new(AtomicUsize::new(0));
+            let attempted = reads.clone();
+            let recovered = read_restart_history_for_failures(
+                upstream_outcomes.iter().chain(&target_outcomes),
+                move || {
+                    attempted.fetch_add(1, Ordering::SeqCst);
+                    Ok(Some("obsolete source evidence"))
+                },
+            )
+            .await?;
+            assert!(
+                recovered.is_none(),
+                "fresh answers selected restart history"
+            );
+            assert_eq!(
+                reads.load(Ordering::SeqCst),
+                0,
+                "fresh answers performed history I/O"
+            );
             let failed = target_outcomes
                 .iter()
                 .chain(&upstream_outcomes)
@@ -10669,6 +10708,15 @@ mod tests {
         let authoritative_empty: Result<HashSet<String>> =
             Err(anyhow::Error::new(EmptyUpstreamResolution).context("lookup context"));
         assert!(!restart_source_failed(&authoritative_empty));
+        assert!(read_restart_history_for_failures(
+            &[(
+                RouteSource::Upstream("empty.invalid".into()),
+                authoritative_empty,
+            )],
+            || Ok(Some("obsolete upstream addresses")),
+        )
+        .await?
+        .is_none());
         assert!(restart_source_failed(&Err(anyhow::anyhow!(
             "resolver failed"
         ))));
@@ -10684,12 +10732,87 @@ mod tests {
             |_| Some(1),
         )?;
         assert!(targets.sources.is_empty());
-        assert!(stage_target_outcomes(
-            &config,
-            &targets,
-            vec![(RouteSource::Provider("cloudflare"), Ok(HashSet::new()))],
-        )
-        .is_err());
+        let provider_outcomes = vec![(RouteSource::Provider("cloudflare"), Ok(HashSet::new()))];
+        assert!(
+            read_restart_history_for_failures(&provider_outcomes, || Ok(Some(
+                "obsolete provider ranges"
+            )),)
+            .await?
+            .is_none()
+        );
+        assert!(stage_target_outcomes(&config, &targets, provider_outcomes).is_err());
+        assert!(
+            read_restart_history_for_failures(&[], || Ok(Some("obsolete idle routes")),)
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_history_reader_runs_after_genuine_source_failures() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = tempfile::tempdir()?;
+        let history_path = directory.path().join("history");
+        std::fs::write(&history_path, "previous routing publication")?;
+        let (mut config, _, _, _) = restart_test_fixture();
+        config.settings.include_cloudflare_ip_ranges = false;
+        let report = dns::DnsResolutionReport {
+            resolved: Vec::new(),
+            failed: vec![
+                (
+                    "restart-target.invalid".into(),
+                    "resolver unavailable".into(),
+                ),
+                (
+                    "restart-proxy.invalid".into(),
+                    "resolver unavailable".into(),
+                ),
+            ],
+            total_domains: 2,
+            elapsed: Duration::ZERO,
+        };
+        let upstream_outcomes =
+            upstream_outcomes_from_report(vec!["restart-proxy.invalid".into()], &report);
+        let target_outcomes =
+            target_source_outcomes_with_resolver(&config, |_| async move { report }).await;
+        let provider_failure = (
+            RouteSource::Provider("cloudflare"),
+            Err(anyhow::anyhow!("provider unavailable")),
+        );
+        for failure in upstream_outcomes
+            .into_iter()
+            .chain(target_outcomes)
+            .chain([provider_failure])
+        {
+            // Each source kind must cause the production helper to perform a
+            // real native read, even alongside fresh and authoritative-empty
+            // answers that cannot themselves justify history recovery.
+            let outcomes = [
+                (
+                    RouteSource::Domain("fresh.invalid".into()),
+                    Ok(route_set(&["192.0.2.80"])),
+                ),
+                failure,
+                (
+                    RouteSource::Upstream("empty.invalid".into()),
+                    Err(EmptyUpstreamResolution.into()),
+                ),
+            ];
+            let reads = Arc::new(AtomicUsize::new(0));
+            let attempted = reads.clone();
+            let path = history_path.clone();
+            let caller = std::thread::current().id();
+            let recovered = read_restart_history_for_failures(&outcomes, move || {
+                attempted.fetch_add(1, Ordering::SeqCst);
+                assert_ne!(std::thread::current().id(), caller);
+                Ok(Some(std::fs::read_to_string(path)?))
+            })
+            .await?;
+            assert_eq!(recovered.as_deref(), Some("previous routing publication"));
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+        }
         Ok(())
     }
 

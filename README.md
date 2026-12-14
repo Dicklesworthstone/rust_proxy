@@ -1021,6 +1021,9 @@ trusted ownership without group or world write access, and come from the current
 OS boot.
 The old daemon may have stopped normally or crashed; its history does not count
 as evidence that a daemon is still live or that firewall rules remain installed.
+Healthy discovery does not open or lock historical publications. Optional
+history is read only after a genuine source failure, so an unavailable history
+file cannot delay startup when fresh answers are sufficient.
 
 Recovery accepts only sources enabled in both the previous applied configuration
 and the current validated configuration. Upstream addresses also require the
