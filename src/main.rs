@@ -6094,6 +6094,31 @@ async fn run_daemon() -> Result<()> {
         std::env::var_os("NOTIFY_SOCKET").as_deref(),
     )?;
 
+    // Historical source data is optional, and is never evidence of a live
+    // predecessor or an installed firewall. Read it before this daemon can
+    // replace the publication, under lifetime ownership and a bounded native
+    // reader separate from mandatory configuration admission.
+    let restart_history = if test_mode {
+        None
+    } else {
+        let history_path = watch_config_path.clone();
+        let history_reader = DaemonConfigReader::new();
+        let recovered = tokio::select! {
+            result = history_reader.read("Historical routing inventory", move || {
+                state::load_restart_routing_inventory(&history_path)
+            }) => result,
+            _ = sigint.recv() => return Ok(()),
+            _ = sigterm.recv() => return Ok(()),
+        };
+        match recovered {
+            Ok(history) => history,
+            Err(error) => {
+                tracing::warn!(%error, "Ignoring unusable historical routing inventory; startup requires fresh source answers");
+                None
+            }
+        }
+    };
+
     // Initialize metrics registry (safe to call even if already initialized)
     if let Err(e) = metrics::init_metrics() {
         tracing::warn!(error = %e, "Failed to initialize metrics (continuing without metrics)");
@@ -6160,13 +6185,6 @@ async fn run_daemon() -> Result<()> {
         _ = sigint.recv() => return Ok(()),
         _ = sigterm.recv() => return Ok(()),
     };
-    let (upstream_inventory, upstream_excludes) = stage_upstream_outcomes(
-        &RouteInventory::default(),
-        upstream_outcomes,
-        routing_self_exempt,
-        test_mode,
-    )
-    .context("Refusing to start without known upstream routes. Fix name resolution, then retry")?;
 
     // A native state reader can outlive cancellation (for example on a
     // stalled filesystem). Keep startup responsive before any listener or
@@ -6256,7 +6274,41 @@ async fn run_daemon() -> Result<()> {
         tracing::info!("Routing deactivated during startup; no new routing generation published");
         return Ok(());
     };
-    let mut target_inventory = RouteInventory::default();
+    // Recheck historical age after all awaited discovery and publication-lock
+    // acquisition. A slow startup cannot grant old answers a new lifetime.
+    // Only actual source errors may retain history; a fresh answer, including
+    // an empty IPv4 answer, never restores an older routing generation.
+    let failed_sources: HashSet<_> = upstream_outcomes
+        .iter()
+        .chain(target_outcomes.iter().flatten())
+        .filter(|(_, outcome)| restart_source_failed(outcome))
+        .map(|(source, _)| source.clone())
+        .collect();
+    let recovered = restart_history.as_ref().map(|history| {
+        restore_restart_sources(
+            &config,
+            &history.prior_config,
+            &history.routes,
+            &failed_sources,
+            |success| history.source_age(success),
+            |success| history.source_boot_nanos(success),
+        )
+    });
+    let (mut target_inventory, recovered_upstreams) = match recovered {
+        Some(Ok(inventories)) => inventories,
+        Some(Err(error)) => {
+            tracing::warn!(%error, "Ignoring invalid historical source members; startup requires fresh source answers");
+            (RouteInventory::default(), RouteInventory::default())
+        }
+        None => (RouteInventory::default(), RouteInventory::default()),
+    };
+    let (upstream_inventory, upstream_excludes) = stage_upstream_outcomes(
+        &recovered_upstreams,
+        upstream_outcomes,
+        routing_self_exempt,
+        test_mode,
+    )
+    .context("Refusing to start without known upstream routes. Fix name resolution, then retry")?;
     let firewall_backend = if test_mode {
         tracing::info!("test mode: skipping firewall mutations (ipset/iptables)");
         None
@@ -6285,6 +6337,52 @@ async fn run_daemon() -> Result<()> {
         upstream_inventory.publish_metrics(&RouteInventory::default());
         Some(backend)
     };
+    if let Some(history) = restart_history.as_ref() {
+        for routes in target_inventory
+            .sources
+            .values()
+            .chain(upstream_inventory.sources.values())
+            .filter(|routes| routes.last_error.is_some())
+        {
+            if let Some(success) = routes.last_success_at {
+                anyhow::ensure!(
+                    history
+                        .source_age(success)
+                        .is_some_and(|age| age < MAX_RESTART_SOURCE_AGE),
+                    "Historical routing source expired during firewall admission"
+                );
+            }
+        }
+        // A restored exclusion alone cannot make a hostname dialable during
+        // DNS failure. Seed only matching old/current endpoints after the
+        // current firewall generation and socket policy have been verified.
+        // Any failure still unwinds through DaemonResources before readiness.
+        for seed in restart_dns_seeds(
+            &config,
+            &history.prior_config,
+            &recovered_upstreams,
+            |success| history.source_age(success),
+        )? {
+            anyhow::ensure!(
+                history
+                    .source_age(seed.succeeded_at)
+                    .is_some_and(|age| age < MAX_RESTART_SOURCE_AGE),
+                "Historical upstream DNS answer expired before cache insertion"
+            );
+            anyhow::ensure!(
+                dns::seed_upstream_dns(
+                    &seed.host,
+                    seed.port,
+                    seed.addresses,
+                    seed.succeeded_at,
+                    seed.minimum_age,
+                    seed.age_observed_at,
+                ),
+                "Historical upstream DNS answer expired or could not be retained before startup admission"
+            );
+            tracing::warn!(host = %seed.host, port = seed.port, age_secs = seed.minimum_age.as_secs(), "Restart retained a recent upstream DNS answer after fresh resolution failed");
+        }
+    }
     let initial_sources = target_inventory
         .snapshot_sources()
         .into_iter()
@@ -6853,6 +6951,7 @@ impl RouteSource {
 struct SourceRoutes {
     entries: HashSet<String>,
     last_success_at: Option<chrono::DateTime<chrono::Utc>>,
+    last_success_boot_nanos: Option<u64>,
     last_error: Option<String>,
 }
 
@@ -6862,6 +6961,281 @@ struct RouteInventory {
 }
 
 type SourceOutcome = (RouteSource, Result<HashSet<String>>);
+
+const MAX_RESTART_SOURCE_AGE: Duration = Duration::from_secs(300);
+
+#[derive(Debug)]
+struct EmptyUpstreamResolution;
+
+impl std::fmt::Display for EmptyUpstreamResolution {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Upstream DNS returned no socket addresses")
+    }
+}
+
+impl std::error::Error for EmptyUpstreamResolution {}
+
+fn restart_source_failed(outcome: &Result<HashSet<String>>) -> bool {
+    outcome
+        .as_ref()
+        .err()
+        .is_some_and(|error| !error.is::<EmptyUpstreamResolution>())
+}
+
+fn restart_endpoint_identities(config: &AppConfig) -> Result<HashSet<(String, u16)>> {
+    config
+        .proxies
+        .iter()
+        .map(|proxy| {
+            util::parse_proxy_url(&proxy.url).map(|endpoint| (endpoint.host, endpoint.port))
+        })
+        .collect()
+}
+
+fn restart_enabled_sources(config: &AppConfig) -> Result<HashSet<RouteSource>> {
+    let mut sources = HashSet::new();
+    for target in &config.targets {
+        sources.insert(RouteSource::Domain(config::canonical_target_domain(
+            target.domain(),
+        )?));
+    }
+    for (enabled, name) in [
+        (config.settings.include_aws_ip_ranges, "aws"),
+        (config.settings.include_cloudflare_ip_ranges, "cloudflare"),
+        (config.settings.include_google_ip_ranges, "google"),
+    ] {
+        if enabled {
+            sources.insert(RouteSource::Provider(name));
+        }
+    }
+    for (host, _) in restart_endpoint_identities(config)? {
+        sources.insert(RouteSource::Upstream(host));
+    }
+    Ok(sources)
+}
+
+fn valid_restart_member(source: &RouteSource, entry: &str) -> bool {
+    if matches!(source, RouteSource::Provider(_)) {
+        let Some((network, prefix)) = entry.split_once('/') else {
+            return false;
+        };
+        let (Ok(network), Ok(prefix)) =
+            (network.parse::<std::net::Ipv4Addr>(), prefix.parse::<u32>())
+        else {
+            return false;
+        };
+        if !(1..=32).contains(&prefix) {
+            return false;
+        }
+        let mask = u32::MAX << (32 - prefix);
+        return entry
+            == format!(
+                "{}/{}",
+                std::net::Ipv4Addr::from(u32::from(network) & mask),
+                prefix
+            );
+    }
+    entry
+        .parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|address| address.to_string() == entry)
+}
+
+/// Historical configuration provides membership evidence only. All current
+/// settings, credentials and routing intent come from the validated config.
+/// Successful current outcomes, removed sources and changed endpoint ports
+/// cannot adopt saved answers. No saved system exclusion is ever installed.
+fn restore_restart_sources(
+    config: &AppConfig,
+    prior_config: &AppConfig,
+    history: &routing::AppliedRouteInventory,
+    failed_sources: &HashSet<RouteSource>,
+    mut source_age: impl FnMut(chrono::DateTime<chrono::Utc>) -> Option<Duration>,
+    mut source_boot_nanos: impl FnMut(chrono::DateTime<chrono::Utc>) -> Option<u64>,
+) -> Result<(RouteInventory, RouteInventory)> {
+    let prior_sources = restart_enabled_sources(prior_config)?;
+    let old_endpoints = restart_endpoint_identities(prior_config)?;
+    let common_hosts: HashSet<_> = restart_endpoint_identities(config)?
+        .intersection(&old_endpoints)
+        .map(|(host, _)| host.clone())
+        .collect();
+    let eligible: HashMap<_, _> = restart_enabled_sources(config)?
+        .into_iter()
+        .filter(|source| prior_sources.contains(source) && failed_sources.contains(source))
+        .filter(|source| match source {
+            RouteSource::Upstream(host) => common_hosts.contains(host),
+            _ => true,
+        })
+        .map(|source| (source.label(), source))
+        .collect();
+    let mut targets = RouteInventory::default();
+    let mut upstreams = RouteInventory::default();
+    let mut seen = HashSet::new();
+    for saved in &history.sources {
+        anyhow::ensure!(
+            seen.insert(saved.source.as_str()),
+            "Historical routing inventory contains duplicate source identities"
+        );
+        let Some(source) = eligible.get(&saved.source) else {
+            continue;
+        };
+        let expected_kind = match source {
+            RouteSource::Domain(_) => routing::RouteSourceKind::Dns,
+            RouteSource::Provider(_) => routing::RouteSourceKind::Provider,
+            RouteSource::Upstream(_) => routing::RouteSourceKind::Upstream,
+        };
+        anyhow::ensure!(
+            saved.kind == expected_kind,
+            "Historical routing source kind does not match its configured identity"
+        );
+        let Some(succeeded_at) = saved.last_success_at else {
+            continue;
+        };
+        if !source_age(succeeded_at).is_some_and(|age| age < MAX_RESTART_SOURCE_AGE)
+            || saved.entries.is_empty()
+        {
+            continue;
+        }
+        let Some(success_boot_nanos) = source_boot_nanos(succeeded_at) else {
+            continue;
+        };
+        // Historical upstreams must also be usable by the bounded connector
+        // cache. An IPv6-only inventory has no saved socket address here.
+        if matches!(source, RouteSource::Upstream(_))
+            && saved.entries.len() > dns::MAX_CACHED_UPSTREAM_ADDRESSES
+        {
+            continue;
+        }
+        let mut entries = HashSet::new();
+        for member in &saved.entries {
+            anyhow::ensure!(
+                valid_restart_member(source, member) && entries.insert(member.clone()),
+                "Historical routing source contains an invalid or duplicate IPv4 member"
+            );
+        }
+        let routes = SourceRoutes {
+            entries,
+            last_success_at: Some(succeeded_at),
+            last_success_boot_nanos: Some(success_boot_nanos),
+            last_error: Some("Retained from a recent previous daemon after source failure".into()),
+        };
+        match source {
+            RouteSource::Upstream(_) => upstreams.sources.insert(source.clone(), routes),
+            _ => targets.sources.insert(source.clone(), routes),
+        };
+    }
+    // A restored route is useful only if the connector can retain at least
+    // one exact endpoint for that host. Bound optional recovery before normal
+    // startup admission, so an oversized backup pool cannot reject fresh
+    // usable upstreams merely because the outage cache has finite capacity.
+    let retained_hosts: HashSet<_> = restart_dns_endpoints(config, prior_config, &upstreams)?
+        .into_iter()
+        .map(|(host, _)| host)
+        .collect();
+    upstreams.sources.retain(|source, _| match source {
+        RouteSource::Upstream(host) => retained_hosts.contains(host),
+        _ => false,
+    });
+    Ok((targets, upstreams))
+}
+
+fn restart_dns_endpoints(
+    config: &AppConfig,
+    prior_config: &AppConfig,
+    retained: &RouteInventory,
+) -> Result<Vec<(String, u16)>> {
+    if retained.sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let old_endpoints = restart_endpoint_identities(prior_config)?;
+    let active = config.active_proxy.as_deref();
+    let preferred = config
+        .proxies
+        .iter()
+        .filter(|proxy| Some(proxy.id.as_str()) == active);
+    let remaining = config
+        .proxies
+        .iter()
+        .filter(|proxy| Some(proxy.id.as_str()) != active);
+    let mut selected = Vec::new();
+    let mut seen = HashSet::new();
+    for proxy in preferred.chain(remaining) {
+        let endpoint = util::parse_proxy_url(&proxy.url)?;
+        let key = (endpoint.host, endpoint.port);
+        if !dns::upstream_cache_key_supported(&key.0, key.1)
+            || !old_endpoints.contains(&key)
+            || !retained
+                .sources
+                .get(&RouteSource::Upstream(key.0.clone()))
+                .is_some_and(|routes| routes.last_error.is_some())
+            || !seen.insert(key.clone())
+        {
+            continue;
+        }
+        selected.push(key);
+        if selected.len() == dns::MAX_CACHED_UPSTREAMS {
+            break;
+        }
+    }
+    Ok(selected)
+}
+
+struct RestartDnsSeed {
+    host: String,
+    port: u16,
+    addresses: Vec<std::net::SocketAddr>,
+    succeeded_at: chrono::DateTime<chrono::Utc>,
+    minimum_age: Duration,
+    age_observed_at: std::time::Instant,
+}
+
+fn restart_dns_seeds(
+    config: &AppConfig,
+    prior_config: &AppConfig,
+    retained: &RouteInventory,
+    mut source_age: impl FnMut(chrono::DateTime<chrono::Utc>) -> Option<Duration>,
+) -> Result<Vec<RestartDnsSeed>> {
+    let mut seeds = Vec::new();
+    for (host, port) in restart_dns_endpoints(config, prior_config, retained)? {
+        let Some(saved) = retained.sources.get(&RouteSource::Upstream(host.clone())) else {
+            continue;
+        };
+        if saved.last_error.is_none() || host.parse::<std::net::IpAddr>().is_ok() {
+            continue;
+        }
+        let succeeded_at = saved
+            .last_success_at
+            .context("Retained upstream source has no successful observation")?;
+        // Anchor before measuring proven age so time spent preparing other
+        // endpoints or waiting to run cannot extend this source's allowance.
+        let age_observed_at = std::time::Instant::now();
+        let minimum_age = source_age(succeeded_at)
+            .filter(|age| *age < MAX_RESTART_SOURCE_AGE)
+            .context("Historical upstream answer expired before startup admission")?;
+        let mut addresses: Vec<_> = saved
+            .entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .parse::<std::net::Ipv4Addr>()
+                    .map(|address| std::net::SocketAddr::from((address, port)))
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        addresses.sort_unstable();
+        anyhow::ensure!(
+            !addresses.is_empty() && addresses.len() <= dns::MAX_CACHED_UPSTREAM_ADDRESSES,
+            "Historical upstream answer exceeds the connector cache bounds"
+        );
+        seeds.push(RestartDnsSeed {
+            host,
+            port,
+            addresses,
+            succeeded_at,
+            minimum_age,
+            age_observed_at,
+        });
+    }
+    Ok(seeds)
+}
 
 impl RouteInventory {
     fn snapshot_inventory(&self, upstreams: &Self) -> routing::AppliedRouteInventory {
@@ -6904,6 +7278,7 @@ impl RouteInventory {
                 source: source.label(),
                 entry_count: cached.entries.len(),
                 last_success_at: cached.last_success_at,
+                last_success_boot_nanos: cached.last_success_boot_nanos,
                 stale: cached.last_error.is_some(),
             })
             .collect();
@@ -6924,6 +7299,7 @@ impl RouteInventory {
                 Ok(entries) if !entries.is_empty() || upstream => {
                     cached.entries = entries;
                     cached.last_success_at = Some(chrono::Utc::now());
+                    cached.last_success_boot_nanos = state::boot_time_nanos().ok();
                     cached.last_error = None;
                 }
                 outcome => {
@@ -6995,6 +7371,13 @@ fn upstream_outcomes_from_report(
         .map(|host| {
             let outcome = match by_host.get(host.as_str()) {
                 Some(Ok(addresses)) => Ok(dns::ipv4_route_entries(addresses).collect()),
+                _ if report
+                    .resolved
+                    .iter()
+                    .any(|(resolved, addresses)| resolved == &host && addresses.is_empty()) =>
+                {
+                    Err(EmptyUpstreamResolution.into())
+                }
                 _ => Err(anyhow::anyhow!("Upstream DNS lookup failed for {host}")),
             };
             (RouteSource::Upstream(host), outcome)
@@ -9867,6 +10250,627 @@ mod tests {
             )],
         );
         assert!(replacement.is_err());
+        Ok(())
+    }
+
+    fn restart_test_proxy(id: &str, host: &str, port: u16) -> ProxyConfig {
+        ProxyConfig {
+            id: id.into(),
+            url: format!("http://{host}:{port}"),
+            auth: ProxyAuth::default(),
+            priority: None,
+            health_check_url: None,
+            weight: 100,
+        }
+    }
+
+    fn restart_test_fixture() -> (
+        AppConfig,
+        routing::AppliedRouteInventory,
+        HashSet<RouteSource>,
+        chrono::DateTime<chrono::Utc>,
+    ) {
+        let succeeded_at = chrono::Utc::now() - chrono::Duration::seconds(90);
+        let config = AppConfig {
+            proxies: vec![restart_test_proxy(
+                "restart-proxy",
+                "restart-proxy.invalid",
+                3128,
+            )],
+            active_proxy: Some("restart-proxy".into()),
+            targets: vec![TargetSpec::Simple("restart-target.invalid".into())],
+            settings: Settings {
+                include_aws_ip_ranges: false,
+                include_cloudflare_ip_ranges: true,
+                include_google_ip_ranges: false,
+                ..Settings::default()
+            },
+            ..AppConfig::default()
+        };
+        let records = [
+            (
+                RouteSource::Domain("restart-target.invalid".into()),
+                routing::RouteSourceKind::Dns,
+                vec!["198.51.100.20".into()],
+            ),
+            (
+                RouteSource::Provider("cloudflare"),
+                routing::RouteSourceKind::Provider,
+                vec!["203.0.113.0/24".into()],
+            ),
+            (
+                RouteSource::Upstream("restart-proxy.invalid".into()),
+                routing::RouteSourceKind::Upstream,
+                vec!["203.0.113.10".into(), "203.0.113.11".into()],
+            ),
+        ];
+        let failed = records
+            .iter()
+            .map(|(source, _, _)| source.clone())
+            .collect();
+        let history = routing::AppliedRouteInventory {
+            sources: records
+                .into_iter()
+                .map(|(source, kind, entries)| routing::RouteSourceInventory {
+                    source: source.label(),
+                    kind,
+                    entries,
+                    last_success_at: Some(succeeded_at),
+                    stale: false,
+                })
+                .collect(),
+        };
+        (config, history, failed, succeeded_at)
+    }
+
+    fn restart_failed_outcomes(
+        sources: impl IntoIterator<Item = RouteSource>,
+    ) -> Vec<SourceOutcome> {
+        sources
+            .into_iter()
+            .map(|source| (source, Err(anyhow::anyhow!("controlled restart outage"))))
+            .collect()
+    }
+
+    #[test]
+    fn restart_restoration_preserves_original_clocks_and_stages_safe_routing() -> Result<()> {
+        let (config, history, failed, succeeded_at) = restart_test_fixture();
+        let original_boot_nanos = 25_000_000_000;
+        let (targets, upstreams) = restore_restart_sources(
+            &config,
+            &config,
+            &history,
+            &failed,
+            |_| Some(Duration::from_secs(120)),
+            |_| Some(original_boot_nanos),
+        )?;
+        let (targets, target_entries) = stage_target_outcomes(
+            &config,
+            &targets,
+            restart_failed_outcomes(targets.sources.keys().cloned()),
+        )?;
+        let (upstreams, exclusions) = stage_upstream_outcomes(
+            &upstreams,
+            restart_failed_outcomes(upstreams.sources.keys().cloned()),
+            None,
+            false,
+        )?;
+        assert_eq!(targets.sources.len(), 2);
+        assert_eq!(upstreams.sources.len(), 1);
+        assert_eq!(
+            target_entries,
+            route_set(&["198.51.100.20", "203.0.113.0/24"])
+        );
+        assert_eq!(exclusions, route_set(&["203.0.113.10", "203.0.113.11"]));
+        for source in targets
+            .snapshot_sources()
+            .into_iter()
+            .chain(upstreams.snapshot_sources())
+        {
+            assert_eq!(source.last_success_at, Some(succeeded_at));
+            assert_eq!(source.last_success_boot_nanos, Some(original_boot_nanos));
+            assert!(source.stale);
+        }
+        let published = targets.snapshot_inventory(&upstreams);
+        let inspected = published.inspect(&[
+            "198.51.100.20".parse()?,
+            "203.0.113.10".parse()?,
+            "203.0.113.99".parse()?,
+        ]);
+        assert!(inspected[0].would_proxy);
+        assert!(!inspected[1].would_proxy);
+        assert_eq!(inspected[1].exclusions.len(), 1);
+        assert!(inspected[2].would_proxy);
+        let seeds = restart_dns_seeds(&config, &config, &upstreams, |_| {
+            Some(Duration::from_secs(125))
+        })?;
+        assert_eq!(seeds.len(), 1);
+        assert_eq!(seeds[0].host, "restart-proxy.invalid");
+        assert_eq!(seeds[0].port, 3128);
+        assert_eq!(seeds[0].succeeded_at, succeeded_at);
+        assert_eq!(seeds[0].minimum_age, Duration::from_secs(125));
+        assert_eq!(
+            seeds[0].addresses,
+            vec![
+                "203.0.113.10:3128".parse::<std::net::SocketAddr>()?,
+                "203.0.113.11:3128".parse::<std::net::SocketAddr>()?
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restart_restoration_requires_current_and_previous_source_membership() -> Result<()> {
+        let (prior, history, mut failed, _) = restart_test_fixture();
+        let mut changed = prior.clone();
+        changed.proxies[0].url = "http://restart-proxy.invalid:3129".into();
+        changed.targets = vec![TargetSpec::Simple("replacement-target.invalid".into())];
+        changed.settings.include_cloudflare_ip_ranges = false;
+        failed.insert(RouteSource::Domain("replacement-target.invalid".into()));
+        let (targets, upstreams) = restore_restart_sources(
+            &changed,
+            &prior,
+            &history,
+            &failed,
+            |_| Some(Duration::from_secs(90)),
+            |_| Some(1),
+        )?;
+        assert!(targets.sources.is_empty());
+        assert!(upstreams.sources.is_empty());
+        assert!(stage_target_outcomes(
+            &changed,
+            &targets,
+            restart_failed_outcomes([RouteSource::Domain("replacement-target.invalid".into())]),
+        )
+        .is_err());
+        assert!(stage_upstream_outcomes(
+            &upstreams,
+            restart_failed_outcomes([RouteSource::Upstream("restart-proxy.invalid".into())]),
+            None,
+            false,
+        )
+        .is_err());
+
+        // Removing domain targets still permits an explicitly enabled,
+        // previously applied provider-only configuration to recover.
+        let mut provider_only = prior.clone();
+        provider_only.targets.clear();
+        let (targets, _) = restore_restart_sources(
+            &provider_only,
+            &prior,
+            &history,
+            &failed,
+            |_| Some(Duration::from_secs(90)),
+            |_| Some(1),
+        )?;
+        assert_eq!(targets.sources.len(), 1);
+        let (_, entries) = stage_target_outcomes(
+            &provider_only,
+            &targets,
+            restart_failed_outcomes([RouteSource::Provider("cloudflare")]),
+        )?;
+        assert_eq!(entries, route_set(&["203.0.113.0/24"]));
+
+        provider_only.settings.include_cloudflare_ip_ranges = false;
+        let (idle, _) = restore_restart_sources(
+            &provider_only,
+            &prior,
+            &history,
+            &failed,
+            |_| Some(Duration::from_secs(90)),
+            |_| Some(1),
+        )?;
+        assert!(idle.sources.is_empty());
+        assert!(stage_target_outcomes(&provider_only, &idle, Vec::new())?
+            .1
+            .is_empty());
+
+        let mut unrelated_prior = provider_only;
+        unrelated_prior.proxies.clear();
+        let (targets, upstreams) = restore_restart_sources(
+            &prior,
+            &unrelated_prior,
+            &history,
+            &failed,
+            |_| Some(Duration::from_secs(90)),
+            |_| Some(1),
+        )?;
+        assert!(targets.sources.is_empty());
+        assert!(upstreams.sources.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn restart_restoration_rejects_expired_future_and_unanchored_answers() -> Result<()> {
+        let (config, history, failed, _) = restart_test_fixture();
+        for (age, boot_anchor) in [
+            (Some(Duration::from_secs(300)), Some(1)),
+            (Some(Duration::from_secs(301)), Some(1)),
+            (None, Some(1)),
+            (Some(Duration::from_secs(90)), None),
+        ] {
+            let (targets, upstreams) = restore_restart_sources(
+                &config,
+                &config,
+                &history,
+                &failed,
+                |_| age,
+                |_| boot_anchor,
+            )?;
+            assert!(targets.sources.is_empty());
+            assert!(upstreams.sources.is_empty());
+        }
+        let (targets, upstreams) = restore_restart_sources(
+            &config,
+            &config,
+            &history,
+            &failed,
+            |_| Some(Duration::from_millis(299_999)),
+            |_| Some(1),
+        )?;
+        assert_eq!(targets.sources.len(), 2);
+        assert_eq!(upstreams.sources.len(), 1);
+
+        let now = chrono::Utc::now();
+        for timestamp in [None, Some(now + chrono::Duration::seconds(1))] {
+            let mut invalid = history.clone();
+            for source in &mut invalid.sources {
+                source.last_success_at = timestamp;
+            }
+            let (targets, upstreams) = restore_restart_sources(
+                &config,
+                &config,
+                &invalid,
+                &failed,
+                |succeeded_at| now.signed_duration_since(succeeded_at).to_std().ok(),
+                |_| Some(1),
+            )?;
+            assert!(targets.sources.is_empty());
+            assert!(upstreams.sources.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restart_restoration_rejects_malformed_or_duplicate_provenance() {
+        let (config, history, failed, _) = restart_test_fixture();
+        for case in 0..10 {
+            let mut invalid = history.clone();
+            match case {
+                0 => invalid.sources.push(invalid.sources[0].clone()),
+                1 => invalid.sources[0].kind = routing::RouteSourceKind::Upstream,
+                2 => {
+                    let duplicate = invalid.sources[0].entries[0].clone();
+                    invalid.sources[0].entries.push(duplicate);
+                }
+                3 => invalid.sources[0].entries[0] = "198.51.100.20/32".into(),
+                4 => invalid.sources[0].entries[0] = "198.51.100.020".into(),
+                5 => invalid.sources[1].entries[0] = "203.0.113.0".into(),
+                6 => invalid.sources[1].entries[0] = "203.0.113.1/24".into(),
+                7 => invalid.sources[1].entries[0] = "0.0.0.0/0".into(),
+                8 => invalid.sources[1].entries[0] = "203.0.113.0/024".into(),
+                _ => invalid.sources[2].entries[0] = "2001:db8::1".into(),
+            }
+            assert!(
+                restore_restart_sources(
+                    &config,
+                    &config,
+                    &invalid,
+                    &failed,
+                    |_| Some(Duration::from_secs(90)),
+                    |_| Some(1),
+                )
+                .is_err(),
+                "accepted malformed historical source case {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn restart_restoration_bounds_saved_upstream_address_sets() -> Result<()> {
+        let (config, mut history, failed, _) = restart_test_fixture();
+        for count in [
+            dns::MAX_CACHED_UPSTREAM_ADDRESSES,
+            dns::MAX_CACHED_UPSTREAM_ADDRESSES + 1,
+        ] {
+            history.sources[2].entries = (1..=count)
+                .map(|index| format!("192.0.2.{index}"))
+                .collect();
+            let (_, upstreams) = restore_restart_sources(
+                &config,
+                &config,
+                &history,
+                &failed,
+                |_| Some(Duration::from_secs(90)),
+                |_| Some(1),
+            )?;
+            let staged = stage_upstream_outcomes(
+                &upstreams,
+                restart_failed_outcomes([RouteSource::Upstream("restart-proxy.invalid".into())]),
+                None,
+                false,
+            );
+            if count == dns::MAX_CACHED_UPSTREAM_ADDRESSES {
+                assert_eq!(staged?.1.len(), count);
+            } else {
+                assert!(upstreams.sources.is_empty());
+                assert!(staged.is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_restoration_never_replaces_fresh_empty_ipv6_or_changed_answers() -> Result<()>
+    {
+        let (mut config, history, _, _) = restart_test_fixture();
+        config.settings.include_cloudflare_ip_ranges = false;
+        for answer in [Vec::new(), vec!["2001:db8::5"], vec!["192.0.2.88"]] {
+            let addresses = answer
+                .iter()
+                .map(|address| address.parse::<std::net::IpAddr>())
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let report = dns::DnsResolutionReport {
+                resolved: vec![("restart-proxy.invalid".into(), addresses.clone())],
+                failed: Vec::new(),
+                total_domains: 1,
+                elapsed: Duration::ZERO,
+            };
+            let upstream_outcomes =
+                upstream_outcomes_from_report(vec!["restart-proxy.invalid".into()], &report);
+            let target_outcomes =
+                target_source_outcomes_with_resolver(&config, |lookups| async move {
+                    assert_eq!(lookups, vec!["restart-target.invalid"]);
+                    dns::DnsResolutionReport {
+                        resolved: vec![("restart-target.invalid".into(), addresses)],
+                        failed: Vec::new(),
+                        total_domains: 1,
+                        elapsed: Duration::ZERO,
+                    }
+                })
+                .await;
+            let failed = target_outcomes
+                .iter()
+                .chain(&upstream_outcomes)
+                .filter(|(_, outcome)| restart_source_failed(outcome))
+                .map(|(source, _)| source.clone())
+                .collect();
+            let (targets, upstreams) = restore_restart_sources(
+                &config,
+                &config,
+                &history,
+                &failed,
+                |_| Some(Duration::from_secs(90)),
+                |_| Some(1),
+            )?;
+            assert!(failed.is_empty());
+            assert!(targets.sources.is_empty());
+            assert!(upstreams.sources.is_empty());
+            let target_stage = stage_target_outcomes(&config, &targets, target_outcomes);
+            let upstream_stage =
+                stage_upstream_outcomes(&upstreams, upstream_outcomes, None, false);
+            if answer == vec!["192.0.2.88"] {
+                assert_eq!(target_stage?.1, route_set(&["192.0.2.88"]));
+                assert_eq!(upstream_stage?.1, route_set(&["192.0.2.88"]));
+            } else {
+                assert!(target_stage.is_err());
+                if answer.is_empty() {
+                    assert!(upstream_stage.is_err());
+                } else {
+                    let (fresh, exclusions) = upstream_stage?;
+                    assert!(exclusions.is_empty());
+                    assert!(fresh
+                        .sources
+                        .values()
+                        .all(|source| source.last_error.is_none()));
+                }
+            }
+        }
+        let authoritative_empty: Result<HashSet<String>> =
+            Err(anyhow::Error::new(EmptyUpstreamResolution).context("lookup context"));
+        assert!(!restart_source_failed(&authoritative_empty));
+        assert!(restart_source_failed(&Err(anyhow::anyhow!(
+            "resolver failed"
+        ))));
+
+        config.targets.clear();
+        config.settings.include_cloudflare_ip_ranges = true;
+        let (targets, _) = restore_restart_sources(
+            &config,
+            &config,
+            &history,
+            &HashSet::new(),
+            |_| Some(Duration::from_secs(90)),
+            |_| Some(1),
+        )?;
+        assert!(targets.sources.is_empty());
+        assert!(stage_target_outcomes(
+            &config,
+            &targets,
+            vec![(RouteSource::Provider("cloudflare"), Ok(HashSet::new()))],
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn restart_dns_seed_plan_preserves_exact_endpoint_and_remaining_age() -> Result<()> {
+        let (mut config, history, failed, succeeded_at) = restart_test_fixture();
+        let prior = config.clone();
+        config.proxies[0].url = "http://rotated:secret@restart-proxy.invalid:3128".into();
+        config.proxies.extend([
+            restart_test_proxy("new-port", "restart-proxy.invalid", 3129),
+            restart_test_proxy("absolute-name", "restart-proxy.invalid.", 3128),
+            restart_test_proxy("duplicate-endpoint", "restart-proxy.invalid", 3128),
+        ]);
+        let (_, retained) = restore_restart_sources(
+            &config,
+            &prior,
+            &history,
+            &failed,
+            |_| Some(Duration::from_secs(90)),
+            |_| Some(1),
+        )?;
+        assert_eq!(
+            restart_dns_endpoints(&config, &prior, &retained)?,
+            vec![("restart-proxy.invalid".into(), 3128)]
+        );
+        let seeds = restart_dns_seeds(&config, &prior, &retained, |_| {
+            Some(Duration::from_millis(299_999))
+        })?;
+        assert_eq!(seeds.len(), 1);
+        assert_eq!(seeds[0].succeeded_at, succeeded_at);
+        assert_eq!(seeds[0].minimum_age, Duration::from_millis(299_999));
+        assert!(seeds[0]
+            .addresses
+            .iter()
+            .all(|address| address.port() == 3128));
+        for expired_age in [None, Some(Duration::from_secs(300))] {
+            assert!(restart_dns_seeds(&config, &prior, &retained, |_| expired_age).is_err());
+        }
+        let mut fresh = retained;
+        for source in fresh.sources.values_mut() {
+            source.last_error = None;
+        }
+        assert!(restart_dns_seeds(&config, &prior, &fresh, |_| {
+            Some(Duration::from_secs(90))
+        })?
+        .is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn restart_dns_seed_plan_bounds_hosts_and_ports_without_rejecting_fresh_peers() -> Result<()> {
+        let succeeded_at = chrono::Utc::now() - chrono::Duration::seconds(90);
+        let long_host = format!(
+            "{}.{}.{}.{}.",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(long_host.len(), 254);
+        for shared_host in [false, true] {
+            let count = dns::MAX_CACHED_UPSTREAMS + 1;
+            let mut config = AppConfig {
+                proxies: (0..count)
+                    .map(|index| {
+                        let host = if shared_host {
+                            "restart-shared.invalid".into()
+                        } else {
+                            format!("restart-{index}.invalid")
+                        };
+                        let port = if shared_host {
+                            3000 + index as u16
+                        } else {
+                            3128
+                        };
+                        restart_test_proxy(&format!("proxy-{index}"), &host, port)
+                    })
+                    .collect(),
+                active_proxy: Some(format!("proxy-{}", count - 1)),
+                targets: Vec::new(),
+                settings: Settings {
+                    include_aws_ip_ranges: false,
+                    include_cloudflare_ip_ranges: false,
+                    include_google_ip_ranges: false,
+                    ..Settings::default()
+                },
+                ..AppConfig::default()
+            };
+            // Visit the valid absolute name before the capacity limit, so
+            // an unsupported cache key cannot consume a recovery slot.
+            config
+                .proxies
+                .insert(0, restart_test_proxy("long-name", &long_host, 3128));
+            let prior = config.clone();
+            let failed: HashSet<_> = restart_endpoint_identities(&prior)?
+                .into_iter()
+                .map(|(host, _)| RouteSource::Upstream(host))
+                .collect();
+            let history = routing::AppliedRouteInventory {
+                sources: failed
+                    .iter()
+                    .map(|source| routing::RouteSourceInventory {
+                        source: source.label(),
+                        kind: routing::RouteSourceKind::Upstream,
+                        entries: vec!["203.0.113.10".into()],
+                        last_success_at: Some(succeeded_at),
+                        stale: false,
+                    })
+                    .collect(),
+            };
+            config
+                .proxies
+                .push(restart_test_proxy("fresh", "fresh-peer.invalid", 3128));
+            let (_, retained) = restore_restart_sources(
+                &config,
+                &prior,
+                &history,
+                &failed,
+                |_| Some(Duration::from_secs(90)),
+                |_| Some(1),
+            )?;
+            let expected: Vec<_> = std::iter::once(count - 1)
+                .chain(0..dns::MAX_CACHED_UPSTREAMS - 1)
+                .map(|index| {
+                    let endpoint = util::parse_proxy_url(&config.proxies[index + 1].url)?;
+                    Ok((endpoint.host, endpoint.port))
+                })
+                .collect::<Result<_>>()?;
+            assert_eq!(restart_dns_endpoints(&config, &prior, &retained)?, expected);
+            assert_eq!(
+                retained.sources.len(),
+                if shared_host {
+                    1
+                } else {
+                    dns::MAX_CACHED_UPSTREAMS
+                }
+            );
+            assert!(!retained
+                .sources
+                .contains_key(&RouteSource::Upstream(long_host.clone())));
+            let outcomes = || {
+                let mut outcomes = restart_failed_outcomes(failed.iter().cloned());
+                outcomes.push((
+                    RouteSource::Upstream("fresh-peer.invalid".into()),
+                    Ok(route_set(&["198.51.100.42"])),
+                ));
+                outcomes
+            };
+            assert!(stage_upstream_outcomes(&retained, outcomes(), None, false).is_err());
+            let (candidate, exclusions) = stage_upstream_outcomes(
+                &retained,
+                outcomes(),
+                Some(iptables::SelfExemption::Mark(iptables::DIRECT_BYPASS_MARK)),
+                false,
+            )?;
+            assert!(exclusions.contains("198.51.100.42"));
+            assert!(
+                candidate.sources[&RouteSource::Upstream("fresh-peer.invalid".into())]
+                    .last_error
+                    .is_none()
+            );
+            let seeds = restart_dns_seeds(&config, &prior, &retained, |_| {
+                Some(Duration::from_secs(95))
+            })?;
+            assert_eq!(seeds.len(), dns::MAX_CACHED_UPSTREAMS);
+            assert_eq!(
+                (&seeds[0].host, seeds[0].port),
+                (&expected[0].0, expected[0].1)
+            );
+            for seed in seeds {
+                assert_eq!(seed.succeeded_at, succeeded_at);
+                assert_eq!(seed.minimum_age, Duration::from_secs(95));
+                assert_eq!(
+                    seed.addresses,
+                    vec![std::net::SocketAddr::from((
+                        "203.0.113.10".parse::<std::net::Ipv4Addr>()?,
+                        seed.port,
+                    ))]
+                );
+            }
+        }
         Ok(())
     }
 

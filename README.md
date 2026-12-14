@@ -1011,6 +1011,42 @@ Fallback and DNS recovery are logged; the
 `rust_proxy_upstream_dns_fallbacks_total` metric counts resolver-error and
 resolver-timeout fallbacks without recording hostnames or credentials as labels.
 
+### Restarting during a source outage
+
+Production startup tries fresh DNS and enabled provider feeds first. If a source
+fails, the new daemon can recover its recently applied IPv4 entries from the
+previous `runtime.json` and `routing.json` publications. Both publications must
+belong to the same configuration, process identity and applied generation, have
+trusted ownership without group or world write access, and come from the current
+OS boot.
+The old daemon may have stopped normally or crashed; its history does not count
+as evidence that a daemon is still live or that firewall rules remain installed.
+
+Recovery accepts only sources enabled in both the previous applied configuration
+and the current validated configuration. Upstream addresses also require the
+same exact hostname and port. Removed targets, disabled provider feeds and
+changed endpoints cannot restore their old routes. A fresh successful answer,
+including an empty answer, takes precedence over history. Current settings and
+credentials always control forwarding.
+
+Every recovered source must be less than five minutes old, measured against its
+original successful observation on both the wall clock and the boot clock.
+Recovery preserves that original timestamp and clock anchor, so repeated
+restarts cannot renew the allowance and clock rollback cannot make old data
+young again. Startup rechecks age after discovery and firewall installation.
+Legacy publications without the original boot-clock anchor require one fresh
+successful run before they can support recovery; recovery across an OS reboot
+is intentionally unavailable.
+
+Retained sources appear as stale in status and routing explanations until fresh
+discovery succeeds. Startup still verifies its listener and complete current
+firewall generation before readiness. It then seeds the upstream connector's
+bounded cache with only the original allowance remaining. This covers saved
+IPv4 upstream addresses; an older IPv6-only answer has no persisted socket
+address to restore. The selected proxy is prioritized when more historical
+endpoints exist than the 256-entry cache can hold. Unusable optional backups
+continue through the normal partial-upstream admission policy.
+
 ### Degradation timing
 
 When health checks find no eligible proxy, `settings.degradation_delay_secs`

@@ -322,6 +322,8 @@ pub struct RoutingSourceSnapshot {
     pub source: String,
     pub entry_count: usize,
     pub last_success_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_boot_nanos: Option<u64>,
     pub stale: bool,
 }
 
@@ -493,6 +495,283 @@ pub struct RoutingInventoryObservation {
 
 fn routing_inventory_path(runtime_path: &Path) -> PathBuf {
     runtime_path.with_file_name("routing.json")
+}
+
+/// Historical source evidence for a new daemon, never a live-status observation.
+/// The previous redacted configuration may establish endpoint membership only;
+/// startup must use its freshly validated configuration and credentials.
+#[derive(Debug, Clone)]
+pub(crate) struct RestartRoutingInventory {
+    pub prior_config: crate::config::AppConfig,
+    pub routes: crate::routing::AppliedRouteInventory,
+    published_at: DateTime<Utc>,
+    validated_at: DateTime<Utc>,
+    validated_boot_nanos: u64,
+    success_boot_nanos: HashMap<DateTime<Utc>, Option<u64>>,
+}
+
+impl RestartRoutingInventory {
+    /// Recheck age after network discovery and immediately before publication.
+    /// Wall-clock rollback cannot make a source younger than the elapsed time
+    /// since its original success; CLOCK_BOOTTIME on Linux includes suspend.
+    pub(crate) fn source_age(&self, succeeded_at: DateTime<Utc>) -> Option<Duration> {
+        self.source_age_at(succeeded_at, Utc::now(), boot_time_nanos().ok()?)
+    }
+
+    /// Preserve the original conservative anchor when a restored source is
+    /// published again. Legacy sources without this proof cannot bootstrap.
+    pub(crate) fn source_boot_nanos(&self, succeeded_at: DateTime<Utc>) -> Option<u64> {
+        self.success_boot_nanos
+            .get(&succeeded_at)
+            .copied()
+            .flatten()
+    }
+
+    fn source_age_at(
+        &self,
+        succeeded_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        boot_nanos: u64,
+    ) -> Option<Duration> {
+        if succeeded_at > self.published_at
+            || now < self.validated_at
+            || boot_nanos < self.validated_boot_nanos
+        {
+            return None;
+        }
+        let minimum_age =
+            Duration::from_nanos(boot_nanos.checked_sub(self.source_boot_nanos(succeeded_at)?)?);
+        let wall_age = now.signed_duration_since(succeeded_at).to_std().ok()?;
+        Some(wall_age.max(minimum_age))
+    }
+}
+
+/// Read an already-published pair while the caller owns the daemon lifetime
+/// lock. Invalid history is optional startup evidence: callers log its error
+/// and continue fresh discovery. The bounded native reader owns this short
+/// persistence transaction, and never changes runtime or firewall state.
+pub(crate) fn load_restart_routing_inventory(
+    config_path: &Path,
+) -> Result<Option<RestartRoutingInventory>> {
+    load_restart_routing_inventory_at(config_path, &runtime_snapshot_path()?)
+}
+
+fn load_restart_routing_inventory_at(
+    config_path: &Path,
+    runtime_path: &Path,
+) -> Result<Option<RestartRoutingInventory>> {
+    use std::os::unix::fs::MetadataExt;
+
+    // A new installation has no history. Do not create a directory merely to
+    // discover that fact, or wait for a writer if the path is a special file.
+    match fs::metadata(runtime_path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("Cannot inspect restart routing history"),
+    }
+    let expected_config = configuration_identity_path(config_path)?;
+    let config_metadata = fs::metadata(&expected_config)?;
+    anyhow::ensure!(
+        config_metadata.is_file(),
+        "Restart routing history requires a regular configuration file"
+    );
+    // Root, the current service identity and the configuration's operator are
+    // the only accepted owners. Capability-bearing services preserve operator
+    // file ownership, so requiring the current effective UID alone is wrong.
+    // SAFETY: geteuid has no arguments or memory-safety preconditions.
+    let trusted_owners = [0, unsafe { libc::geteuid() }, config_metadata.uid()];
+    let transaction = crate::util::PersistenceLock::acquire(runtime_path)?;
+    let directory = transaction
+        .io_path()
+        .parent()
+        .context("Restart routing history has no persistence directory")?;
+    validate_restart_metadata(&fs::metadata(directory)?, &trusted_owners, true)?;
+    let (runtime_bytes, _) = read_restart_file(transaction.io_path(), &trusted_owners)?;
+    let snapshot: LiveRuntimeSnapshot =
+        serde_json::from_slice(&runtime_bytes).context("Invalid restart runtime publication")?;
+    anyhow::ensure!(
+        snapshot.schema_version == 1,
+        "Unsupported restart runtime schema"
+    );
+    anyhow::ensure!(
+        !snapshot.test_mode,
+        "Test-mode history cannot restore routing"
+    );
+    anyhow::ensure!(
+        snapshot.config_path == expected_config,
+        "Restart runtime publication belongs to another configuration"
+    );
+    if !snapshot.applied.route_inventory_available {
+        return Ok(None);
+    }
+    let expected_file = snapshot
+        .routing_inventory_file
+        .context("Restart runtime publication has no inventory fingerprint")?;
+    let inventory_path =
+        transaction.sibling_target(&routing_inventory_path(transaction.io_path()))?;
+    let (inventory_bytes, inventory_metadata) =
+        read_restart_file(&inventory_path, &trusted_owners)?;
+    anyhow::ensure!(
+        InventoryFile::from(&inventory_metadata) == expected_file,
+        "Restart routing inventory changed after its runtime publication"
+    );
+    let inventory: PublishedRoutingInventory =
+        serde_json::from_slice(&inventory_bytes).context("Invalid restart routing inventory")?;
+    anyhow::ensure!(
+        inventory.schema_version == 1,
+        "Unsupported restart inventory schema"
+    );
+    anyhow::ensure!(
+        inventory.identity == snapshot.identity && inventory.config_path == expected_config,
+        "Restart routing inventory belongs to another process or configuration"
+    );
+    anyhow::ensure!(
+        inventory.config_generation == snapshot.applied.config_generation
+            && inventory.routing_generation == snapshot.applied.routing_generation
+            && inventory.config_generation != 0
+            && inventory.routing_generation != 0,
+        "Restart routing publications name different or invalid generations"
+    );
+    let identity = ProcessIdentity::current()?;
+    anyhow::ensure!(
+        snapshot.identity.boot_id == identity.boot_id
+            && snapshot.identity.pid != 0
+            && snapshot.identity.start_ticks != 0
+            && snapshot.identity.start_ticks <= identity.start_ticks,
+        "Restart routing history has no prior process identity from this boot"
+    );
+    let validated_at = Utc::now();
+    let validated_boot_nanos = boot_time_nanos()?;
+    anyhow::ensure!(
+        inventory.published_at <= snapshot.captured_at
+            && snapshot.captured_at <= validated_at
+            && snapshot.captured_boot_nanos <= validated_boot_nanos
+            && snapshot.captured_boot_nanos != 0
+            && snapshot.sequence != 0,
+        "Restart routing history has future or rolled-back publication clocks"
+    );
+    anyhow::ensure!(
+        inventory.routes.sources.iter().all(|source| {
+            source
+                .last_success_at
+                .is_none_or(|at| at <= inventory.published_at)
+        }),
+        "Restart routing source success is newer than its publication"
+    );
+    let mut recorded_sources = HashMap::new();
+    for source in &snapshot.applied.sources {
+        anyhow::ensure!(
+            recorded_sources
+                .insert(source.source.as_str(), source)
+                .is_none(),
+            "Restart runtime publication repeats a routing source"
+        );
+    }
+    let mut success_boot_nanos = HashMap::new();
+    for source in &inventory.routes.sources {
+        if source.kind == crate::routing::RouteSourceKind::System {
+            continue;
+        }
+        let recorded = recorded_sources
+            .remove(source.source.as_str())
+            .context("Restart routing source has no unique runtime observation")?;
+        anyhow::ensure!(
+            recorded.entry_count == source.entries.len()
+                && recorded.last_success_at == source.last_success_at
+                && recorded.stale == source.stale,
+            "Restart routing source differs from its runtime observation"
+        );
+        if let Some(success) = source.last_success_at {
+            let anchor = recorded.last_success_boot_nanos;
+            anyhow::ensure!(
+                anchor.is_none_or(|at| at != 0 && at <= snapshot.captured_boot_nanos),
+                "Restart routing source has a future or invalid success clock"
+            );
+            // Equal wall timestamps can belong to independent sources. Keep
+            // the oldest known anchor, or refuse that timestamp if any source
+            // lacks proof; a legacy row must not borrow another source's age.
+            success_boot_nanos
+                .entry(success)
+                .and_modify(|previous: &mut Option<u64>| {
+                    *previous = previous.zip(anchor).map(|(left, right)| left.min(right));
+                })
+                .or_insert(anchor);
+        } else {
+            anyhow::ensure!(
+                recorded.last_success_boot_nanos.is_none(),
+                "Unresolved restart source has a success clock"
+            );
+        }
+    }
+    anyhow::ensure!(
+        recorded_sources.is_empty(),
+        "Restart runtime publication names sources missing from its inventory"
+    );
+    // Do not accept a replaced directory or an alias switched while reading.
+    // The pair remains historical even if its owner is stopped or has crashed;
+    // deliberately do not require readiness or a currently live old process.
+    transaction
+        .detached_read_path()
+        .verify_config_selection(runtime_path)?;
+    anyhow::ensure!(
+        configuration_identity_path(config_path)? == expected_config,
+        "Configuration selection changed while reading restart routing history"
+    );
+    validate_restart_metadata(&fs::metadata(directory)?, &trusted_owners, true)?;
+    Ok(Some(RestartRoutingInventory {
+        prior_config: snapshot.applied.config,
+        routes: inventory.routes,
+        published_at: inventory.published_at,
+        validated_at,
+        validated_boot_nanos,
+        success_boot_nanos,
+    }))
+}
+
+fn validate_restart_metadata(
+    metadata: &fs::Metadata,
+    trusted_owners: &[u32],
+    directory: bool,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    anyhow::ensure!(
+        if directory {
+            metadata.is_dir()
+        } else {
+            metadata.is_file()
+        },
+        "Restart routing history must use regular files in a directory"
+    );
+    anyhow::ensure!(
+        trusted_owners.contains(&metadata.uid()) && metadata.mode() & 0o022 == 0,
+        "Restart routing history must be owned by root, the service, or the configuration owner and not writable by other users"
+    );
+    Ok(())
+}
+
+fn read_restart_file(path: &Path, trusted_owners: &[u32]) -> Result<(Vec<u8>, fs::Metadata)> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // Managed aliases were resolved under the directory lock. A new final
+    // symlink must not redirect this descriptor outside that locked target.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY | libc::O_NOFOLLOW)
+        .open(path)
+        .context("Cannot open restart routing publication")?;
+    let before = file.metadata()?;
+    validate_restart_metadata(&before, trusted_owners, false)?;
+    let bytes = read_persisted_file(file.try_clone()?, MAX_STATE_FILE_BYTES)?;
+    let after = file.metadata()?;
+    let selected = fs::metadata(path)?;
+    validate_restart_metadata(&after, trusted_owners, false)?;
+    validate_restart_metadata(&selected, trusted_owners, false)?;
+    anyhow::ensure!(
+        InventoryFile::from(&before) == InventoryFile::from(&after)
+            && InventoryFile::from(&after) == InventoryFile::from(&selected),
+        "Restart routing publication changed while it was read"
+    );
+    Ok((bytes, after))
 }
 
 pub fn publish_runtime_snapshot(path: &Path, snapshot: &LiveRuntimeSnapshot) -> Result<()> {
@@ -2853,6 +3132,7 @@ mod tests {
                 source: target.domain().into(),
                 entry_count: 1,
                 last_success_at: None,
+                last_success_boot_nanos: None,
                 stale: false,
             })
             .collect();
@@ -5074,6 +5354,7 @@ mod tests {
                 source: source.source.clone(),
                 entry_count: source.entries.len(),
                 last_success_at: source.last_success_at,
+                last_success_boot_nanos: None,
                 stale: source.stale,
             })
             .collect();
@@ -5082,6 +5363,407 @@ mod tests {
         snapshot.routing_inventory = Some(Arc::new(inventory));
         snapshot.test_mode = false;
         snapshot
+    }
+
+    async fn restart_inventory_fixture(
+        work: &Path,
+    ) -> Result<(PathBuf, PathBuf, LiveRuntimeSnapshot)> {
+        let config = work.join("config.toml");
+        let path = work.join("runtime.json");
+        fs::write(&config, "targets = []\n")?;
+        let mut snapshot = snapshot_with_inventory(live_fixture(&config, 0).await?, &["192.0.2.7"]);
+        let succeeded_at = Utc::now() - chrono::Duration::seconds(45);
+        Arc::make_mut(snapshot.routing_inventory.as_mut().unwrap()).sources[0].last_success_at =
+            Some(succeeded_at);
+        snapshot.applied.sources[0].last_success_at = Some(succeeded_at);
+        snapshot.applied.sources[0].last_success_boot_nanos = Some(boot_time_nanos()?);
+        snapshot.captured_at = Utc::now();
+        snapshot.captured_boot_nanos = boot_time_nanos()?;
+        snapshot.ready = false;
+        publish_runtime_snapshot(&path, &snapshot)?;
+        Ok((config, path, snapshot))
+    }
+
+    #[tokio::test]
+    async fn restart_inventory_reads_stopped_history_without_reviving_live_status() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let (config, path, snapshot) = restart_inventory_fixture(&work).await?;
+        let history = load_restart_routing_inventory_at(&config, &path)?
+            .context("stopped daemon lost its restart history")?;
+        assert_eq!(history.routes.sources[0].entries, vec!["192.0.2.7"]);
+        assert_eq!(
+            history.prior_config.active_proxy,
+            snapshot.applied.config.active_proxy
+        );
+        let succeeded_at = history.routes.sources[0].last_success_at.unwrap();
+        assert!(history.source_age(succeeded_at).unwrap() >= Duration::from_secs(45));
+        let observation = observe_runtime_at(&config, &path);
+        assert!(!observation.ready());
+        assert!(
+            observe_routing_inventory_at(&observation, &routing_inventory_path(&path))
+                .snapshot
+                .is_none()
+        );
+        let absent = work.join("absent").join("runtime.json");
+        assert!(load_restart_routing_inventory_at(&config, &absent)?.is_none());
+        assert!(!absent.parent().unwrap().exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_inventory_reads_a_real_dead_process_publication() -> Result<()> {
+        const CHILD_HISTORY: &str = "RUST_PROXY_TEST_DEAD_RESTART_HISTORY";
+        if let Some(work) = std::env::var_os(CHILD_HISTORY) {
+            let work = PathBuf::from(work);
+            let history = load_restart_routing_inventory_at(
+                &work.join("config.toml"),
+                &work.join("runtime.json"),
+            )?
+            .context("dead owner's history was refused")?;
+            assert_eq!(history.routes.sources[0].entries, vec!["192.0.2.7"]);
+            return Ok(());
+        }
+        let work = tempfile::tempdir()?.keep();
+        let (config, path, mut snapshot) = restart_inventory_fixture(&work).await?;
+        let mut owner = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()?;
+        let pid = owner.id().context("historical owner has no PID")?;
+        snapshot.identity.pid = pid;
+        snapshot.identity.start_ticks = process_start_ticks(pid)?;
+        snapshot.sequence += 1;
+        snapshot.ready = true;
+        snapshot.captured_at = Utc::now();
+        snapshot.captured_boot_nanos = boot_time_nanos()?;
+        publish_runtime_snapshot(&path, &snapshot)?;
+        owner.start_kill()?;
+        owner.wait().await?;
+        assert!(!snapshot.identity.matches_live_process()?);
+        assert!(!observe_runtime_at(&config, &path).ready());
+        // A new process starts after the historical owner, just like the real
+        // daemon restart. It reads the same actual files and process birth data.
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "state::tests::restart_inventory_reads_a_real_dead_process_publication",
+                    "--nocapture",
+                ])
+                .env(CHILD_HISTORY, &work)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??;
+        assert!(
+            output.status.success(),
+            "restart reader failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_inventory_rejects_foreign_malformed_and_unmatched_publications() -> Result<()>
+    {
+        for case in [
+            "runtime_schema",
+            "inventory_schema",
+            "runtime_config",
+            "inventory_config",
+            "identity",
+            "generation",
+            "test_mode",
+            "previous_boot",
+            "future_capture",
+            "future_boot",
+            "future_publication",
+            "future_source",
+            "source_timestamp",
+            "source_count",
+            "source_clock",
+            "duplicate_source",
+            "missing_fingerprint",
+            "changed_inventory",
+            "malformed_runtime",
+            "malformed_inventory",
+        ] {
+            let work = tempfile::tempdir()?.keep();
+            let (config, path, _) = restart_inventory_fixture(&work).await?;
+            let routes = routing_inventory_path(&path);
+            let mut runtime: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+            let mut inventory: serde_json::Value = serde_json::from_slice(&fs::read(&routes)?)?;
+            let future = serde_json::to_value(Utc::now() + chrono::Duration::days(1))?;
+            match case {
+                "runtime_schema" => runtime["schema_version"] = 2.into(),
+                "inventory_schema" => inventory["schema_version"] = 2.into(),
+                "runtime_config" => runtime["config_path"] = "/foreign/config.toml".into(),
+                "inventory_config" => inventory["config_path"] = "/foreign/config.toml".into(),
+                "identity" => inventory["identity"]["pid"] = 0.into(),
+                "generation" => inventory["routing_generation"] = 0.into(),
+                "test_mode" => runtime["test_mode"] = true.into(),
+                "previous_boot" => {
+                    runtime["identity"]["boot_id"] = "another-boot".into();
+                    inventory["identity"]["boot_id"] = "another-boot".into();
+                }
+                "future_capture" => runtime["captured_at"] = future,
+                "future_boot" => runtime["captured_boot_nanos"] = u64::MAX.into(),
+                "future_publication" => inventory["published_at"] = future,
+                "future_source" => inventory["routes"]["sources"][0]["last_success_at"] = future,
+                "source_timestamp" => runtime["applied"]["sources"][0]["last_success_at"] = future,
+                "source_count" => runtime["applied"]["sources"][0]["entry_count"] = 99.into(),
+                "source_clock" => {
+                    runtime["applied"]["sources"][0]["last_success_boot_nanos"] = u64::MAX.into();
+                }
+                "duplicate_source" => {
+                    let repeated = runtime["applied"]["sources"][0].clone();
+                    runtime["applied"]["sources"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(repeated);
+                }
+                _ => {}
+            }
+            let inventory_bytes = if case == "malformed_inventory" {
+                b"{".to_vec()
+            } else {
+                serde_json::to_vec(&inventory)?
+            };
+            fs::write(&routes, inventory_bytes)?;
+            // Keep the fingerprint valid for semantic controls so the reader
+            // must reach their own checks, rather than fail an earlier gate.
+            runtime["routing_inventory_file"] =
+                serde_json::to_value(InventoryFile::from(&fs::metadata(&routes)?))?;
+            if case == "missing_fingerprint" {
+                runtime["routing_inventory_file"] = serde_json::Value::Null;
+            } else if case == "changed_inventory" {
+                runtime["routing_inventory_file"]["bytes"] = 0.into();
+            }
+            fs::write(
+                &path,
+                if case == "malformed_runtime" {
+                    b"{".to_vec()
+                } else {
+                    serde_json::to_vec(&runtime)?
+                },
+            )?;
+            assert!(
+                load_restart_routing_inventory_at(&config, &path).is_err(),
+                "accepted invalid restart history: {case}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_inventory_age_preserves_elapsed_time_through_wall_clock_rollback() -> Result<()>
+    {
+        let work = tempfile::tempdir()?.keep();
+        let (config, path, _) = restart_inventory_fixture(&work).await?;
+        let history = load_restart_routing_inventory_at(&config, &path)?.unwrap();
+        let succeeded_at = history.routes.sources[0].last_success_at.unwrap();
+        let later_boot = history.validated_boot_nanos + 300_000_000_000;
+        // The wall clock advanced just one second while boot time advanced
+        // five minutes. It must not buy five more minutes of source reuse.
+        let age = history
+            .source_age_at(
+                succeeded_at,
+                history.validated_at + chrono::Duration::seconds(1),
+                later_boot,
+            )
+            .unwrap();
+        assert!(age >= Duration::from_secs(300));
+        assert!(history
+            .source_age_at(
+                succeeded_at,
+                history.validated_at - chrono::Duration::nanoseconds(1),
+                later_boot,
+            )
+            .is_none());
+        assert!(history
+            .source_age_at(
+                succeeded_at,
+                history.validated_at,
+                history.validated_boot_nanos - 1,
+            )
+            .is_none());
+        assert!(history
+            .source_age_at(
+                history.published_at + chrono::Duration::nanoseconds(1),
+                history.validated_at,
+                history.validated_boot_nanos,
+            )
+            .is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_inventory_rejects_unsafe_files_directories_and_unbounded_input() -> Result<()>
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        for case in ["runtime", "inventory", "directory", "oversized"] {
+            let work = tempfile::tempdir()?.keep();
+            let (config, path, _) = restart_inventory_fixture(&work).await?;
+            let selected = match case {
+                "inventory" => routing_inventory_path(&path),
+                "directory" => work.clone(),
+                _ => path.clone(),
+            };
+            if case == "oversized" {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&selected)?
+                    .set_len(MAX_STATE_FILE_BYTES + 1)?;
+            } else {
+                fs::set_permissions(&selected, fs::Permissions::from_mode(0o770))?;
+            }
+            assert!(
+                load_restart_routing_inventory_at(&config, &path).is_err(),
+                "accepted unsafe restart history: {case}"
+            );
+        }
+        let work = tempfile::tempdir()?.keep();
+        let (_, path, _) = restart_inventory_fixture(&work).await?;
+        let metadata = fs::metadata(path)?;
+        let unrelated_owner = metadata.uid().wrapping_add(1);
+        assert!(validate_restart_metadata(&metadata, &[unrelated_owner], false).is_err());
+        assert!(validate_restart_metadata(&metadata, &[metadata.uid()], false).is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_inventory_refuses_fifos_without_waiting_for_a_writer() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+
+        for replace_inventory in [false, true] {
+            let work = tempfile::tempdir()?.keep();
+            let (config, path, _) = restart_inventory_fixture(&work).await?;
+            let selected = if replace_inventory {
+                routing_inventory_path(&path)
+            } else {
+                path.clone()
+            };
+            fs::rename(&selected, selected.with_extension("previous"))?;
+            let name = std::ffi::CString::new(selected.as_os_str().as_bytes())?;
+            // SAFETY: name is a terminated path; the fixture owns its directory.
+            anyhow::ensure!(
+                unsafe { libc::mkfifo(name.as_ptr(), 0o600) } == 0,
+                "Cannot create restart-history FIFO: {}",
+                std::io::Error::last_os_error()
+            );
+            let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                let _ = finished_tx.send(load_restart_routing_inventory_at(&config, &path));
+            });
+            assert!(finished_rx
+                .recv_timeout(Duration::from_secs(3))
+                .context("restart reader waited for a FIFO writer")?
+                .is_err());
+            reader.join().expect("restart reader panicked");
+            assert!(fs::metadata(&selected)?.file_type().is_fifo());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_inventory_keeps_managed_aliases_inside_the_locked_directory() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let work = tempfile::tempdir()?.keep();
+        let actual = work.join("actual");
+        fs::create_dir(&actual)?;
+        let (config, path, _) = restart_inventory_fixture(&actual).await?;
+        let alias = work.join("runtime-alias.json");
+        symlink(&path, &alias)?;
+        assert!(load_restart_routing_inventory_at(&config, &alias)?.is_some());
+        let routes = routing_inventory_path(&path);
+        fs::rename(&routes, actual.join("routing.previous"))?;
+        let foreign = work.join("foreign-routing.json");
+        fs::write(&foreign, b"{}")?;
+        symlink(&foreign, &routes)?;
+        assert!(load_restart_routing_inventory_at(&config, &alias).is_err());
+        assert_eq!(fs::read(&foreign)?, b"{}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_inventory_original_clock_defeats_rollback_before_heartbeat() -> Result<()> {
+        let work = tempfile::tempdir()?.keep();
+        let (config, path, _) = restart_inventory_fixture(&work).await?;
+        let mut history = load_restart_routing_inventory_at(&config, &path)?.unwrap();
+        // Nine real minutes passed, but a wall-clock rollback before the
+        // heartbeat made the source appear only eighty seconds old. An age
+        // reconstructed from that heartbeat alone would incorrectly admit it.
+        let succeeded_at = Utc::now() - chrono::Duration::seconds(80);
+        history.published_at = Utc::now();
+        history.validated_at = history.published_at;
+        history.validated_boot_nanos = 541_000_000_000;
+        history.success_boot_nanos = HashMap::from([(succeeded_at, Some(1_000_000_000))]);
+        assert_eq!(
+            history.source_age_at(
+                succeeded_at,
+                history.validated_at,
+                history.validated_boot_nanos,
+            ),
+            Some(Duration::from_secs(540))
+        );
+        // An older publication with no original source clock must not borrow
+        // the new heartbeat's time and acquire a fresh restart lifetime.
+        let mut runtime: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        runtime["applied"]["sources"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("last_success_boot_nanos");
+        fs::write(&path, serde_json::to_vec(&runtime)?)?;
+        let legacy = load_restart_routing_inventory_at(&config, &path)?.unwrap();
+        let success = legacy.routes.sources[0].last_success_at.unwrap();
+        assert!(legacy.source_boot_nanos(success).is_none());
+        assert!(legacy.source_age(success).is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_inventory_equal_wall_times_keep_the_oldest_original_clock() -> Result<()> {
+        for missing_clock in [false, true] {
+            for reverse_order in [false, true] {
+                let work = tempfile::tempdir()?.keep();
+                let (config, path, mut snapshot) = restart_inventory_fixture(&work).await?;
+                let newer = boot_time_nanos()?;
+                let older = newer.saturating_sub(1).max(1);
+                snapshot.applied.sources[0].last_success_boot_nanos = Some(newer);
+                let mut second_observation = snapshot.applied.sources[0].clone();
+                second_observation.source = "dns:second-restart.invalid".into();
+                second_observation.last_success_boot_nanos = (!missing_clock).then_some(older);
+                snapshot.applied.sources.push(second_observation);
+                let routes = Arc::make_mut(snapshot.routing_inventory.as_mut().unwrap());
+                let mut second_source = routes.sources[0].clone();
+                second_source.source = "dns:second-restart.invalid".into();
+                second_source.entries = vec!["192.0.2.8".into()];
+                routes.sources.push(second_source);
+                if reverse_order {
+                    routes.sources.reverse();
+                    snapshot.applied.sources.reverse();
+                }
+                let success = routes.sources[0].last_success_at.unwrap();
+                snapshot.applied.ipset_entry_count = 2;
+                snapshot.applied.routing_generation += 1;
+                snapshot.sequence += 1;
+                snapshot.captured_at = Utc::now();
+                snapshot.captured_boot_nanos = boot_time_nanos()?;
+                publish_runtime_snapshot(&path, &snapshot)?;
+                let history = load_restart_routing_inventory_at(&config, &path)?.unwrap();
+                assert_eq!(
+                    history.source_boot_nanos(success),
+                    (!missing_clock).then_some(older)
+                );
+                assert_eq!(history.source_age(success).is_none(), missing_clock);
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -1,4 +1,5 @@
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use futures::{stream, FutureExt, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -30,12 +31,20 @@ const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 // This is a bounded outage aid for configured upstream endpoints, not a DNS
 // cache for target routing or direct connections. Every call still asks the
 // native resolver, and only an error/deadline can reuse a prior answer.
-const MAX_CACHED_UPSTREAMS: usize = 256;
-const MAX_CACHED_UPSTREAM_ADDRESSES: usize = 64;
+pub(crate) const MAX_CACHED_UPSTREAMS: usize = 256;
+pub(crate) const MAX_CACHED_UPSTREAM_ADDRESSES: usize = 64;
 const MAX_CACHED_UPSTREAM_HOST_BYTES: usize = 253;
 const UPSTREAM_DNS_FALLBACK_AGE: Duration = Duration::from_secs(300);
 const CACHED_UPSTREAM_DNS_WAIT: Duration = Duration::from_millis(250);
 const UPSTREAM_DNS_WARNING_INTERVAL: Duration = Duration::from_secs(30);
+
+pub(crate) fn upstream_cache_key_supported(host: &str, port: u16) -> bool {
+    !host.is_empty()
+        && host.len() <= MAX_CACHED_UPSTREAM_HOST_BYTES
+        && host.parse::<IpAddr>().is_err()
+        && !host.contains(':')
+        && port != 0
+}
 
 struct UpstreamDnsEntry {
     // Entries have independent lifetimes, so an old lookup cannot repopulate
@@ -102,7 +111,87 @@ pub(crate) struct UpstreamDnsCache {
     entries: parking_lot::Mutex<HashMap<(String, u16), UpstreamDnsEntry>>,
 }
 
+static UPSTREAM_DNS_CACHE: LazyLock<UpstreamDnsCache> = LazyLock::new(UpstreamDnsCache::default);
+
 impl UpstreamDnsCache {
+    fn seed_observed_at(
+        &self,
+        endpoint: (&str, u16),
+        addresses: Vec<SocketAddr>,
+        succeeded_at: DateTime<Utc>,
+        age_observation: (Duration, Instant),
+        wall_now: DateTime<Utc>,
+        now: Instant,
+    ) -> bool {
+        let (minimum_age, observed_at) = age_observation;
+        let Some(minimum_age) = now
+            .checked_duration_since(observed_at)
+            .and_then(|elapsed| minimum_age.checked_add(elapsed))
+        else {
+            return false;
+        };
+        self.seed_at(
+            endpoint,
+            addresses,
+            succeeded_at,
+            minimum_age,
+            wall_now,
+            now,
+        )
+    }
+
+    fn seed_at(
+        &self,
+        endpoint: (&str, u16),
+        addresses: Vec<SocketAddr>,
+        succeeded_at: DateTime<Utc>,
+        minimum_age: Duration,
+        wall_now: DateTime<Utc>,
+        now: Instant,
+    ) -> bool {
+        let (host, port) = endpoint;
+        if !upstream_cache_key_supported(host, port)
+            || addresses.is_empty()
+            || addresses.len() > MAX_CACHED_UPSTREAM_ADDRESSES
+            || addresses.iter().any(|address| address.port() != port)
+        {
+            return false;
+        }
+        let Ok(wall_age) = wall_now.signed_duration_since(succeeded_at).to_std() else {
+            return false;
+        };
+        // A same-boot monotonic proof can be older than the wall-clock age
+        // after clock rollback. Neither source may renew the other one's TTL.
+        let age = wall_age.max(minimum_age);
+        if age >= UPSTREAM_DNS_FALLBACK_AGE {
+            return false;
+        }
+        let Some(succeeded_at) = now.checked_sub(age) else {
+            return false;
+        };
+        let key = (host.to_owned(), port);
+        let mut entries = self.entries.lock();
+        // History cannot displace an entry that this process has observed,
+        // including a current empty answer or an in-flight native lookup.
+        // It also cannot evict current endpoints to make room for history.
+        if entries.contains_key(&key) || entries.len() >= MAX_CACHED_UPSTREAMS {
+            return false;
+        }
+        entries.insert(
+            key,
+            UpstreamDnsEntry {
+                epoch: Arc::new(()),
+                last_success_started_at: None,
+                last_native_lookup: None,
+                addresses,
+                succeeded_at: Some(succeeded_at),
+                used_at: now,
+                warned_at: None,
+            },
+        );
+        true
+    }
+
     fn begin(&self, key: &(String, u16), now: Instant) -> (UpstreamDnsObservation, bool) {
         let mut entries = self.entries.lock();
         if !entries.contains_key(key) && entries.len() == MAX_CACHED_UPSTREAMS {
@@ -320,6 +409,32 @@ impl UpstreamDnsCache {
     }
 }
 
+/// Bootstrap an absent upstream endpoint from trusted historical DNS state.
+/// The caller must restrict this to endpoints in the previous applied config
+/// whose current DNS failed, after verifying their required firewall policy.
+/// The original timestamp and minimum proven age both bound the remaining
+/// lifetime; history is never a new native observation or a fresh five minutes.
+pub(crate) fn seed_upstream_dns(
+    host: &str,
+    port: u16,
+    addresses: Vec<SocketAddr>,
+    succeeded_at: DateTime<Utc>,
+    minimum_age: Duration,
+    age_observed_at: Instant,
+) -> bool {
+    // Sample monotonic time first so sampling overhead can only shorten the
+    // fallback lifetime relative to the subsequently observed wall-clock age.
+    let now = Instant::now();
+    UPSTREAM_DNS_CACHE.seed_observed_at(
+        (host, port),
+        addresses,
+        succeeded_at,
+        (minimum_age, age_observed_at),
+        Utc::now(),
+        now,
+    )
+}
+
 /// Apply outage fallback only around a configured upstream's native lookup.
 /// The supplied future chooses the existing forwarding, health or latency
 /// quotas. Timed-out lookups are dropped, retaining the native worker's
@@ -332,8 +447,9 @@ pub(crate) async fn lookup_upstream_with_fallback(
     deadline: tokio::time::Instant,
     lookup: impl Future<Output = Result<NativeDnsAnswer>>,
 ) -> Result<Vec<SocketAddr>> {
-    static CACHE: LazyLock<UpstreamDnsCache> = LazyLock::new(UpstreamDnsCache::default);
-    CACHE.lookup_observed(host, port, deadline, lookup).await
+    UPSTREAM_DNS_CACHE
+        .lookup_observed(host, port, deadline, lookup)
+        .await
 }
 
 /// Report from parallel DNS resolution containing resolved and failed domains
@@ -891,6 +1007,357 @@ mod tests {
 
     fn upstream_dns_error() -> anyhow::Error {
         std::io::Error::new(std::io::ErrorKind::NotFound, "controlled resolver failure").into()
+    }
+
+    #[tokio::test]
+    async fn upstream_seed_preserves_age_and_yields_to_native_answers() -> Result<()> {
+        let cache = UpstreamDnsCache::default();
+        let host = "proxy.seed.invalid";
+        let port = 3128;
+        let key = (host.to_owned(), port);
+        let wall_now = Utc::now();
+        let now = Instant::now();
+        let saved = vec!["192.0.2.10:3128".parse()?, "[2001:db8::10]:3128".parse()?];
+        assert!(cache.seed_at(
+            (host, port),
+            saved.clone(),
+            wall_now - chrono::Duration::seconds(120),
+            Duration::from_secs(60),
+            wall_now,
+            now,
+        ));
+        let original = now - Duration::from_secs(120);
+        {
+            let entries = cache.entries.lock();
+            let entry = &entries[&key];
+            assert_eq!(entry.succeeded_at, Some(original));
+            assert!(entry.last_success_started_at.is_none());
+            assert!(entry.last_native_lookup.is_none());
+        }
+        assert_eq!(
+            cache
+                .lookup(host, port, upstream_deadline(), async {
+                    Err(upstream_dns_error())
+                })
+                .await?,
+            saved
+        );
+        assert_eq!(cache.entries.lock()[&key].succeeded_at, Some(original));
+        for (other_host, other_port) in [
+            ("proxy.seed.invalid.", port),
+            ("PROXY.seed.invalid", port),
+            (host, 443),
+        ] {
+            assert!(cache
+                .lookup(other_host, other_port, upstream_deadline(), async {
+                    Err(upstream_dns_error())
+                })
+                .await
+                .is_err());
+        }
+
+        // A native worker may have started before startup inserted history.
+        // Its actual successful answer must still replace the historical one.
+        let fresh = vec!["[2001:db8::20]:3128".parse()?];
+        let answer = NativeDnsAnswer {
+            addresses: fresh.clone(),
+            started_at: now - Duration::from_secs(1),
+            lookup: Arc::new(()),
+        };
+        assert_eq!(
+            cache
+                .lookup_observed(host, port, upstream_deadline(), async { Ok(answer) })
+                .await?,
+            fresh
+        );
+        assert_eq!(
+            cache
+                .lookup(host, port, upstream_deadline(), async {
+                    Err(upstream_dns_error())
+                })
+                .await?,
+            fresh
+        );
+        cache
+            .lookup(host, port, upstream_deadline(), async { Ok(Vec::new()) })
+            .await?;
+        assert!(cache
+            .lookup(host, port, upstream_deadline(), async {
+                Err(upstream_dns_error())
+            })
+            .await
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn upstream_seed_preserves_expiry_through_startup_delay() -> Result<()> {
+        let cache = UpstreamDnsCache::default();
+        let host = "proxy.seed-delay.invalid";
+        let key = (host.to_owned(), 3128);
+        let address = "192.0.2.10:3128".parse()?;
+        let wall_now = Utc::now();
+        let now = Instant::now();
+        let succeeded_at = wall_now - chrono::Duration::seconds(240);
+        // The history was eligible when read, but installation took 59 seconds.
+        assert!(cache.seed_at(
+            (host, 3128),
+            vec![address],
+            succeeded_at,
+            Duration::from_secs(240),
+            wall_now + chrono::Duration::seconds(59),
+            now + Duration::from_secs(59),
+        ));
+        {
+            let entries = cache.entries.lock();
+            let entry = &entries[&key];
+            assert_eq!(entry.succeeded_at, Some(now - Duration::from_secs(240)));
+            assert!(entry.usable(now + Duration::from_secs(59)));
+            assert!(!entry.usable(now + Duration::from_secs(60)));
+        }
+        let expired_during_startup = UpstreamDnsCache::default();
+        assert!(!expired_during_startup.seed_at(
+            (host, 3128),
+            vec![address],
+            succeeded_at,
+            Duration::from_secs(240),
+            wall_now + chrono::Duration::seconds(60),
+            now + Duration::from_secs(60),
+        ));
+        assert!(expired_during_startup.entries.lock().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn upstream_seed_keeps_original_expiry_after_planning_delay_and_clock_rollback() -> Result<()> {
+        let host = "proxy.seed-paused.invalid";
+        let address = "192.0.2.10:3128".parse()?;
+        let wall_now = Utc::now();
+        let observed_at = Instant::now();
+        let succeeded_at = wall_now - chrono::Duration::seconds(240);
+        // The source was already four minutes old when selected. A pause and
+        // wall-clock rollback before insertion must not renew its last minute.
+        let cache = UpstreamDnsCache::default();
+        assert!(cache.seed_observed_at(
+            (host, 3128),
+            vec![address],
+            succeeded_at,
+            (Duration::from_secs(240), observed_at),
+            wall_now - chrono::Duration::seconds(230),
+            observed_at + Duration::from_secs(59),
+        ));
+        {
+            let entries = cache.entries.lock();
+            let entry = &entries[&(host.to_owned(), 3128)];
+            assert_eq!(
+                entry.succeeded_at,
+                Some(observed_at - Duration::from_secs(240))
+            );
+            assert!(entry.usable(observed_at + Duration::from_secs(59)));
+            assert!(!entry.usable(observed_at + Duration::from_secs(60)));
+        }
+        let expired = UpstreamDnsCache::default();
+        assert!(!expired.seed_observed_at(
+            (host, 3128),
+            vec![address],
+            succeeded_at,
+            (Duration::from_secs(240), observed_at),
+            wall_now - chrono::Duration::seconds(230),
+            observed_at + Duration::from_secs(60),
+        ));
+        assert!(expired.entries.lock().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn upstream_seed_rejects_future_and_expired_history_despite_clock_rollback() -> Result<()> {
+        let cache = UpstreamDnsCache::default();
+        let host = "proxy.seed-clock.invalid";
+        let address = "192.0.2.10:3128".parse()?;
+        let wall_now = Utc::now();
+        let now = Instant::now();
+        for (succeeded_at, minimum_age) in [
+            (wall_now + chrono::Duration::nanoseconds(1), Duration::ZERO),
+            (wall_now - chrono::Duration::seconds(300), Duration::ZERO),
+            (wall_now - chrono::Duration::seconds(301), Duration::ZERO),
+            (
+                wall_now - chrono::Duration::seconds(10),
+                Duration::from_secs(300),
+            ),
+            (wall_now - chrono::Duration::seconds(10), Duration::MAX),
+        ] {
+            assert!(!cache.seed_at(
+                (host, 3128),
+                vec![address],
+                succeeded_at,
+                minimum_age,
+                wall_now,
+                now,
+            ));
+        }
+        assert!(cache.entries.lock().is_empty());
+        // Wall time says ten seconds old after rollback, while a same-boot
+        // proof establishes that only one second of the original TTL remains.
+        assert!(cache.seed_at(
+            (host, 3128),
+            vec![address],
+            wall_now - chrono::Duration::seconds(10),
+            Duration::from_secs(299),
+            wall_now,
+            now,
+        ));
+        let entries = cache.entries.lock();
+        let entry = &entries[&(host.to_owned(), 3128)];
+        assert_eq!(entry.succeeded_at, Some(now - Duration::from_secs(299)));
+        assert!(entry.usable(now));
+        assert!(!entry.usable(now + Duration::from_secs(1)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upstream_seed_cannot_replace_existing_or_in_flight_entries() -> Result<()> {
+        let cache = UpstreamDnsCache::default();
+        let host = "proxy.seed-duplicate.invalid";
+        let key = (host.to_owned(), 3128);
+        let historical = "192.0.2.10:3128".parse()?;
+        let current = "192.0.2.20:3128".parse()?;
+        let wall_now = Utc::now();
+        let now = Instant::now();
+        assert!(cache.seed_at(
+            (host, 3128),
+            vec![historical],
+            wall_now - chrono::Duration::seconds(120),
+            Duration::ZERO,
+            wall_now,
+            now,
+        ));
+        assert!(!cache.seed_at(
+            (host, 3128),
+            vec![current],
+            wall_now,
+            Duration::ZERO,
+            wall_now,
+            now,
+        ));
+        {
+            let entries = cache.entries.lock();
+            assert_eq!(entries[&key].addresses, vec![historical]);
+            assert_eq!(
+                entries[&key].succeeded_at,
+                Some(now - Duration::from_secs(120))
+            );
+        }
+        for answer in [vec![current], Vec::new()] {
+            cache
+                .lookup(host, 3128, upstream_deadline(), async {
+                    Ok(answer.clone())
+                })
+                .await?;
+            assert!(!cache.seed_at(
+                (host, 3128),
+                vec![historical],
+                wall_now,
+                Duration::ZERO,
+                wall_now,
+                now,
+            ));
+            assert_eq!(cache.entries.lock()[&key].addresses, answer);
+        }
+
+        let pending_host = "proxy.seed-pending.invalid";
+        let pending = cache.lookup(
+            pending_host,
+            3128,
+            upstream_deadline(),
+            std::future::pending(),
+        );
+        tokio::pin!(pending);
+        assert!(pending.as_mut().now_or_never().is_none());
+        assert!(!cache.seed_at(
+            (pending_host, 3128),
+            vec![historical],
+            wall_now,
+            Duration::ZERO,
+            wall_now,
+            now,
+        ));
+        assert!(cache.entries.lock()[&(pending_host.to_owned(), 3128)]
+            .addresses
+            .is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn upstream_seed_rejects_invalid_endpoints_and_never_evicts_for_history() -> Result<()> {
+        let cache = UpstreamDnsCache::default();
+        let address = "192.0.2.10:3128".parse()?;
+        let wall_now = Utc::now();
+        let now = Instant::now();
+        for host in [
+            String::new(),
+            "192.0.2.10".to_owned(),
+            "2001:db8::10".to_owned(),
+            "[2001:db8::10]".to_owned(),
+            "fe80::1%7".to_owned(),
+            "x".repeat(MAX_CACHED_UPSTREAM_HOST_BYTES + 1),
+        ] {
+            assert!(!cache.seed_at(
+                (&host, 3128),
+                vec![address],
+                wall_now,
+                Duration::ZERO,
+                wall_now,
+                now,
+            ));
+        }
+        for (port, addresses) in [
+            (3128, Vec::new()),
+            (3128, vec![address; MAX_CACHED_UPSTREAM_ADDRESSES + 1]),
+            (3128, vec!["192.0.2.10:443".parse()?]),
+            (0, vec!["192.0.2.10:0".parse()?]),
+        ] {
+            assert!(!cache.seed_at(
+                ("proxy.seed-bound.invalid", port),
+                addresses,
+                wall_now,
+                Duration::ZERO,
+                wall_now,
+                now,
+            ));
+        }
+        assert!(cache.entries.lock().is_empty());
+        let longest_host = "x".repeat(MAX_CACHED_UPSTREAM_HOST_BYTES);
+        assert!(cache.seed_at(
+            (&longest_host, 3128),
+            vec![address; MAX_CACHED_UPSTREAM_ADDRESSES],
+            wall_now,
+            Duration::ZERO,
+            wall_now,
+            now,
+        ));
+        for index in 1..MAX_CACHED_UPSTREAMS {
+            assert!(cache.seed_at(
+                (&format!("proxy-{index}.seed-bound.invalid"), 3128),
+                vec![address],
+                wall_now,
+                Duration::ZERO,
+                wall_now,
+                now,
+            ));
+        }
+        assert!(!cache.seed_at(
+            ("proxy.seed-overflow.invalid", 3128),
+            vec![address],
+            wall_now,
+            Duration::ZERO,
+            wall_now,
+            now,
+        ));
+        let entries = cache.entries.lock();
+        assert_eq!(entries.len(), MAX_CACHED_UPSTREAMS);
+        assert!(entries.contains_key(&(longest_host, 3128)));
+        assert!(!entries.contains_key(&("proxy.seed-overflow.invalid".to_owned(), 3128)));
+        Ok(())
     }
 
     #[tokio::test]

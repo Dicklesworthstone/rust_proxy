@@ -1135,6 +1135,8 @@ def isolated(binary, namespace_fds):
                            scenario="rejected-reload")
             require(firewall() == baseline, "failed-reload exercise left routing behind")
 
+            qualify_restart_routing_outage(binary, env, log, baseline)
+
             qualify_service_post_stop(binary, env, log, baseline, "post-stop-root", "invalid")
             qualify_capability_service(binary, env, log, baseline)
             qualify_interrupted_service_startup(binary, env, config, baseline)
@@ -1172,6 +1174,176 @@ def isolated(binary, namespace_fds):
         finally:
             remote.kill()
     return 0
+
+
+def qualify_restart_routing_outage(binary, original_env, log, baseline):
+    """A new production daemon must use bounded history, then replace it on recovery."""
+    work = WORK / "restart-routing-outage"
+    work.mkdir(mode=0o700)
+    config = work / "config.toml"
+    env = dict(original_env, RUST_PROXY_CONFIG=str(config),
+               RUST_PROXY_STATE_DIR=str(work / "state"))
+    resources = ("RP_DNS_RESTART", "rp_dns_restart", 19084)
+    target_name = "restart-target.invalid"
+    upstream_name = "restart-upstream.invalid"
+    target_source = f"dns:{target_name}"
+    upstream_source = f"upstream:{upstream_name}"
+    hosts = WORK / "hosts"
+    original_hosts = hosts.read_text()
+    named_hosts = (original_hosts + f"{TARGET} {target_name}\n"
+                   f"{UPSTREAM} {upstream_name}\n")
+    # Only this already-private mount namespace changes NSS. Files-only lookup
+    # makes withdrawal a real native resolver error without external DNS timing.
+    original_nss = Path("/etc/nsswitch.conf").read_text()
+    nss_lines = original_nss.splitlines()
+    require(any(line.partition(":")[0].strip() == "hosts" for line in nss_lines),
+            "restart outage fixture needs an explicit NSS hosts database")
+    nss_fixture = work / "nsswitch.conf"
+    nss_fixture.write_text("\n".join(
+        "hosts: files" if line.partition(":")[0].strip() == "hosts" else line
+        for line in nss_lines) + "\n")
+    run("mount", "--bind", str(nss_fixture), "/etc/nsswitch.conf")
+    before_requests = log.read_text().splitlines()
+
+    def inventory():
+        report = json.loads(run(binary, "targets", "routes", "--json", env=env))
+        require(report["inventory_available"], "restart daemon has no applied route inventory")
+        return report, {source["source"]: source for source in report["sources"]}
+
+    def success_clocks(daemon, report):
+        status = json.loads(run(binary, "status", "--json", env=env))
+        snapshot = status["daemon"]["snapshot"]
+        require(snapshot["identity"]["pid"] == daemon.pid,
+                "source clocks were reported by a different daemon")
+        applied = snapshot["applied"]
+        if applied["routing_generation"] != report["routing_generation"]:
+            return None
+        return {source["source"]: source.get("last_success_boot_nanos")
+                for source in applied["sources"]}
+
+    def cleared(description):
+        require(firewall() == baseline and not PID_FILE.exists() and not RECEIPT.exists(),
+                f"{description}: routing or ownership evidence survived cleanup")
+
+    def daemon_stage(name, operation):
+        with (work / f"{name}.log").open("w+") as daemon_log, \
+                subprocess.Popen([binary, "daemon"], env=env, stdout=daemon_log,
+                                 stderr=subprocess.STDOUT) as daemon:
+            try:
+                def ready():
+                    status = json.loads(run(binary, "status", "--json", env=env))
+                    return (status["daemon_running"] and status["rules_active"]
+                            and status["daemon"]["snapshot"]["identity"]["pid"] == daemon.pid)
+
+                wait_for(daemon, f"{name} restart routing readiness", ready)
+                result = operation(daemon)
+                daemon.send_signal(signal.SIGTERM)
+                require(daemon.wait(timeout=15) == 0, f"{name}: graceful stop failed")
+                cleared(name)
+                return result
+            finally:
+                if daemon.poll() is None:
+                    daemon.kill()
+                    daemon.wait(timeout=3)
+                if sys.exc_info()[0]:
+                    daemon_log.seek(0)
+                    print(daemon_log.read(), file=sys.stderr)
+
+    try:
+        hosts.write_text(named_hosts)
+        write_config(config, resources)
+        run(binary, "proxy", "update", "peer", "--url",
+            f"http://{upstream_name}:{PROXY_PORT}", env=env)
+        run(binary, "targets", "add", target_name, env=env)
+
+        def first_generation(daemon):
+            report, sources = inventory()
+            clocks = success_clocks(daemon, report)
+            require(sources[target_source]["entries"] == [TARGET]
+                    and sources[upstream_source]["entries"] == [UPSTREAM]
+                    and all(not sources[name]["stale"] for name in (target_source, upstream_source)),
+                    "initial named sources did not resolve freshly")
+            require(clocks is not None
+                    and all(isinstance(clocks.get(name), int) and clocks[name] > 0
+                            for name in (target_source, upstream_source)),
+                    "fresh sources did not record their original monotonic success clocks")
+            exchange(TARGET, UPSTREAM, "fresh named target/upstream before restart")
+            return ({name: sources[name]["last_success_at"]
+                     for name in (target_source, upstream_source)}, clocks)
+
+        original_success, original_clocks = daemon_stage("initial", first_generation)
+        require(all(original_success.values()), "successful source timestamps were not published")
+        hosts.write_text(original_hosts)
+
+        def retained_generation(daemon):
+            before, sources = inventory()
+            clocks = success_clocks(daemon, before)
+            require(sources[target_source]["entries"] == [TARGET]
+                    and sources[upstream_source]["entries"] == [UPSTREAM]
+                    and all(sources[name]["stale"]
+                            and sources[name]["last_success_at"] == original_success[name]
+                            for name in (target_source, upstream_source)),
+                    "restart lost source coverage, hid failure, or refreshed historical age")
+            require(clocks is not None
+                    and all(clocks.get(name) == original_clocks[name]
+                            for name in (target_source, upstream_source)),
+                    "restart reset or discarded an original source success clock")
+            run("ipset", "test", resources[1], TARGET)
+            exchange(TARGET, UPSTREAM, "restarted daemon tunnels while both native lookups fail")
+            exchange(CONTROL, CLIENT, "restart fallback leaves an unlisted address direct")
+            hosts.write_text(original_hosts + f"{CONTROL} {target_name}\n"
+                             f"{UPSTREAM} {upstream_name}\n")
+            daemon.send_signal(signal.SIGHUP)
+
+            def replaced():
+                report, current = inventory()
+                clocks = success_clocks(daemon, report)
+                return (report["routing_generation"] > before["routing_generation"]
+                        and current[target_source]["entries"] == [CONTROL]
+                        and current[upstream_source]["entries"] == [UPSTREAM]
+                        and all(not current[name]["stale"]
+                                and current[name]["last_success_at"] != original_success[name]
+                                for name in (target_source, upstream_source))
+                        and clocks is not None
+                        and all(isinstance(clocks.get(name), int)
+                                and clocks[name] > original_clocks[name]
+                                for name in (target_source, upstream_source)))
+
+            wait_for(daemon, "fresh answers replacing restart fallback", replaced)
+            exchange(TARGET, CLIENT, "fresh DNS withdraws the restored old target address")
+            exchange(CONTROL, UPSTREAM, "fresh DNS moves the restored target to its new address")
+
+        daemon_stage("retained", retained_generation)
+        expected = before_requests + [
+            f"CONNECT {address}:{ORIGIN_PORT} HTTP/1.1" for address in (TARGET, TARGET, CONTROL)
+        ]
+        require(log.read_text().splitlines() == expected,
+                "restart or recovery established an unexpected CONNECT destination")
+
+        hosts.write_text(original_hosts)
+        run(binary, "proxy", "update", "peer", "--url",
+            f"http://{upstream_name}:{PROXY_PORT + 1}", env=env)
+        rejected = rejected_command(binary, env, "daemon", "changed endpoint restart")
+        require("Refusing to start without known upstream routes" in rejected.stdout,
+                f"changed endpoint did not reject stale endpoint history: {rejected.stdout}")
+        cleared("changed endpoint refusal")
+        run(binary, "proxy", "update", "peer", "--url",
+            f"http://{upstream_name}:{PROXY_PORT}", env=env)
+        run(binary, "targets", "remove", target_name, env=env)
+        run(binary, "targets", "add", "unresolved.test", env=env)
+        rejected = rejected_command(binary, env, "daemon", "withdrawn target restart")
+        require("No configured target has usable IPv4 coverage" in rejected.stdout,
+                f"withdrawn target was revived from history: {rejected.stdout}")
+        cleared("withdrawn target refusal")
+        exchange(CONTROL, CLIENT, "removed cached target stays direct after refused restart")
+        require(log.read_text().splitlines() == expected,
+                "a rejected restart contacted a cached upstream")
+        print("PASS production restart retained recent DNS routes and upstream dialing, "
+              "then replaced fresh answers and refused changed endpoints/withdrawn targets",
+              flush=True)
+    finally:
+        hosts.write_text(original_hosts)
+        nss_fixture.write_text(original_nss)
 
 
 def routing_counters(chain):
