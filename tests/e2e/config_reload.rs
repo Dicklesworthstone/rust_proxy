@@ -2556,3 +2556,211 @@ async fn fifo_config_reload_keeps_forwarding_and_sigterm_remains_bounded() -> Re
     assert!(TcpStream::connect(address).await.is_err());
     Ok(())
 }
+
+async fn connection_limits_read_echo(client: &mut TcpStream) -> Result<()> {
+    let mut echoed = vec![0; PAYLOAD.len()];
+    tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut echoed))
+        .await
+        .context("admitted connection did not relay its queued payload")??;
+    assert_eq!(echoed, PAYLOAD, "connection limits corrupted tunnel bytes");
+    Ok(())
+}
+
+async fn connection_limits_exchange(client: &mut TcpStream) -> Result<()> {
+    client.write_all(PAYLOAD).await?;
+    connection_limits_read_echo(client).await
+}
+
+async fn connection_limits_waiting(client: &mut TcpStream) -> Result<()> {
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), client.read(&mut [0u8; 1]))
+            .await
+            .is_err(),
+        "a saturated daemon must keep the client waiting without closing or admitting it"
+    );
+    Ok(())
+}
+
+async fn connection_limits_close(mut client: TcpStream) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        client.shutdown().await?;
+        let mut tail = Vec::new();
+        client.read_to_end(&mut tail).await?;
+        assert!(tail.is_empty(), "a completed echo must have no extra bytes");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("connection slot was not released after both tunnel halves closed")?
+}
+
+async fn connection_limits_finish(
+    home: &ReloadHome,
+    child: &mut ChildGuard,
+    address: std::net::SocketAddr,
+    messages: u64,
+) -> Result<()> {
+    // SAFETY: ChildGuard owns this unreaped child throughout shutdown.
+    assert_eq!(
+        unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    wait_for_proxy_removal_shutdown(child, address).await?;
+    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        home.temp.path().join(".state/rust_proxy/state.json"),
+    )?)?;
+    let expected = messages * PAYLOAD.len() as u64;
+    assert_eq!(state["proxies"]["limited"]["bytes_sent"], expected);
+    assert_eq!(state["proxies"]["limited"]["bytes_received"], expected);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connection_limits_reload_capacity_without_interrupting_existing_tunnels() -> Result<()> {
+    require_non_root();
+    let proxy = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    let address = ([127, 0, 0, 1], port).into();
+    let home = write_test_config(proxy.port, port, "limited")?;
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&home.config_path)?)?;
+    config["settings"]
+        .as_table_mut()
+        .context("settings")?
+        .insert("max_connections".into(), 1.into());
+    std::fs::write(&home.config_path, toml::to_string(&config)?)?;
+    let mut child = reload_fields_spawn(&home)?;
+    let pid = child.0.id();
+    let state_dir = home.temp.path().join(".state/rust_proxy");
+    reload_fields_wait(&home, &mut child, |_| true).await?;
+
+    let mut first = TcpStream::connect(address).await?;
+    connection_limits_exchange(&mut first).await?;
+    let mut second = TcpStream::connect(address).await?;
+    second.write_all(PAYLOAD).await?;
+    connection_limits_waiting(&mut second).await?;
+    assert_eq!(reload_fields_client_count(&proxy), 1);
+
+    config["settings"]["max_connections"] = 2.into();
+    std::fs::write(&home.config_path, toml::to_string(&config)?)?;
+    let reply = reload_with_wait(&home, &state_dir, pid, 5, "applied").await?;
+    assert_eq!(reply["pending_restart_fields"], serde_json::json!([]));
+    // The first tunnel is still held open: only the live capacity update can
+    // wake the accept loop and release this already queued client's bytes.
+    connection_limits_read_echo(&mut second).await?;
+    assert_eq!(reload_fields_client_count(&proxy), 2);
+
+    config["settings"]["max_connections"] = 1.into();
+    std::fs::write(&home.config_path, toml::to_string(&config)?)?;
+    reload_with_wait(&home, &state_dir, pid, 5, "applied").await?;
+    connection_limits_exchange(&mut first).await?;
+    connection_limits_exchange(&mut second).await?;
+    let mut third = TcpStream::connect(address).await?;
+    third.write_all(PAYLOAD).await?;
+    connection_limits_waiting(&mut third).await?;
+    assert_eq!(reload_fields_client_count(&proxy), 2);
+    connection_limits_close(first).await?;
+    // One surviving tunnel equals the new limit. Capacity is not available
+    // until the count falls strictly below it, and that survivor stays usable.
+    connection_limits_waiting(&mut third).await?;
+    connection_limits_exchange(&mut second).await?;
+    assert_eq!(reload_fields_client_count(&proxy), 2);
+    connection_limits_close(second).await?;
+    connection_limits_read_echo(&mut third).await?;
+    assert_eq!(reload_fields_client_count(&proxy), 3);
+
+    config["settings"]["max_connections"] = 0.into();
+    std::fs::write(&home.config_path, toml::to_string(&config)?)?;
+    reload_with_wait(&home, &state_dir, pid, 5, "rejected").await?;
+    let status = reload_fields_status(&home)?;
+    assert_eq!(
+        status["daemon"]["snapshot"]["applied"]["config"]["settings"]["max_connections"],
+        1
+    );
+    let mut fourth = TcpStream::connect(address).await?;
+    fourth.write_all(PAYLOAD).await?;
+    connection_limits_waiting(&mut fourth).await?;
+    connection_limits_exchange(&mut third).await?;
+    assert_eq!(reload_fields_client_count(&proxy), 3);
+    connection_limits_close(third).await?;
+    connection_limits_read_echo(&mut fourth).await?;
+    assert_eq!(reload_fields_client_count(&proxy), 4);
+    connection_limits_close(fourth).await?;
+    connection_limits_finish(&home, &mut child, address, 8).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connection_idle_timeout_reclaims_slots_and_preserves_admitted_policy() -> Result<()> {
+    require_non_root();
+    let proxy = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    let address = ([127, 0, 0, 1], port).into();
+    let home = write_test_config(proxy.port, port, "limited")?;
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&home.config_path)?)?;
+    let settings = config["settings"].as_table_mut().context("settings")?;
+    settings.insert("max_connections".into(), 2.into());
+    settings.insert("connection_idle_timeout_secs".into(), 0.into());
+    std::fs::write(&home.config_path, toml::to_string(&config)?)?;
+    let mut child = reload_fields_spawn(&home)?;
+    let pid = child.0.id();
+    let state_dir = home.temp.path().join(".state/rust_proxy");
+    reload_fields_wait(&home, &mut child, |_| true).await?;
+    let mut first = TcpStream::connect(address).await?;
+    connection_limits_exchange(&mut first).await?;
+
+    config["settings"]["connection_idle_timeout_secs"] = 1.into();
+    std::fs::write(&home.config_path, toml::to_string(&config)?)?;
+    let reply = reload_with_wait(&home, &state_dir, pid, 5, "applied").await?;
+    assert_eq!(reply["pending_restart_fields"], serde_json::json!([]));
+    let mut second = TcpStream::connect(address).await?;
+    connection_limits_exchange(&mut second).await?;
+    let mut third = TcpStream::connect(address).await?;
+    third.write_all(PAYLOAD).await?;
+    connection_limits_waiting(&mut third).await?;
+    assert_eq!(reload_fields_client_count(&proxy), 2);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), second.read(&mut [0u8; 1])).await??,
+        0,
+        "the newly admitted idle tunnel must close"
+    );
+    connection_limits_read_echo(&mut third).await?;
+    assert_eq!(reload_fields_client_count(&proxy), 3);
+    connection_limits_exchange(&mut first).await?;
+
+    // Keep this admitted one-second tunnel active while the asynchronous
+    // reload is acknowledged. Afterward it must retain its original policy.
+    let (stop, mut stop_rx) = tokio::sync::oneshot::channel();
+    let heartbeat = tokio::spawn(async move {
+        let mut messages = 0;
+        loop {
+            connection_limits_exchange(&mut third).await?;
+            messages += 1;
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+            }
+        }
+        Ok::<_, anyhow::Error>((third, messages))
+    });
+    config["settings"]["connection_idle_timeout_secs"] = 0.into();
+    std::fs::write(&home.config_path, toml::to_string(&config)?)?;
+    reload_with_wait(&home, &state_dir, pid, 5, "applied").await?;
+    let _ = stop.send(());
+    let (mut third, heartbeats) = heartbeat.await??;
+    let mut fourth = TcpStream::connect(address).await?;
+    fourth.write_all(PAYLOAD).await?;
+    connection_limits_waiting(&mut fourth).await?;
+    assert_eq!(reload_fields_client_count(&proxy), 3);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), third.read(&mut [0u8; 1])).await??,
+        0,
+        "disabling idle expiry must not alter an already admitted tunnel"
+    );
+    connection_limits_read_echo(&mut fourth).await?;
+    assert_eq!(reload_fields_client_count(&proxy), 4);
+    // Both the pre-reload and post-disable connections have expiry disabled.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    connection_limits_exchange(&mut first).await?;
+    connection_limits_exchange(&mut fourth).await?;
+    connection_limits_close(first).await?;
+    connection_limits_close(fourth).await?;
+    connection_limits_finish(&home, &mut child, address, heartbeats + 7).await
+}

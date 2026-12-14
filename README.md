@@ -475,6 +475,8 @@ or prevent normal shutdown.
 | Failover, failback and degradation settings | Apply to new selection and health decisions; changing failback timing restarts its recovery delay |
 | DNS and ping intervals, ping timeout | Wake the affected loops and use the new cadence |
 | Connection retry limits and backoff | Apply to newly accepted connections |
+| `max_connections` | Adjust admission immediately; lowering the limit preserves existing tunnels |
+| `connection_idle_timeout_secs` | Capture the new idle policy for newly admitted connections |
 | Listen port, chain and ipset names | Require restart; keep the running resource names and port |
 | Metrics enable, bind, port and path | Require restart; keep the running endpoint settings |
 
@@ -868,7 +870,34 @@ include_google_ip_ranges = false
 connect_max_retries = 3
 connect_initial_backoff_ms = 100
 connect_max_backoff_ms = 5000
+# Maximum admitted connections, including upstream establishment
+max_connections = 256
+# Seconds without payload I/O before closing a tunnel; 0 disables idle expiry
+connection_idle_timeout_secs = 0
 ```
+
+### Connection capacity and idle expiry
+
+`settings.max_connections` controls the number of admitted connections, including
+connections establishing an upstream and tunnels already forwarding traffic.
+It defaults to 256 and accepts values from 1 through 65535. Clients beyond the
+limit wait in the listener backlog. Increasing the limit on reload immediately
+allows queued clients to proceed. Lowering it keeps existing tunnels alive and
+waits for the admitted count to fall below the new limit before starting another
+upstream connection.
+
+`settings.connection_idle_timeout_secs` optionally releases slots held by idle
+tunnels. The default, 0, disables expiry; a nonzero value may be at most 31536000
+seconds (one year). Successful payload reads or writes in either direction reset
+the idle deadline, so a one-way stream can remain active. A half-closed connection
+can still receive its response. A stalled write eventually reaches the deadline,
+and traffic counters retain only bytes successfully delivered.
+
+Both settings reload through the file watcher or `rust_proxy reload --wait`.
+Each admitted connection keeps the idle policy it received at admission; changing
+or disabling expiry affects subsequent connections. For example, use
+`max_connections = 512` and `connection_idle_timeout_secs = 120` to admit up to
+512 connections while expiring new tunnels after two minutes without payload I/O.
 
 ### Metrics endpoint
 

@@ -516,6 +516,12 @@ pub struct Settings {
     #[serde(default = "default_routing_enabled")]
     pub routing_enabled: bool,
     pub listen_port: u16,
+    /// Maximum admitted connections, including establishment and live tunnels.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+    /// Close a tunnel after this many seconds without payload I/O; 0 disables it.
+    #[serde(default)]
+    pub connection_idle_timeout_secs: u64,
     pub dns_refresh_secs: u64,
     pub ping_interval_secs: u64,
     pub ping_timeout_ms: u64,
@@ -589,6 +595,13 @@ pub struct Settings {
     pub load_balance_strategy: LoadBalanceStrategy,
 }
 
+pub(crate) const MAX_CONNECTIONS_LIMIT: usize = 65_535;
+pub(crate) const MAX_CONNECTION_IDLE_TIMEOUT_SECS: u64 = 365 * 24 * 60 * 60;
+
+fn default_max_connections() -> usize {
+    256
+}
+
 fn default_connect_max_retries() -> u32 {
     3
 }
@@ -658,6 +671,8 @@ impl Default for Settings {
         Self {
             routing_enabled: default_routing_enabled(),
             listen_port: 12345,
+            max_connections: default_max_connections(),
+            connection_idle_timeout_secs: 0,
             dns_refresh_secs: 300,
             ping_interval_secs: 60,
             ping_timeout_ms: 1500,
@@ -1857,6 +1872,27 @@ fn diff_settings(old: &Settings, new: &Settings, diff: &mut ConfigDiff) {
         });
     }
 
+    for (name, old_value, new_value) in [
+        (
+            "max_connections",
+            old.max_connections.to_string(),
+            new.max_connections.to_string(),
+        ),
+        (
+            "connection_idle_timeout_secs",
+            old.connection_idle_timeout_secs.to_string(),
+            new.connection_idle_timeout_secs.to_string(),
+        ),
+    ] {
+        if old_value != new_value {
+            diff.settings_changed.push(SettingChange {
+                name: name.to_string(),
+                old_value,
+                new_value,
+            });
+        }
+    }
+
     // DNS and ping settings
     if old.dns_refresh_secs != new.dns_refresh_secs {
         diff.settings_changed.push(SettingChange {
@@ -2548,6 +2584,8 @@ pub(crate) mod tests {
     fn test_settings_default() {
         let settings = Settings::default();
         assert_eq!(settings.listen_port, 12345);
+        assert_eq!(settings.max_connections, 256);
+        assert_eq!(settings.connection_idle_timeout_secs, 0);
         assert_eq!(settings.dns_refresh_secs, 300);
         assert_eq!(settings.ping_interval_secs, 60);
         assert_eq!(settings.ping_timeout_ms, 1500);
@@ -2572,6 +2610,51 @@ pub(crate) mod tests {
         assert_eq!(settings.degradation_policy, DegradationPolicy::FailClosed);
         assert_eq!(settings.degradation_delay_secs, 5);
         assert!(!settings.allow_direct_fallback);
+    }
+
+    #[test]
+    fn connection_limits_preserve_omitted_defaults_and_explicit_round_trips() -> Result<()> {
+        let configured = Settings {
+            max_connections: MAX_CONNECTIONS_LIMIT,
+            connection_idle_timeout_secs: MAX_CONNECTION_IDLE_TIMEOUT_SECS,
+            ..Settings::default()
+        };
+        let encoded = toml::to_string(&configured)?;
+        assert_eq!(toml::from_str::<Settings>(&encoded)?, configured);
+
+        let mut omitted: toml::Value = toml::from_str(&encoded)?;
+        let fields = omitted.as_table_mut().expect("serialized settings table");
+        fields.remove("max_connections");
+        fields.remove("connection_idle_timeout_secs");
+        let restored: Settings = toml::from_str(&toml::to_string(&omitted)?)?;
+        assert_eq!(restored.max_connections, 256);
+        assert_eq!(restored.connection_idle_timeout_secs, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn connection_limit_changes_are_reported_without_requiring_restart() {
+        let old = AppConfig::default();
+        let mut new = old.clone();
+        new.settings.max_connections = 512;
+        new.settings.connection_idle_timeout_secs = 120;
+        let diff = diff_configs(&old, &new);
+        assert!(!diff.requires_restart());
+        assert_eq!(
+            diff.settings_changed,
+            vec![
+                SettingChange {
+                    name: "max_connections".into(),
+                    old_value: "256".into(),
+                    new_value: "512".into(),
+                },
+                SettingChange {
+                    name: "connection_idle_timeout_secs".into(),
+                    old_value: "0".into(),
+                    new_value: "120".into(),
+                },
+            ]
+        );
     }
 
     #[test]

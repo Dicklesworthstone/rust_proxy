@@ -349,6 +349,31 @@ fn is_valid_bind_addr(addr: &str) -> bool {
 pub fn validate_settings(settings: &Settings) -> Vec<ValidationResult> {
     let mut results = Vec::new();
 
+    if !(1..=crate::config::MAX_CONNECTIONS_LIMIT).contains(&settings.max_connections) {
+        results.push(
+            ValidationResult::error(
+                "settings",
+                format!(
+                    "max_connections must be between 1 and {}",
+                    crate::config::MAX_CONNECTIONS_LIMIT
+                ),
+            )
+            .with_id("max_connections"),
+        );
+    }
+    if settings.connection_idle_timeout_secs > crate::config::MAX_CONNECTION_IDLE_TIMEOUT_SECS {
+        results.push(
+            ValidationResult::error(
+                "settings",
+                format!(
+                    "connection_idle_timeout_secs must be between 0 and {} (0 disables idle expiry)",
+                    crate::config::MAX_CONNECTION_IDLE_TIMEOUT_SECS
+                ),
+            )
+            .with_id("connection_idle_timeout_secs"),
+        );
+    }
+
     for (name, value) in [
         ("listen_port", u64::from(settings.listen_port)),
         ("ping_timeout_ms", settings.ping_timeout_ms),
@@ -1061,6 +1086,45 @@ mod tests {
         assert!(results
             .iter()
             .any(|r| r.message.contains("connect_max_backoff_ms")));
+    }
+
+    #[test]
+    fn connection_limits_validate_disabled_idle_and_exact_boundaries() {
+        for max_connections in [1, 256, crate::config::MAX_CONNECTIONS_LIMIT] {
+            for idle_timeout in [0, 1, crate::config::MAX_CONNECTION_IDLE_TIMEOUT_SECS] {
+                let settings = Settings {
+                    max_connections,
+                    connection_idle_timeout_secs: idle_timeout,
+                    ..Settings::default()
+                };
+                assert!(!validate_settings(&settings)
+                    .iter()
+                    .any(|result| result.severity == ValidationSeverity::Error));
+            }
+        }
+        for max_connections in [0, crate::config::MAX_CONNECTIONS_LIMIT + 1, usize::MAX] {
+            let settings = Settings {
+                max_connections,
+                ..Settings::default()
+            };
+            assert!(validate_settings(&settings).iter().any(|result| {
+                result.severity == ValidationSeverity::Error
+                    && result.id.as_deref() == Some("max_connections")
+            }));
+        }
+        for idle_timeout in [
+            crate::config::MAX_CONNECTION_IDLE_TIMEOUT_SECS + 1,
+            u64::MAX,
+        ] {
+            let settings = Settings {
+                connection_idle_timeout_secs: idle_timeout,
+                ..Settings::default()
+            };
+            assert!(validate_settings(&settings).iter().any(|result| {
+                result.severity == ValidationSeverity::Error
+                    && result.id.as_deref() == Some("connection_idle_timeout_secs")
+            }));
+        }
     }
 
     #[test]

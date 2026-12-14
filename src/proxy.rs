@@ -24,7 +24,6 @@ use crate::state::{RuntimeState, StateStore, TrafficRecorder};
 /// Total CONNECT establishment budget, shared across degraded/failover candidates.
 const TRY_ALL_TIMEOUT_PER_PROXY_SECS: u64 = 10;
 const CONNECT_HEADER_LIMIT: usize = 16 * 1024;
-const MAX_CONNECTIONS: usize = 256;
 const MAX_PARALLEL_ADDRESSES: usize = 4;
 const MAX_ADDRESS_DELAY: Duration = Duration::from_millis(250);
 
@@ -481,7 +480,10 @@ struct AccountedStream<S> {
     traffic: crate::state::TrafficRecorder,
     bytes: prometheus::Counter,
     to_upstream: bool,
+    activity: Option<TunnelActivity>,
 }
+
+type TunnelActivity = Arc<parking_lot::Mutex<tokio::time::Instant>>;
 
 impl<S> AccountedStream<S> {
     fn new(
@@ -489,6 +491,7 @@ impl<S> AccountedStream<S> {
         traffic: crate::state::TrafficRecorder,
         proxy_id: &str,
         to_upstream: bool,
+        activity: Option<TunnelActivity>,
     ) -> Self {
         let bytes = if to_upstream {
             metrics::BYTES_SENT.with_label_values(&[proxy_id])
@@ -500,6 +503,13 @@ impl<S> AccountedStream<S> {
             traffic,
             bytes,
             to_upstream,
+            activity,
+        }
+    }
+
+    fn record_activity(&self) {
+        if let Some(activity) = &self.activity {
+            *activity.lock() = tokio::time::Instant::now();
         }
     }
 
@@ -507,6 +517,7 @@ impl<S> AccountedStream<S> {
         if written == 0 {
             return;
         }
+        self.record_activity();
         if self.to_upstream {
             self.traffic.record(written as u64, 0);
         } else {
@@ -522,7 +533,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for AccountedStream<S> {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.stream).poll_read(cx, buf);
+        if matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            this.record_activity();
+        }
+        result
     }
 }
 
@@ -570,6 +587,25 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for AccountedStream<S> {
     }
 }
 
+async fn wait_for_tunnel_idle(activity: &TunnelActivity, idle_timeout: Duration) {
+    loop {
+        let deadline = {
+            let last_progress = activity.lock();
+            *last_progress + idle_timeout
+        };
+        tokio::time::sleep_until(deadline).await;
+        let idle = {
+            let last_progress = activity.lock();
+            tokio::time::Instant::now().saturating_duration_since(*last_progress) >= idle_timeout
+        };
+        if idle {
+            return;
+        }
+        // Progress moves the deadline forward. Rearm at its actual timestamp
+        // without cancelling or reconstructing the bidirectional copy future.
+    }
+}
+
 /// All forwarding paths, including direct fallback and early CONNECT bytes,
 /// share the same accounting and half-close behavior.
 async fn relay_tunnel<C, U>(
@@ -578,22 +614,39 @@ async fn relay_tunnel<C, U>(
     trailer: &[u8],
     proxy_id: &str,
     traffic: TrafficRecorder,
+    idle_timeout: Duration,
 ) -> Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
     let _guard = ConnectionGuard::new(proxy_id.to_string());
-    let mut client = AccountedStream::new(client, traffic.clone(), proxy_id, false);
-    let mut upstream = AccountedStream::new(upstream, traffic, proxy_id, true);
-    let outcome = async {
+    let activity = (!idle_timeout.is_zero())
+        .then(|| Arc::new(parking_lot::Mutex::new(tokio::time::Instant::now())));
+    let mut client =
+        AccountedStream::new(client, traffic.clone(), proxy_id, false, activity.clone());
+    let mut upstream = AccountedStream::new(upstream, traffic, proxy_id, true, activity.clone());
+    let transfer = async {
         forward_trailer_to_client(&mut client, trailer).await?;
         tokio::io::copy_bidirectional(&mut client, &mut upstream)
             .await
             .context("Tunnel relay failed")?;
         Ok(())
-    }
-    .await;
+    };
+    let outcome = if let Some(activity) = &activity {
+        tokio::select! {
+            biased;
+            outcome = transfer => outcome,
+            _ = wait_for_tunnel_idle(activity, idle_timeout) => {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("Tunnel idle timeout elapsed after {} seconds without payload I/O", idle_timeout.as_secs()),
+                ).into())
+            }
+        }
+    } else {
+        transfer.await
+    };
 
     match &outcome {
         Ok(()) => metrics::record_request_success(proxy_id),
@@ -976,7 +1029,10 @@ async fn accept_connections(
     connections: &mut JoinSet<()>,
 ) -> Result<()> {
     let mut backoff = AcceptBackoff::new();
+    let mut config_rx = config_rx.clone();
+    let mut config_open = true;
     loop {
+        let max_connections = config_rx.borrow_and_update().settings.max_connections;
         let accepted = tokio::select! {
             biased;
             result = connections.join_next(), if !connections.is_empty() => {
@@ -985,7 +1041,11 @@ async fn accept_connections(
                 }
                 continue;
             }
-            accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => accepted,
+            changed = config_rx.changed(), if config_open => {
+                config_open = changed.is_ok();
+                continue;
+            }
+            accepted = listener.accept(), if connections.len() < max_connections => accepted,
         };
 
         let (client, client_addr) = match accepted {
@@ -1012,11 +1072,31 @@ async fn accept_connections(
         };
         // Admission captures config, runtime preference/safety and endpoint
         // observations together. No generation guard survives network I/O.
-        let generation = runtime.configuration_gate().read_owned().await;
-        let config_clone = config_rx.borrow().clone();
-        let state_clone = state.routing_snapshot().await;
-        let runtime_clone = runtime.routing_snapshot().await;
-        drop(generation);
+        let (config_clone, state_clone, runtime_clone) = loop {
+            let generation = runtime.configuration_gate().read_owned().await;
+            let config_clone = config_rx.borrow_and_update().clone();
+            if connections.len() < config_clone.settings.max_connections {
+                let state_clone = state.routing_snapshot().await;
+                let runtime_clone = runtime.routing_snapshot().await;
+                break (config_clone, state_clone, runtime_clone);
+            }
+            // A publisher may have lowered capacity while this accepted
+            // socket waited for the generation gate. Hold at most this one
+            // pending client, without starting its upstream or evicting any
+            // existing tunnel. Release the gate before waiting for capacity.
+            drop(generation);
+            tokio::select! {
+                biased;
+                result = connections.join_next(), if !connections.is_empty() => {
+                    if let Some(Err(err)) = result {
+                        tracing::warn!(error = %err, "Connection task failed");
+                    }
+                }
+                changed = config_rx.changed(), if config_open => {
+                    config_open = changed.is_ok();
+                }
+            }
+        };
         let original = match get_original_dst(&client) {
             Ok(address) => address,
             Err(err) => {
@@ -1165,10 +1245,19 @@ async fn handle_connection_with_load_balancing(
     // Establishment committed to this upstream. Delivery failures are terminal;
     // all successful writes, including partial early-byte delivery, stay counted.
     let traffic = state.traffic_recorder(&proxy_id);
+    let idle_timeout = Duration::from_secs(config.settings.connection_idle_timeout_secs);
     // Long-lived tunnels need only the chosen endpoint's counters. Release
     // the admission generation (including config and credentials) before I/O.
     drop((state, config, runtime, load_balancer));
-    relay_tunnel(client, upstream_socket, &trailer, &proxy_id, traffic).await
+    relay_tunnel(
+        client,
+        upstream_socket,
+        &trailer,
+        &proxy_id,
+        traffic,
+        idle_timeout,
+    )
+    .await
 }
 
 /// Before a timeout, give the preferred candidate half the remaining deadline
@@ -2176,7 +2265,15 @@ async fn handle_connection(
     let (upstream_socket, trailer) =
         try_proxy_connect(&upstream, &target_host, target_port, &retry_config).await?;
     let traffic = state.traffic_recorder(&upstream.id);
-    relay_tunnel(client, upstream_socket, &trailer, &upstream.id, traffic).await
+    relay_tunnel(
+        client,
+        upstream_socket,
+        &trailer,
+        &upstream.id,
+        traffic,
+        Duration::ZERO,
+    )
+    .await
 }
 
 /// Context wrappers must not hide transport timeouts in generic failures.
@@ -2365,6 +2462,7 @@ mod tests {
     async fn accounting_tunnel(
         proxy_id: &str,
         trailer: Vec<u8>,
+        idle_timeout: Duration,
     ) -> (
         TcpStream,
         TcpStream,
@@ -2377,7 +2475,15 @@ mod tests {
         let traffic = state.traffic_recorder(proxy_id);
         let proxy_id = proxy_id.to_string();
         let task = tokio::spawn(async move {
-            relay_tunnel(client_socket, upstream_socket, &trailer, &proxy_id, traffic).await
+            relay_tunnel(
+                client_socket,
+                upstream_socket,
+                &trailer,
+                &proxy_id,
+                traffic,
+                idle_timeout,
+            )
+            .await
         });
         (client, target, state, task)
     }
@@ -2388,7 +2494,7 @@ mod tests {
             let id = "traffic-live-half-close";
             let early = b"\0EARLY\xff";
             let (mut client, mut target, state, relay) =
-                accounting_tunnel(id, early.to_vec()).await;
+                accounting_tunnel(id, early.to_vec(), Duration::ZERO).await;
             let mut received = vec![0; early.len()];
             client.read_exact(&mut received).await?;
             assert_eq!(received, early);
@@ -2442,7 +2548,8 @@ mod tests {
     async fn streaming_traffic_survives_tunnel_cancellation() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(3), async {
             let id = "traffic-cancelled-tunnel";
-            let (mut client, mut target, state, relay) = accounting_tunnel(id, Vec::new()).await;
+            let (mut client, mut target, state, relay) =
+                accounting_tunnel(id, Vec::new(), Duration::ZERO).await;
             client.write_all(b"before-cancel").await?;
             let mut sent = [0; 13];
             target.read_exact(&mut sent).await?;
@@ -2471,7 +2578,8 @@ mod tests {
     async fn streaming_traffic_survives_upstream_reset() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(3), async {
             let id = "traffic-reset-tunnel";
-            let (mut client, mut target, state, relay) = accounting_tunnel(id, Vec::new()).await;
+            let (mut client, mut target, state, relay) =
+                accounting_tunnel(id, Vec::new(), Duration::ZERO).await;
             client.write_all(b"before-reset").await?;
             let mut sent = [0; 12];
             target.read_exact(&mut sent).await?;
@@ -2513,7 +2621,8 @@ mod tests {
             let id = "traffic-partial-write";
             let state = StateStore::new_for_testing();
             let (socket, mut peer) = tokio::io::duplex(4);
-            let mut writer = AccountedStream::new(socket, state.traffic_recorder(id), id, true);
+            let mut writer =
+                AccountedStream::new(socket, state.traffic_recorder(id), id, true, None);
             let writing = tokio::spawn(async move { writer.write_all(b"12345678").await });
             loop {
                 let stats = state.get_all_stats().await;
@@ -2535,6 +2644,166 @@ mod tests {
             assert_eq!((stats[id].bytes_sent, stats[id].bytes_received), (4, 0));
             assert_eq!(metrics::BYTES_SENT.with_label_values(&[id]).get(), 4.0);
             Ok::<(), anyhow::Error>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn connection_idle_timeout_preserves_one_direction_streams_and_half_closes() -> Result<()>
+    {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            for from_upstream in [false, true] {
+                let id = if from_upstream {
+                    "idle-progress-from-upstream"
+                } else {
+                    "idle-progress-from-client"
+                };
+                let early = b"early";
+                let (mut client, mut target, state, relay) =
+                    accounting_tunnel(id, early.to_vec(), Duration::from_millis(600)).await;
+                let mut received = [0; 5];
+                client.read_exact(&mut received).await?;
+                assert_eq!(&received, early);
+                if from_upstream {
+                    client.shutdown().await?;
+                    assert_eq!(target.read(&mut [0u8; 1]).await?, 0);
+                }
+                // Each individual direction can keep the shared tunnel alive
+                // past its original deadline, including after the other EOF.
+                for sequence in 0..6 {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let payload = [0, sequence, 255];
+                    let mut echoed = [0; 3];
+                    if from_upstream {
+                        target.write_all(&payload).await?;
+                        client.read_exact(&mut echoed).await?;
+                    } else {
+                        client.write_all(&payload).await?;
+                        target.read_exact(&mut echoed).await?;
+                    }
+                    assert_eq!(echoed, payload);
+                }
+                assert!(
+                    !relay.is_finished(),
+                    "payload progress cannot expire a tunnel"
+                );
+                if !from_upstream {
+                    client.shutdown().await?;
+                    assert_eq!(target.read(&mut [0u8; 1]).await?, 0);
+                }
+                target.write_all(b"tail").await?;
+                let mut tail = [0; 4];
+                client.read_exact(&mut tail).await?;
+                assert_eq!(&tail, b"tail");
+                target.shutdown().await?;
+                relay.await??;
+                let stats = state.get_all_stats().await;
+                let expected = if from_upstream { (0, 27) } else { (18, 9) };
+                assert_eq!((stats[id].bytes_sent, stats[id].bytes_received), expected);
+                assert_eq!(
+                    metrics::REQUESTS_TOTAL
+                        .with_label_values(&[id, "timeout"])
+                        .get(),
+                    0.0
+                );
+                assert_eq!(
+                    metrics::ACTIVE_CONNECTIONS.with_label_values(&[id]).get(),
+                    0.0
+                );
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn connection_idle_timeout_keeps_only_delivered_bytes_when_a_write_stalls() -> Result<()>
+    {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let id = "idle-partial-upstream-write";
+            let (mut client, client_socket) = tokio::io::duplex(16);
+            let (mut target, upstream_socket) = tokio::io::duplex(4);
+            let state = StateStore::new_for_testing();
+            let traffic = state.traffic_recorder(id);
+            let relay = tokio::spawn(async move {
+                relay_tunnel(
+                    client_socket,
+                    upstream_socket,
+                    &[],
+                    id,
+                    traffic,
+                    Duration::from_millis(200),
+                )
+                .await
+            });
+            client.write_all(b"12345678").await?;
+            let error = relay
+                .await?
+                .expect_err("a stalled write must reach the idle deadline");
+            assert!(is_timeout(&error));
+            let mut delivered = Vec::new();
+            target.read_to_end(&mut delivered).await?;
+            assert_eq!(delivered, b"1234");
+            assert_eq!(client.read(&mut [0u8; 1]).await?, 0);
+            let stats = state.get_all_stats().await;
+            assert_eq!((stats[id].bytes_sent, stats[id].bytes_received), (4, 0));
+            assert_eq!(metrics::BYTES_SENT.with_label_values(&[id]).get(), 4.0);
+            assert_eq!(
+                metrics::REQUESTS_TOTAL
+                    .with_label_values(&[id, "timeout"])
+                    .get(),
+                1.0
+            );
+            assert_eq!(
+                metrics::ACTIVE_CONNECTIONS.with_label_values(&[id]).get(),
+                0.0
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn connection_idle_timeout_tracks_slow_writes_after_the_last_payload_read() -> Result<()>
+    {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let id = "idle-progress-buffered-write";
+            let payload = b"abcdefghijklmnopqrstuvwx";
+            let (mut client, client_socket) = tokio::io::duplex(64);
+            let (mut target, upstream_socket) = tokio::io::duplex(4);
+            let state = StateStore::new_for_testing();
+            let traffic = state.traffic_recorder(id);
+            let relay = tokio::spawn(async move {
+                relay_tunnel(
+                    client_socket,
+                    upstream_socket,
+                    &[],
+                    id,
+                    traffic,
+                    Duration::from_millis(300),
+                )
+                .await
+            });
+            // The entire request fits in one read. Only the backpressured
+            // writes can advance the deadline during the following drain.
+            client.write_all(payload).await?;
+            client.shutdown().await?;
+            for expected in payload.chunks_exact(4) {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let mut delivered = [0; 4];
+                target.read_exact(&mut delivered).await?;
+                assert_eq!(&delivered, expected);
+            }
+            assert_eq!(target.read(&mut [0u8; 1]).await?, 0);
+            target.write_all(b"done").await?;
+            let mut reply = [0; 4];
+            client.read_exact(&mut reply).await?;
+            assert_eq!(&reply, b"done");
+            target.shutdown().await?;
+            relay.await??;
+            let stats = state.get_all_stats().await;
+            assert_eq!((stats[id].bytes_sent, stats[id].bytes_received), (24, 4));
+            Ok::<_, anyhow::Error>(())
         })
         .await?
     }
@@ -3792,6 +4061,7 @@ mod tests {
                         &trailer,
                         "https-upstream-relay",
                         traffic,
+                        Duration::ZERO,
                     )
                     .await
                 });
