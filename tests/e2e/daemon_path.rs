@@ -130,7 +130,7 @@ fn read_stderr(path: &Path) -> String {
 }
 
 // A regular file can still stall inside a filesystem read after validation.
-// This preload fixture affects only the spawned daemon: the test arms one
+// This preload fixture affects only the selected subprocess: the test arms one
 // exact inode and waits for its actual read entry. Only recovery tests supply
 // a release marker. All other stalls last until the process exits.
 const STALLED_REGULAR_READ_SHIM: &str = r#"
@@ -1127,6 +1127,97 @@ async fn startup_persistence_waits_are_interruptible_and_bounded() -> Result<()>
         }
         result.with_context(|| format!("{filename}, {signal:?}: {}", read_stderr(&stderr_path)))?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reload_commands_bound_native_identity_reads_before_sending_any_signal() -> Result<()> {
+    require_non_root();
+    let proxy = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    let home = write_test_config(proxy.port, port)?;
+    let config_path = home._temp.path().join(".config/rust_proxy/config.toml");
+    let live_path = home._temp.path().join(".state/rust_proxy/runtime.json");
+    let stderr_path = home._temp.path().join("reload-command-stall.stderr.log");
+    let mut daemon = spawn_daemon(&home, true, &stderr_path)?;
+    let result: Result<()> = async {
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        wait_for_listener(address, &home, &mut daemon).await?;
+        let before: serde_json::Value = serde_json::from_slice(&std::fs::read(&live_path)?)?;
+        for wait in [true, false] {
+            // Copy a genuine, current heartbeat so identity checks would pass
+            // if the native read returned. Only the command's read is stalled;
+            // the daemon remains observable and continues forwarding traffic.
+            let observed_dir = home._temp.path().join(format!("reload-observation-{wait}"));
+            std::fs::create_dir(&observed_dir)?;
+            let observed_path = observed_dir.join("runtime.json");
+            std::fs::copy(&live_path, &observed_path)?;
+            let stalled = StalledRegularRead::new(&observed_path);
+            stalled.arm()?;
+            let mut command = Command::new(proxy_binary());
+            command
+                .arg("--config")
+                .arg(&config_path)
+                .arg("--state-dir")
+                .arg(&observed_dir)
+                .arg("reload")
+                .env_remove("RUST_PROXY_OUTPUT_FORMAT")
+                .env_remove("TOON_DEFAULT_FORMAT")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if wait {
+                command.args(["--wait", "--timeout-secs", "1"]);
+            }
+            stalled.configure(&mut command)?;
+            let started = tokio::time::Instant::now();
+            let mut request = command.spawn()?;
+            let completed = async {
+                stalled
+                    .wait_until_entered(&mut request, Duration::from_secs(3))
+                    .await?;
+                tokio::time::timeout(Duration::from_secs(4), async {
+                    loop {
+                        if let Some(status) = request.try_wait()? {
+                            return Ok::<_, anyhow::Error>(status);
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .context("reload command waited indefinitely for native identity I/O")?
+            }
+            .await;
+            if !matches!(request.try_wait(), Ok(Some(_))) {
+                let _ = request.kill();
+            }
+            let output = request.wait_with_output()?;
+            completed?;
+            assert!(!output.status.success(), "{output:?}");
+            let reply: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(reply["signal_sent"], false, "{reply}");
+            assert_eq!(reply["result"], "timeout", "{reply}");
+            assert!(reply["pid"].is_null(), "{reply}");
+            assert!(started.elapsed() >= Duration::from_secs(if wait { 1 } else { 2 }));
+            assert!(started.elapsed() < Duration::from_secs(4));
+
+            let mut client = TcpStream::connect(address).await?;
+            client.write_all(PAYLOAD).await?;
+            let mut echoed = vec![0; PAYLOAD.len()];
+            tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut echoed)).await??;
+            assert_eq!(echoed, PAYLOAD);
+            let after: serde_json::Value = serde_json::from_slice(&std::fs::read(&live_path)?)?;
+            assert_eq!(after["identity"], before["identity"]);
+            assert_eq!(
+                after["applied"]["last_signal_reload"], before["applied"]["last_signal_reload"],
+                "a timed-out preparation sent SIGHUP: {after}"
+            );
+        }
+        Ok(())
+    }
+    .await;
+    let shutdown = graceful_shutdown(&mut daemon);
+    result.with_context(|| read_stderr(&stderr_path))?;
+    shutdown?;
     Ok(())
 }
 

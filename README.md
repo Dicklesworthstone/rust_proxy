@@ -420,11 +420,16 @@ reload. The response includes `result`, the configuration and routing
 generations, and `pending_restart_fields`. A rejected reload leaves the
 previous generation serving traffic and returns a nonzero exit status.
 
-The wait starts after signaling and defaults to 30 seconds. Set
-`--timeout-secs` to a value from 1 to 3600 with `--wait`. A timeout leaves
-the daemon free to complete its work. A daemon that stops before publishing
-an acknowledgment, including after an explicit disable, cannot confirm
-success. Both cases return nonzero with `signal_sent` still true.
+The total command budget defaults to 30 seconds with `--wait`. Set
+`--timeout-secs` to a value from 1 to 3600; identifying the daemon, signaling,
+and awaiting its acknowledgment share this budget. Native identity reads have
+an additional two-second limit, including for plain `reload`, so unavailable
+storage cannot hang a recovery command. If preparation times out, the command
+returns nonzero with `result: "timeout"` and `signal_sent: false`; a late read
+cannot send a signal. A timeout after signaling leaves the daemon free to
+complete its work and reports `signal_sent: true`. A daemon that stops before
+publishing an acknowledgment, including after an explicit disable, cannot
+confirm success and also returns nonzero.
 
 The daemon records the SIGHUP receipt time on the boot clock. Earlier
 signals, file watcher events and periodic DNS refreshes cannot satisfy a

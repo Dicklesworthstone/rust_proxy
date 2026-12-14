@@ -123,7 +123,7 @@ enum Commands {
         /// Wait for the identified daemon to apply or reject the signaled reload
         #[arg(long)]
         wait: bool,
-        /// Seconds to wait after signaling (default 30)
+        /// Total seconds for identifying, signaling, and confirming the reload (default 30)
         #[arg(long, requires = "wait", value_parser = clap::value_parser!(u64).range(1..=3600))]
         timeout_secs: Option<u64>,
     },
@@ -2072,19 +2072,23 @@ fn cleanup_action(
 }
 
 async fn reload_cmd(output: &OutputDispatcher, wait: Option<Duration>) -> Result<()> {
+    let started = tokio::time::Instant::now();
+    let deadline = started + wait.unwrap_or(Duration::from_secs(2));
+    let preparation_deadline = deadline.min(started + Duration::from_secs(2));
     let path = config::config_path()?;
-    let request = match state::request_runtime_reload(&path) {
+    let request = match state::request_runtime_reload(&path, preparation_deadline).await {
         Ok(request) => request,
         Err(error) => {
             output.print_json(&serde_json::json!({
                 "signal_sent": false,
+                "result": if reload_timed_out(&error) { "timeout" } else { "unconfirmed" },
                 "reason": error.to_string(),
             }));
             return Err(error);
         }
     };
     let pid = request.identity.pid;
-    let Some(wait) = wait else {
+    let Some(_) = wait else {
         output.print_json(&serde_json::json!({
             "signal_sent": true,
             "pid": pid,
@@ -2092,7 +2096,7 @@ async fn reload_cmd(output: &OutputDispatcher, wait: Option<Duration>) -> Result
         }));
         return Ok(());
     };
-    let response = tokio::time::timeout(wait, request.wait(&path))
+    let response = tokio::time::timeout_at(deadline, request.wait(&path))
         .await
         .context("Timed out waiting for reload acknowledgement")
         .and_then(|response| response);
@@ -2111,7 +2115,7 @@ async fn reload_cmd(output: &OutputDispatcher, wait: Option<Duration>) -> Result
             Ok(())
         }
         Err(error) => {
-            let result = if error.is::<tokio::time::error::Elapsed>() {
+            let result = if reload_timed_out(&error) {
                 "timeout"
             } else {
                 "unconfirmed"
@@ -2125,6 +2129,13 @@ async fn reload_cmd(output: &OutputDispatcher, wait: Option<Duration>) -> Result
             Err(error)
         }
     }
+}
+
+fn reload_timed_out(error: &anyhow::Error) -> bool {
+    error.is::<tokio::time::error::Elapsed>()
+        || error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
 }
 
 fn cleanup_stale_cmd(recorded_only: bool, output: &OutputDispatcher) -> Result<()> {

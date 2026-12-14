@@ -756,7 +756,42 @@ impl ReloadRequest {
 /// Signal only the process identified by a fresh, config-bound runtime
 /// snapshot. A numeric pidfile alone cannot distinguish a recycled PID from
 /// the daemon that originally wrote it.
-pub fn request_runtime_reload(config_path: &Path) -> Result<ReloadRequest> {
+pub async fn request_runtime_reload(
+    config_path: &Path,
+    deadline: tokio::time::Instant,
+) -> Result<ReloadRequest> {
+    // Preparation only reads native state and opens a stable process handle.
+    // A deadline can abandon this worker without sending a signal later when
+    // a stalled filesystem recovers. Only the awaiting caller may signal.
+    let path = config_path.to_path_buf();
+    let prepared = tokio::task::spawn_blocking(move || prepare_runtime_reload(&path));
+    let (snapshot, process) = tokio::time::timeout_at(deadline, prepared)
+        .await
+        .context("Timed out identifying the daemon; no reload signal was sent")?
+        .context("Reload identity worker failed")??;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "Timed out identifying the daemon; no reload signal was sent",
+        )
+        .into());
+    }
+    let sent_after_boot_nanos = boot_time_nanos()?;
+    anyhow::ensure!(
+        sent_after_boot_nanos
+            .checked_sub(snapshot.captured_boot_nanos)
+            .is_some_and(|age| age <= 5_000_000_000),
+        "Daemon snapshot became stale while identifying the process; no reload signal was sent"
+    );
+    process.signal(libc::SIGHUP)?;
+    Ok(ReloadRequest {
+        identity: snapshot.identity,
+        sent_after_boot_nanos,
+        config_path: snapshot.config_path,
+    })
+}
+
+fn prepare_runtime_reload(config_path: &Path) -> Result<(LiveRuntimeSnapshot, IdentifiedProcess)> {
     let observation = observe_runtime(config_path);
     anyhow::ensure!(
         observation.ready(),
@@ -767,61 +802,82 @@ pub fn request_runtime_reload(config_path: &Path) -> Result<ReloadRequest> {
     let snapshot = observation
         .snapshot
         .context("Ready daemon observation has no runtime snapshot")?;
-    let sent_after_boot_nanos = boot_time_nanos()?;
-    signal_identified_process(&snapshot.identity, libc::SIGHUP)?;
-    Ok(ReloadRequest {
-        identity: snapshot.identity,
-        sent_after_boot_nanos,
-        config_path: snapshot.config_path,
-    })
+    let process = IdentifiedProcess::open(&snapshot.identity)?;
+    Ok((snapshot, process))
 }
 
+#[cfg(test)]
 fn signal_identified_process(identity: &ProcessIdentity, signal: libc::c_int) -> Result<()> {
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (identity, signal);
-        anyhow::bail!("safe reload requires Linux pidfd support");
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    IdentifiedProcess::open(identity)?.signal(signal)
+}
 
-        let pid = libc::pid_t::try_from(identity.pid).context("Invalid daemon process ID")?;
-        anyhow::ensure!(pid > 0, "Invalid daemon process ID");
-        // SAFETY: pid and flags are scalar syscall arguments. On success the
-        // returned descriptor is owned here and is closed by OwnedFd.
-        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
-        if raw < 0 {
-            return Err(std::io::Error::last_os_error()).context(
-            "Cannot acquire stable daemon process handle; safe reload requires Linux pidfd support",
-        );
+struct IdentifiedProcess {
+    #[cfg(target_os = "linux")]
+    handle: std::os::fd::OwnedFd,
+}
+
+impl IdentifiedProcess {
+    fn open(identity: &ProcessIdentity) -> Result<Self> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = identity;
+            anyhow::bail!("safe reload requires Linux pidfd support");
         }
-        // SAFETY: pidfd_open returned a new, valid descriptor, transferred once.
-        let process = unsafe { OwnedFd::from_raw_fd(raw as libc::c_int) };
-        // Recheck after opening the handle: the numeric PID may have been reused
-        // between observing the runtime snapshot and pidfd_open. Once verified,
-        // the handle cannot be retargeted if the daemon exits before signaling.
-        anyhow::ensure!(
-            identity.matches_live_process()?,
-            "Daemon process identity changed; refusing to signal PID {}",
-            identity.pid
-        );
-        // SAFETY: process is a live owned pidfd; null siginfo requests ordinary
-        // signal semantics, and zero flags select exactly that process.
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                process.as_raw_fd(),
-                signal,
-                std::ptr::null::<libc::siginfo_t>(),
-                0_u32,
-            )
-        };
-        if result != 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("Failed signaling identified daemon process");
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::{FromRawFd, OwnedFd};
+
+            let pid = libc::pid_t::try_from(identity.pid).context("Invalid daemon process ID")?;
+            anyhow::ensure!(pid > 0, "Invalid daemon process ID");
+            // SAFETY: pid and flags are scalar syscall arguments. On success the
+            // returned descriptor is owned here and is closed by OwnedFd.
+            let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
+            if raw < 0 {
+                return Err(std::io::Error::last_os_error()).context(
+                    "Cannot acquire stable daemon process handle; safe reload requires Linux pidfd support",
+                );
+            }
+            // SAFETY: pidfd_open returned a new, valid descriptor, transferred once.
+            let handle = unsafe { OwnedFd::from_raw_fd(raw as libc::c_int) };
+            // Recheck after opening the handle: the numeric PID may have been reused
+            // between observing the runtime snapshot and pidfd_open. Once verified,
+            // the handle cannot be retargeted if the daemon exits before signaling.
+            anyhow::ensure!(
+                identity.matches_live_process()?,
+                "Daemon process identity changed; refusing to signal PID {}",
+                identity.pid
+            );
+            Ok(Self { handle })
         }
-        Ok(())
+    }
+
+    /// The signal path performs no filesystem reads or numeric-PID lookup.
+    fn signal(&self, signal: libc::c_int) -> Result<()> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = signal;
+            anyhow::bail!("safe reload requires Linux pidfd support");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: process is a live owned pidfd; null siginfo requests ordinary
+            // signal semantics, and zero flags select exactly that process.
+            let result = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    self.handle.as_raw_fd(),
+                    signal,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0_u32,
+                )
+            };
+            if result != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("Failed signaling identified daemon process");
+            }
+            Ok(())
+        }
     }
 }
 
