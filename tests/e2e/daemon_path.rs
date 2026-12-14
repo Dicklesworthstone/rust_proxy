@@ -1247,7 +1247,7 @@ async fn maintenance_drain_zero_and_short_budgets_bound_unfinished_tunnels() -> 
         let home = write_test_config(mock.port, port)?;
         let path = home._temp.path().join(".config/rust_proxy/config.toml");
         let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
-        config["settings"]["shutdown_drain_timeout_secs"] = drain_secs.into();
+        config["settings"]["shutdown_drain_timeout_secs"] = i64::from(drain_secs).into();
         config["settings"]["connection_idle_timeout_secs"] = 0.into();
         std::fs::write(&path, toml::to_string_pretty(&config)?)?;
         let logs = TempDir::new()?;
