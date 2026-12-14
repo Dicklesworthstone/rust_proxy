@@ -4795,8 +4795,8 @@ mod tests {
 
         let healthy = store.get_healthy_proxies().await;
         assert_eq!(healthy.len(), 2);
-        assert!(healthy.contains(&"proxy-a".to_string()));
-        assert!(healthy.contains(&"proxy-b".to_string()));
+        assert!(healthy.iter().any(|id| id == "proxy-a"));
+        assert!(healthy.iter().any(|id| id == "proxy-b"));
     }
 
     #[test]
