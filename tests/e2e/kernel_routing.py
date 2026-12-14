@@ -1389,8 +1389,9 @@ def qualify_direct_recovery(binary, daemon, env, log, chain, expected):
 
 
 def qualify_interrupted_service_startup(binary, env, config, baseline):
-    for stop in (signal.SIGTERM, signal.SIGINT):
-        work = WORK / f"interrupt-startup-{stop.name}"
+    for stop, phase in ((stop, phase) for stop in (signal.SIGTERM, signal.SIGINT)
+                        for phase in ("history", "publication")):
+        work = WORK / f"interrupt-startup-{stop.name}-{phase}"
         state = work / "state"
         blocked = work / "publication"
         state.mkdir(parents=True)
@@ -1410,45 +1411,73 @@ def qualify_interrupted_service_startup(binary, env, config, baseline):
                 process = subprocess.Popen([binary, "daemon"], env=local_env, text=True,
                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 try:
-                    # State uses a different directory. Only the first service
-                    # snapshot opens this held directory after applying NAT.
-                    def publishing():
+                    # The optional restart-history reader and the first service
+                    # publication both open this directory. Its descriptor alone
+                    # proves neither a published generation nor a live REDIRECT.
+                    def directory_open():
                         descriptors = Path(f"/proc/{process.pid}/fd").iterdir()
                         return any(os.path.realpath(fd) == str(blocked) for fd in descriptors)
 
-                    wait_for(process, "blocked post-routing service publication", publishing)
-                    require(f"-A OUTPUT -j {FIRST[0]}" in firewall()[0].splitlines(),
-                            "service cancellation control never installed live routing")
-                    exchange("selected.test", UPSTREAM,
-                             "committed routes serve while the first heartbeat is blocked")
-                    receipt = RECEIPT.read_bytes()
-                    pid = PID_FILE.read_bytes()
-                    require(int(pid) == process.pid, "unexpected startup PID evidence")
-                    PID_FILE.write_text("invalid\n")
+                    wait_for(process, "blocked pre-routing history read", directory_open)
+                    require(firewall() == baseline and not PID_FILE.exists()
+                            and not RECEIPT.exists(),
+                            "history read acquired routing or ownership publication prematurely")
+                    if phase == "publication":
+                        # Keep the lock held across both phases. Optional history
+                        # must time out and fresh discovery must install real NAT
+                        # before the first heartbeat waits on the same directory.
+                        wait_for(process, "blocked post-routing service publication",
+                                 lambda: directory_open()
+                                 and f"-A OUTPUT -j {FIRST[0]}" in firewall()[0].splitlines())
+                        require(f"-A OUTPUT -j {FIRST[0]}" in firewall()[0].splitlines(),
+                                "service cancellation control never installed live routing")
+                        exchange("selected.test", UPSTREAM,
+                                 "committed routes serve while the first heartbeat is blocked")
+                        receipt = RECEIPT.read_bytes()
+                        pid = PID_FILE.read_bytes()
+                        require(int(pid) == process.pid, "unexpected startup PID evidence")
+                        PID_FILE.write_text("invalid\n")
                     process.send_signal(stop)
                     output, _ = process.communicate(timeout=8)
-                    require(process.returncode > 0 and
-                            "Interrupted service startup could not finish cleanup" in output,
-                            f"{stop.name} hid the rollback failure: {process.returncode}, {output}")
+                    if phase == "history":
+                        require(process.returncode == 0,
+                                f"{stop.name} did not cancel optional history cleanly: "
+                                f"{process.returncode}, {output}")
+                        require(firewall() == baseline and not PID_FILE.exists()
+                                and not RECEIPT.exists(),
+                                "cancelled history read changed routing or ownership evidence")
+                    else:
+                        require("Ignoring unusable historical routing inventory" in output,
+                                f"blocked history never yielded to fresh discovery: {output}")
+                        require(process.returncode > 0 and
+                                "Interrupted service startup could not finish cleanup" in output,
+                                f"{stop.name} hid the rollback failure: "
+                                f"{process.returncode}, {output}")
+                        require(firewall() == baseline and RECEIPT.read_bytes() == receipt
+                                and PID_FILE.read_text() == "invalid\n",
+                                "failed PID finalization changed evidence or left live routing")
+                    require((blocked / "runtime.json").read_text() == "{}",
+                            "interrupted startup replaced the blocked runtime publication")
                     try:
                         manager.recv(64)
                     except BlockingIOError:
                         pass
                     else:
                         raise RuntimeError("interrupted service sent readiness before publication")
-                    require(firewall() == baseline and RECEIPT.read_bytes() == receipt
-                            and PID_FILE.read_text() == "invalid\n",
-                            "failed PID finalization changed evidence or left live routing")
                 finally:
                     if process.poll() is None:
                         process.kill()
                         process.wait(timeout=5)
-            PID_FILE.write_bytes(pid)
-            run(binary, "cleanup-stale", "--recorded-only", env=env)
-            require(not RECEIPT.exists() and not PID_FILE.exists() and firewall() == baseline,
-                    "retry after correcting the PID failed to finalize ownership")
-            print(f"PASS {stop.name} during service publication reports failed cleanup and "
-                  "preserves recoverable evidence", flush=True)
+            if phase == "publication":
+                PID_FILE.write_bytes(pid)
+                run(binary, "cleanup-stale", "--recorded-only", env=env)
+                require(not RECEIPT.exists() and not PID_FILE.exists() and firewall() == baseline,
+                        "retry after correcting the PID failed to finalize ownership")
+                print(f"PASS {stop.name} during service publication reports failed cleanup and "
+                      "preserves recoverable evidence", flush=True)
+            else:
+                print(f"PASS {stop.name} cancels optional history before routing or readiness",
+                      flush=True)
         finally:
             os.close(directory)
 
