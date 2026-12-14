@@ -1698,9 +1698,13 @@ def qualify_interrupted_service_startup(binary, env, config, baseline):
             (blocked / "runtime.json").write_text("{}")
             (state / "runtime.json").symlink_to(blocked / "runtime.json")
             write_config(config, FIRST)
+            with config.open("a") as stream:
+                stream.write("shutdown_drain_timeout_secs = 300\n")
             run(binary, "targets", "add", "selected.test", env=env)
             if phase != "publication":
                 run(binary, "targets", "add", outage_target, env=env)
+            require("shutdown_drain_timeout_secs = 300" in config.read_text().splitlines(),
+                    "startup cancellation lost its long drain policy during CLI serialization")
             notify = str(work / "notify")
             local_env = dict(env, RUST_PROXY_STATE_DIR=str(state), NOTIFY_SOCKET=notify)
             directory = os.open(blocked, os.O_RDONLY | os.O_DIRECTORY)
@@ -1711,6 +1715,7 @@ def qualify_interrupted_service_startup(binary, env, config, baseline):
                     manager.setblocking(False)
                     process = subprocess.Popen([binary, "daemon"], env=local_env, text=True,
                                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                    client = response = None
                     try:
                         def directory_open():
                             descriptors = Path(f"/proc/{process.pid}/fd").iterdir()
@@ -1742,8 +1747,23 @@ def qualify_interrupted_service_startup(binary, env, config, baseline):
                             pid = PID_FILE.read_bytes()
                             require(int(pid) == process.pid, "unexpected startup PID evidence")
                             PID_FILE.write_text("invalid\n")
+                            # Hold a real tunnel across the eight-second stop gate.
+                            # The peer's twelve-second inactivity timeout cannot
+                            # satisfy this gate for the 300-second maintenance policy.
+                            client = socket.create_connection(("selected.test", DRAIN_PORT), timeout=4)
+                            response = client.makefile("rb")
+                            frame = b"\x00\xff" + os.urandom(48).hex().encode() + b"\n"
+                            client.sendall(frame)
+                            require(response.readline(256) == UPSTREAM.encode() + b" " + frame,
+                                    "startup cancellation lost the tunnel's source or payload")
                         process.send_signal(stop)
                         output, _ = process.communicate(timeout=8)
+                        if response is not None:
+                            try:
+                                require(response.read(1) == b"",
+                                        "startup interruption did not close its held tunnel")
+                            except ConnectionResetError:
+                                pass
                         if phase == "history":
                             require(process.returncode == 0,
                                     f"{stop.name} did not cancel optional history cleanly: "
@@ -1777,6 +1797,10 @@ def qualify_interrupted_service_startup(binary, env, config, baseline):
                         if process.poll() is None:
                             process.kill()
                             process.wait(timeout=5)
+                        if response is not None:
+                            response.close()
+                        if client is not None:
+                            client.close()
                 if phase != "history":
                     PID_FILE.write_bytes(pid)
                     run(binary, "cleanup-stale", "--recorded-only", env=env)

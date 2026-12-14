@@ -910,7 +910,8 @@ values from 0 through 300 are valid. Zero cancels outstanding tunnels and upstre
 establishments immediately. The setting reloads live: an acknowledged
 `rust_proxy reload --wait` applies the budget used by the next stop. A simultaneous
 edit that disables routing uses the previously applied budget, so reload a longer
-budget before requesting deactivation.
+budget before requesting deactivation. A rejected or unapplied edit cannot change
+the stop policy.
 
 Shutdown first stops routing publishers and withdraws owned firewall routing
 while the listener remains available. New connections then follow the host's
@@ -918,9 +919,16 @@ remaining routing policy. Already established, conntracked tunnels can continue
 forwarding and completing half-closed responses within the drain budget. The
 daemon retains its PID, recovery receipt and exclusive ownership through draining
 and the bounded final statistics flush, preventing a replacement from taking over
-mid-transfer. Once the budget expires, remaining work is cancelled and joined;
-counters preserve bytes actually delivered. If routing withdrawal fails, the
-daemon cancels tunnels immediately, retries bounded cleanup and reports failure.
+mid-transfer. The tunnel owner and supervisor share one absolute deadline, so
+delayed scheduling cannot start a fresh drain window. Once that deadline expires,
+remaining work is cancelled and joined; counters preserve bytes actually delivered.
+
+A failed listener or routing withdrawal cancels tunnels immediately. Other failed
+workers and interrupted service startup allow at most two seconds, even when a
+longer maintenance window is configured. Failed withdrawal is attempted once and
+reports failure while retaining the PID and receipt for verified post-stop or
+`cleanup-stale` recovery. Finalization cannot repeat kernel commands against names
+that a partial cleanup may already have released.
 
 Generated and bundled systemd units allow 330 seconds for the maximum drain and
 bounded cleanup. Existing installations using longer drain budgets must update

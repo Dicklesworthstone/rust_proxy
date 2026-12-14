@@ -1028,6 +1028,318 @@ async fn shutdown_budget_bounds_established_and_pending_tunnels_and_flushes_byte
     Ok(())
 }
 
+/// Keep the fixture's echo peer running while awaiting the actual subprocess.
+/// Absolute deadlines bound both expected shutdown and forced failure cleanup.
+async fn wait_for_drain_exit(
+    child: &mut Child,
+    deadline: tokio::time::Instant,
+) -> Result<std::process::ExitStatus> {
+    tokio::time::timeout_at(deadline, async {
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok::<_, anyhow::Error>(status);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .context("daemon did not exit within the drain fixture's deadline")?
+}
+
+#[tokio::test]
+async fn maintenance_drain_uses_live_policy_and_finishes_retained_tunnels() -> Result<()> {
+    require_non_root();
+    const AFTER_STOP: &[u8] = b"\x00maintenance-drain-after-three-seconds\xff/0123456789";
+    for signal in ["-INT", "-TERM"] {
+        let mock = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+        let port = free_listen_port();
+        let home = write_test_config(mock.port, port)?;
+        let path = home._temp.path().join(".config/rust_proxy/config.toml");
+        let runtime_path = home._temp.path().join(".state/rust_proxy/runtime.json");
+        let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
+        config["settings"]["shutdown_drain_timeout_secs"] = 0.into();
+        config["settings"]["connection_idle_timeout_secs"] = 0.into();
+        std::fs::write(&path, toml::to_string_pretty(&config)?)?;
+        let logs = TempDir::new()?;
+        let stderr_path = logs.path().join("maintenance-drain.stderr.log");
+        let notify_path = logs.path().join("notify");
+        let receiver = tokio::net::UnixDatagram::bind(&notify_path)?;
+        let mut child = daemon_command(&home, true, &stderr_path)?
+            .env("NOTIFY_SOCKET", &notify_path)
+            .spawn()?;
+        let exercise: Result<()> = async {
+            let mut message = [0; 64];
+            let count = tokio::time::timeout(Duration::from_secs(5), receiver.recv(&mut message))
+                .await
+                .context("maintenance daemon never became service-ready")??;
+            anyhow::ensure!(
+                &message[..count] == b"READY=1",
+                "unexpected readiness message"
+            );
+            let initial: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&runtime_path)?)?;
+            anyhow::ensure!(
+                initial["identity"]["pid"] == child.id()
+                    && initial["ready"] == true
+                    && initial["applied"]["config"]["settings"]["shutdown_drain_timeout_secs"]
+                        == 0,
+                "initial zero-second drain was not the ready applied policy"
+            );
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            let mut client = TcpStream::connect(address).await?;
+            client.write_all(PAYLOAD).await?;
+            let mut echoed = vec![0; PAYLOAD.len()];
+            tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut echoed)).await??;
+            anyhow::ensure!(echoed == PAYLOAD, "initial tunnel changed payload bytes");
+
+            // The retained connection was admitted under zero drain. Confirm
+            // a live change, then reject a parseable edit that requests zero
+            // again: neither initial nor uncommitted settings may win at stop.
+            let mut acknowledged = 0;
+            for (requested, accepted) in [(8, true), (0, false)] {
+                config["settings"]["shutdown_drain_timeout_secs"] = requested.into();
+                if !accepted {
+                    config["settings"]["listen_port"] = 0.into();
+                }
+                std::fs::write(&path, toml::to_string_pretty(&config)?)?;
+                let sent = Command::new("kill")
+                    .args(["-HUP", &child.id().to_string()])
+                    .output()?;
+                anyhow::ensure!(sent.status.success(), "drain reload signal failed");
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    anyhow::ensure!(
+                        child.try_wait()?.is_none(),
+                        "drain reload stopped the daemon"
+                    );
+                    let observed: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(&runtime_path)?)?;
+                    let applied = &observed["applied"];
+                    let ack = &applied["last_signal_reload"];
+                    let received = ack["received_boot_nanos"].as_u64().unwrap_or(0);
+                    if observed["identity"]["pid"] == child.id()
+                        && observed["ready"] == true
+                        && received > acknowledged
+                        && ack["applied"] == accepted
+                    {
+                        anyhow::ensure!(
+                            applied["config"]["settings"]["shutdown_drain_timeout_secs"] == 8
+                                && applied["config"]["settings"]["listen_port"] == port,
+                            "reload acknowledgement did not preserve the applied drain policy: {observed}"
+                        );
+                        anyhow::ensure!(
+                            applied["pending_restart_fields"]
+                                .as_array()
+                                .context("missing pending-restart fields")?
+                                .iter()
+                                .all(|field| field != "shutdown_drain_timeout_secs"),
+                            "maintenance drain was incorrectly deferred until restart"
+                        );
+                        if !accepted {
+                            anyhow::ensure!(
+                                applied["last_reload_result"] == "rejected",
+                                "invalid later edit was not rejected"
+                            );
+                        }
+                        acknowledged = received;
+                        break;
+                    }
+                    anyhow::ensure!(
+                        tokio::time::Instant::now() < deadline,
+                        "maintenance drain reload was not acknowledged (accepted={accepted})"
+                    );
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+
+            let stopped_at = tokio::time::Instant::now();
+            let sent = Command::new("kill")
+                .args([signal, &child.id().to_string()])
+                .output()?;
+            anyhow::ensure!(sent.status.success(), "maintenance stop signal failed");
+            tokio::time::timeout_at(stopped_at + Duration::from_secs(2), async {
+                while !read_stderr(&stderr_path).contains("Draining admitted tunnels") {
+                    anyhow::ensure!(
+                        child.try_wait()?.is_none(),
+                        "daemon exited before draining"
+                    );
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .context("maintenance drain never closed admission")??;
+            anyhow::ensure!(
+                TcpStream::connect(address).await.is_err(),
+                "maintenance stop left the listener accepting new tunnels"
+            );
+
+            tokio::time::sleep_until(stopped_at + Duration::from_millis(3250)).await;
+            anyhow::ensure!(
+                child.try_wait()?.is_none(),
+                "applied drain reverted to the initial, rejected or old two-second policy"
+            );
+            tokio::time::timeout(Duration::from_secs(1), async {
+                client.write_all(AFTER_STOP).await?;
+                let mut later = vec![0; AFTER_STOP.len()];
+                client.read_exact(&mut later).await?;
+                anyhow::ensure!(
+                    later == AFTER_STOP,
+                    "maintenance drain changed later tunnel bytes"
+                );
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .context("retained tunnel stopped relaying after the former two-second deadline")??;
+
+            let completed_by = tokio::time::Instant::now() + Duration::from_secs(2);
+            client.shutdown().await?;
+            let mut tail = [0; 1];
+            let count = tokio::time::timeout_at(completed_by, client.read(&mut tail))
+                .await
+                .context("half-closed maintenance tunnel did not complete")??;
+            anyhow::ensure!(
+                count == 0,
+                "completed tunnel produced unexpected trailing bytes"
+            );
+            let status = wait_for_drain_exit(&mut child, completed_by).await?;
+            anyhow::ensure!(status.success(), "completed drain failed shutdown: {status}");
+            anyhow::ensure!(
+                stopped_at.elapsed() < Duration::from_secs(8),
+                "finished tunnel waited for the full maintenance deadline"
+            );
+            anyhow::ensure!(
+                !read_stderr(&stderr_path).contains("Tunnel drain budget expired"),
+                "completed tunnel was cancelled instead of drained"
+            );
+            let requests = mock.get_requests();
+            anyhow::ensure!(
+                requests.len() == 1
+                    && requests[0].request_line == format!("CONNECT {ORIGINAL_DST} HTTP/1.1"),
+                "retained maintenance tunnel reconnected or changed destination"
+            );
+            Ok(())
+        }
+        .await;
+        let cleanup = if matches!(child.try_wait(), Ok(Some(_))) {
+            Ok(())
+        } else {
+            let _ = child.kill();
+            wait_for_drain_exit(
+                &mut child,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .map(|_| ())
+        };
+        cleanup.with_context(|| format!("{signal}: {}", read_stderr(&stderr_path)))?;
+        exercise.with_context(|| format!("{signal}: {}", read_stderr(&stderr_path)))?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn maintenance_drain_zero_and_short_budgets_bound_unfinished_tunnels() -> Result<()> {
+    require_non_root();
+    for (drain_secs, signal) in [(0_u16, "-TERM"), (1, "-INT")] {
+        let mock = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+        let port = free_listen_port();
+        let home = write_test_config(mock.port, port)?;
+        let path = home._temp.path().join(".config/rust_proxy/config.toml");
+        let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
+        config["settings"]["shutdown_drain_timeout_secs"] = drain_secs.into();
+        config["settings"]["connection_idle_timeout_secs"] = 0.into();
+        std::fs::write(&path, toml::to_string_pretty(&config)?)?;
+        let logs = TempDir::new()?;
+        let stderr_path = logs.path().join("short-drain.stderr.log");
+        let notify_path = logs.path().join("notify");
+        let receiver = tokio::net::UnixDatagram::bind(&notify_path)?;
+        let mut child = daemon_command(&home, true, &stderr_path)?
+            .env("NOTIFY_SOCKET", &notify_path)
+            .spawn()?;
+        let exercise: Result<()> = async {
+            let mut message = [0; 64];
+            let count = tokio::time::timeout(Duration::from_secs(5), receiver.recv(&mut message))
+                .await
+                .context("short-drain daemon never became service-ready")??;
+            anyhow::ensure!(
+                &message[..count] == b"READY=1",
+                "unexpected readiness message"
+            );
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            let mut client = TcpStream::connect(address).await?;
+            client.write_all(PAYLOAD).await?;
+            let mut echoed = vec![0; PAYLOAD.len()];
+            tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut echoed)).await??;
+            anyhow::ensure!(
+                echoed == PAYLOAD,
+                "unfinished tunnel never relayed exact bytes"
+            );
+            let stopped_at = tokio::time::Instant::now();
+            let sent = Command::new("kill")
+                .args([signal, &child.id().to_string()])
+                .output()?;
+            anyhow::ensure!(sent.status.success(), "short-drain stop signal failed");
+            // Neither endpoint supplies EOF or a server-side timeout. Only the
+            // daemon's configured drain can terminate this admitted tunnel.
+            let mut tail = [0; 1];
+            let closed = tokio::time::timeout_at(
+                stopped_at + Duration::from_millis(u64::from(drain_secs) * 1000 + 1500),
+                client.read(&mut tail),
+            )
+            .await
+            .context("unfinished tunnel outlived the configured maintenance drain")?;
+            anyhow::ensure!(
+                matches!(closed, Ok(0))
+                    || closed.as_ref().is_err_and(|error| {
+                        error.kind() == std::io::ErrorKind::ConnectionReset
+                    }),
+                "unfinished tunnel did not close cleanly or by cancellation: {closed:?}"
+            );
+            if drain_secs == 1 {
+                anyhow::ensure!(
+                    stopped_at.elapsed() >= Duration::from_millis(750),
+                    "nonzero maintenance drain was cancelled immediately"
+                );
+            }
+            let status = wait_for_drain_exit(
+                &mut child,
+                stopped_at + Duration::from_secs(u64::from(drain_secs) + 3),
+            )
+            .await?;
+            anyhow::ensure!(status.success(), "bounded drain failed shutdown: {status}");
+            anyhow::ensure!(
+                read_stderr(&stderr_path).contains("Tunnel drain budget expired"),
+                "unfinished tunnel was not ended by its drain deadline"
+            );
+            anyhow::ensure!(
+                TcpStream::connect(address).await.is_err(),
+                "listener survived the configured drain deadline"
+            );
+            Ok(())
+        }
+        .await;
+        let cleanup = if matches!(child.try_wait(), Ok(Some(_))) {
+            Ok(())
+        } else {
+            let _ = child.kill();
+            wait_for_drain_exit(
+                &mut child,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .map(|_| ())
+        };
+        cleanup.with_context(|| {
+            format!("drain={drain_secs}, {signal}: {}", read_stderr(&stderr_path))
+        })?;
+        exercise.with_context(|| {
+            format!("drain={drain_secs}, {signal}: {}", read_stderr(&stderr_path))
+        })?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn sigterm_bounds_final_flush_with_a_stalled_native_state_reader() -> Result<()> {
     use std::os::fd::AsRawFd;

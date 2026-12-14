@@ -981,7 +981,7 @@ pub async fn run_proxy_with_load_balancing(
     state: Arc<StateStore>,
     runtime: Arc<RuntimeState>,
     load_balancer: Arc<LoadBalancer>,
-    mut shutdown_rx: tokio::sync::watch::Receiver<Option<Duration>>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
 ) -> Result<()> {
     let config = config_rx.borrow().clone();
     let addr = listener.local_addr()?;
@@ -994,29 +994,39 @@ pub async fn run_proxy_with_load_balancing(
     // An admission can be waiting for the configuration publisher or a state
     // snapshot after accept(). Cancel the entire admission on shutdown so
     // these waits cannot hold the listener open and postpone tunnel draining.
-    let (outcome, drain_timeout) = tokio::select! {
+    let (outcome, drain_deadline) = tokio::select! {
         biased;
-        stop = shutdown_rx.wait_for(Option::is_some) => {
-            // The owner captures the applied setting after stopping config
-            // publication and withdrawing new-flow routing. A failed routing
-            // withdrawal supplies zero so shutdown still joins every child.
-            let budget = stop.ok().and_then(|stop| *stop).unwrap_or(Duration::ZERO);
-            (Ok(()), budget)
-        },
+        requested = shutdown_rx.wait_for(Option::is_some) => (
+            Ok(()),
+            requested.ok().and_then(|deadline| *deadline)
+                .unwrap_or_else(tokio::time::Instant::now),
+        ),
         result = accept_connections(
             &listener, &config_rx, &state, &runtime, &load_balancer, &mut connections
-        ) => (result, Duration::ZERO),
+        ) => (result, tokio::time::Instant::now()),
     };
     drop(listener);
-    // A listener failure or an explicit zero budget closes admitted sockets
-    // immediately. Every aborted child is joined before the owner's final
-    // statistics flush, including connections still establishing an upstream.
-    if drain_timeout.is_zero() {
+    // The supervisor withdraws routing before closing admission and supplies
+    // one absolute deadline to both the tunnel owner and its outer join. A
+    // slow scheduling turn must not restart the configured maintenance budget.
+    tracing::info!(
+        remaining = connections.len(),
+        drain_millis = drain_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_millis(),
+        "Draining admitted tunnels"
+    );
+    // Listener failure, a dropped controller or an already-expired deadline
+    // cancels even unfinished CONNECT work before final traffic accounting.
+    if drain_deadline <= tokio::time::Instant::now() {
+        if !connections.is_empty() {
+            tracing::info!(remaining = connections.len(), "Tunnel drain budget expired");
+        }
         connections.abort_all();
         while connections.join_next().await.is_some() {}
         return outcome;
     }
-    if tokio::time::timeout(drain_timeout, async {
+    if tokio::time::timeout_at(drain_deadline, async {
         while let Some(result) = connections.join_next().await {
             if let Err(err) = result {
                 tracing::warn!(error = %err, "Connection task failed while draining");
@@ -5561,35 +5571,40 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_cancels_admission_while_configuration_is_locked() -> Result<()> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let addr = listener.local_addr()?;
-        let runtime = Arc::new(RuntimeState::new(None));
-        let gate = runtime.configuration_gate();
-        let _publisher = gate.write().await;
-        let references_before_admission = Arc::strong_count(&gate);
-        let (_config, config_rx) = tokio::sync::watch::channel(Arc::new(AppConfig::default()));
-        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(None);
-        let daemon = tokio::spawn(run_proxy_with_load_balancing(
-            listener,
-            config_rx,
-            Arc::new(StateStore::new_for_testing()),
-            runtime,
-            Arc::new(LoadBalancer::new()),
-            shutdown_rx,
-        ));
-        let mut client = TcpStream::connect(addr).await?;
-        // The owned read-lock future holds a reference only after accept.
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while Arc::strong_count(&gate) == references_before_admission {
-                tokio::task::yield_now().await;
+        for explicit_deadline in [true, false] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let addr = listener.local_addr()?;
+            let runtime = Arc::new(RuntimeState::new(None));
+            let gate = runtime.configuration_gate();
+            let _publisher = gate.write().await;
+            let references_before_admission = Arc::strong_count(&gate);
+            let (_config, config_rx) = tokio::sync::watch::channel(Arc::new(AppConfig::default()));
+            let (shutdown, shutdown_rx) = tokio::sync::watch::channel(None);
+            let daemon = tokio::spawn(run_proxy_with_load_balancing(
+                listener,
+                config_rx,
+                Arc::new(StateStore::new_for_testing()),
+                runtime,
+                Arc::new(LoadBalancer::new()),
+                shutdown_rx,
+            ));
+            let mut client = TcpStream::connect(addr).await?;
+            // The owned read-lock future holds a reference only after accept.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while Arc::strong_count(&gate) == references_before_admission {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .context("connection never reached the locked admission gate")?;
+            if explicit_deadline {
+                shutdown.send(Some(tokio::time::Instant::now()))?;
             }
-        })
-        .await
-        .context("connection never reached the locked admission gate")?;
-        shutdown.send(Some(Duration::ZERO))?;
-        tokio::time::timeout(Duration::from_secs(2), daemon).await???;
-        assert_eq!(client.read(&mut [0u8; 1]).await?, 0);
-        assert!(TcpStream::connect(addr).await.is_err());
+            drop(shutdown);
+            tokio::time::timeout(Duration::from_secs(2), daemon).await???;
+            assert_eq!(client.read(&mut [0u8; 1]).await?, 0);
+            assert!(TcpStream::connect(addr).await.is_err());
+        }
         Ok(())
     }
 

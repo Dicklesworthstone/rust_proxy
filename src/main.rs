@@ -5903,34 +5903,39 @@ impl DaemonResources {
     /// lock. Existing conntrack entries and accepted sockets can finish before
     /// another daemon is allowed to acquire this routing namespace.
     fn withdraw_routing(&mut self) -> Result<()> {
-        if let Some(receipt) = &self.firewall {
-            anyhow::ensure!(
-                self.firewall_started,
-                "Firewall preparation did not establish ownership; retaining receipt {} and PID file {} for inspection and cleanup-stale recovery",
-                self.receipt_path.display(),
-                self.pid_path.display()
-            );
-            if !self.firewall_withdrawn {
-                receipt.require_network_namespace()?;
-                let _deadline = iptables::OperationDeadline::cleanup();
-                let backend = iptables::RecordedBackendGuard::enter(receipt.firewall_backend)?;
-                iptables::clear_rules(&receipt.chain_name, &receipt.ipset_name)?;
-                backend.verify()?;
-                self.firewall_withdrawn = true;
-            }
+        if self.firewall_withdrawn {
+            return Ok(());
         }
-        Ok(())
-    }
-
-    fn cleanup(&mut self) -> Result<()> {
-        let withdrawal = self.withdraw_routing();
         // Consume the in-memory attempt so Drop does not repeat a failed,
         // potentially slow cleanup. Its on-disk receipt survives every error
         // until a later owner successfully removes the recorded resources.
         let pid_written = std::mem::take(&mut self.pid_written);
         let receipt = self.firewall.take();
-        self.firewall_started = false;
-        withdrawal?;
+        if let Some(receipt) = &receipt {
+            anyhow::ensure!(
+                std::mem::take(&mut self.firewall_started),
+                "Firewall preparation did not establish ownership; retaining receipt {} and PID file {} for inspection and cleanup-stale recovery",
+                self.receipt_path.display(),
+                self.pid_path.display()
+            );
+            receipt.require_network_namespace()?;
+            let _deadline = iptables::OperationDeadline::cleanup();
+            let backend = iptables::RecordedBackendGuard::enter(receipt.firewall_backend)?;
+            iptables::clear_rules(&receipt.chain_name, &receipt.ipset_name)?;
+            backend.verify()?;
+        }
+        // Retain ownership evidence through draining and the final flush.
+        // Finalization must not reclaim kernel names already released here.
+        self.pid_written = pid_written;
+        self.firewall = receipt;
+        self.firewall_withdrawn = true;
+        Ok(())
+    }
+
+    fn cleanup(&mut self) -> Result<()> {
+        self.withdraw_routing()?;
+        let pid_written = std::mem::take(&mut self.pid_written);
+        let receipt = self.firewall.take();
         if pid_written {
             state::remove_owned_pidfile(&self.pid_path, std::process::id())?;
         }
@@ -6684,22 +6689,6 @@ async fn run_daemon() -> Result<()> {
         routing_task.abort();
         let _ = routing_task.await;
     }
-    // No publisher may recreate routing after this point. Keep the listener
-    // open until new-flow redirection is withdrawn, then drain the sockets
-    // already accepted under the applied generation. Hold recovery evidence
-    // and lifetime ownership through the final accounting flush below.
-    let withdrawal_result = resources.withdraw_routing();
-    let drain_timeout = match &withdrawal_result {
-        Ok(()) => Duration::from_secs(config_rx.borrow().settings.shutdown_drain_timeout_secs),
-        Err(error) => {
-            tracing::error!(
-                %error,
-                "Routing withdrawal failed; closing tunnels before retrying cleanup"
-            );
-            Duration::ZERO
-        }
-    };
-    let _ = proxy_shutdown_tx.send(Some(drain_timeout));
     if let Some(ping_task) = ping_task {
         ping_task.abort();
         let _ = ping_task.await;
@@ -6718,18 +6707,41 @@ async fn run_daemon() -> Result<()> {
             let _ = task.await;
         }
     }
+    // No routing/configuration publisher survives this point. Remove owned
+    // REDIRECT while the listener can still serve traffic already sent to it;
+    // new connections then use normal routing throughout the maintenance drain.
+    let withdrawal_result = resources.withdraw_routing();
+    let configured_drain_secs = config_rx.borrow().settings.shutdown_drain_timeout_secs;
+    let drain_secs = if let Err(error) = &withdrawal_result {
+        tracing::error!(
+            %error,
+            "Routing withdrawal failed; cancelling tunnels and retaining recovery evidence"
+        );
+        0
+    } else if outcome.is_ok() && !notification_pending {
+        configured_drain_secs
+    } else {
+        // Failed workers and incomplete service startup are not maintenance
+        // windows. Preserve the existing short shutdown bound.
+        configured_drain_secs.min(2)
+    };
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(drain_secs);
+    let _ = proxy_shutdown_tx.send(Some(drain_deadline));
     let proxy_stop = if proxy_finished {
         Ok(())
     } else {
-        match tokio::time::timeout(drain_timeout + Duration::from_secs(1), &mut proxy_task).await {
+        // The owner uses exactly drain_deadline, with one extra second here
+        // only to collect connection cancellation and final traffic accounting.
+        match tokio::time::timeout_at(drain_deadline + Duration::from_secs(1), &mut proxy_task)
+            .await
+        {
             Ok(Ok(result)) => result,
             Ok(Err(err)) => Err(anyhow::anyhow!("Proxy task failed during shutdown: {err}")),
             Err(_) => {
                 proxy_task.abort();
                 let _ = proxy_task.await;
                 Err(anyhow::anyhow!(
-                    "Proxy shutdown exceeded its {}-second drain and cancellation budget",
-                    drain_timeout.as_secs() + 1
+                    "Proxy shutdown exceeded its {drain_secs}-second drain and one-second cancellation budget"
                 ))
             }
         }
@@ -6756,12 +6768,13 @@ async fn run_daemon() -> Result<()> {
             Err(error)
         }
     };
+    // Withdrawal failures consumed the in-memory cleanup attempt, so retain
+    // their original error even when finalization correctly has nothing to do.
+    let cleanup_result = withdrawal_result.and(resources.cleanup());
     let cleanup_result = if notification_pending && outcome.is_ok() {
-        resources
-            .cleanup()
-            .context("Interrupted service startup could not finish cleanup")
+        cleanup_result.context("Interrupted service startup could not finish cleanup")
     } else {
-        resources.cleanup()
+        cleanup_result
     };
     if !test_mode && cleanup_result.is_ok() {
         tracing::info!("Owned firewall and pidfile cleanup completed");
@@ -6784,7 +6797,6 @@ async fn run_daemon() -> Result<()> {
     }
     outcome
         .and(proxy_stop)
-        .and(withdrawal_result)
         .and(cleanup_result)
         .and(flush_result)
 }
@@ -14323,6 +14335,46 @@ mod tests {
         })?;
         drop(resources);
         assert!(state::DaemonOwnership::acquire(&fixture.lock_path).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_routing_withdrawal_retains_evidence_without_repeating_kernel_cleanup() -> Result<()> {
+        let mut fixture = CleanupReceiptFixture::new()?;
+        fixture
+            .receipt
+            .bind_backend(iptables::FirewallBackend::Legacy);
+        fixture.publish(true)?;
+        fixture.prepare_backend(true);
+        let original_receipt = std::fs::read(&fixture.receipt_path)?;
+        let original_pid = std::fs::read(&fixture.pid_path)?;
+        let mut resources = fixture.startup_resources()?;
+        resources.firewall = Some(fixture.receipt.clone());
+        resources.firewall_started = true;
+        resources.pid_written = true;
+
+        let withdrawn =
+            iptables::with_test_spawn(receipt_cleanup_backend, || resources.withdraw_routing());
+        assert!(withdrawn.is_err());
+        assert!(!CLEANUP_JUMP_PRESENT.with(|present| present.get()));
+        assert_eq!(std::fs::read(&fixture.receipt_path)?, original_receipt);
+        assert_eq!(std::fs::read(&fixture.pid_path)?, original_pid);
+        assert!(state::DaemonOwnership::acquire(&fixture.lock_path).is_err());
+        let withdrawal_calls = CLEANUP_COMMANDS.with(|calls| calls.borrow().clone());
+
+        iptables::with_test_spawn(receipt_cleanup_backend, || -> Result<()> {
+            // The supervisor must carry the first failure through finalization.
+            // No second attempt may touch names released by the partial cleanup.
+            let finished = withdrawn.and(resources.cleanup());
+            assert!(finished.is_err());
+            assert!(state::DaemonOwnership::acquire(&fixture.lock_path).is_err());
+            drop(resources);
+            Ok(())
+        })?;
+        CLEANUP_COMMANDS.with(|calls| assert_eq!(*calls.borrow(), withdrawal_calls));
+        assert!(state::DaemonOwnership::acquire(&fixture.lock_path).is_ok());
+        assert_eq!(std::fs::read(&fixture.receipt_path)?, original_receipt);
+        assert_eq!(std::fs::read(&fixture.pid_path)?, original_pid);
         Ok(())
     }
 
