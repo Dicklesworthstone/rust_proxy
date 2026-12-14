@@ -451,6 +451,14 @@ enum ServiceAction {
         #[command(flatten)]
         output: OutputArgs,
     },
+    /// Stop and disable the installed service, recover owned routing, and archive its unit
+    Uninstall {
+        /// Preview removal without contacting systemd or changing any files
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        output: OutputArgs,
+    },
     /// Generate systemd service file
     Generate {
         /// Output path (default: /tmp/rust_proxy.service)
@@ -600,6 +608,7 @@ async fn async_main() -> Result<()> {
         }
         Commands::Service { action } => {
             let (ServiceAction::Install { output: args, .. }
+            | ServiceAction::Uninstall { output: args, .. }
             | ServiceAction::Generate { machine: args, .. }) = &action;
             let output =
                 OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
@@ -5348,6 +5357,92 @@ fn service_cmd(action: ServiceAction, output: &OutputDispatcher) -> Result<()> {
                 }
                 output
                     .print_plain("To enable and start it: sudo systemctl enable --now rust_proxy");
+            }
+            Ok(())
+        }
+        ServiceAction::Uninstall { dry_run, .. } => {
+            let unit_dir = std::path::Path::new("/etc/systemd/system");
+            if dry_run {
+                let actions = [
+                    "Inspect the local regular unit and verify systemd loaded that same unit",
+                    "Run systemctl stop rust_proxy.service and verify the service has no live processes",
+                    "Acquire daemon ownership and recover only recorded firewall resources",
+                    "Run systemctl disable rust_proxy.service",
+                    "Archive the unchanged local unit to a unique retained backup",
+                    "Run systemctl daemon-reload and report any remaining vendor unit",
+                ];
+                if output.mode().is_json() {
+                    output.print_json(&serde_json::json!({
+                        "ok": true,
+                        "operation": "service_uninstall",
+                        "dry_run": true,
+                        "unit_path": unit_dir.join("rust_proxy.service").display().to_string(),
+                        "actions": actions,
+                    }));
+                } else {
+                    output.print_plain(&format!(
+                        "Removal plan for {}:",
+                        unit_dir.join("rust_proxy.service").display()
+                    ));
+                    for action in actions {
+                        output.print_plain(&format!("Would: {action}"));
+                    }
+                    output.print_plain("Configuration, state, credentials, and systemd drop-ins are retained. A missing local unit is inspected before treating removal as complete.");
+                    output.print_plain("No changes made (dry-run mode).");
+                }
+                return Ok(());
+            }
+            iptables::require_root().context("Service removal requires root (use sudo)")?;
+            // A running daemon owns this lock until stop and its post-stop hook
+            // finish. Acquire it in the recovery callback, then keep it across
+            // disable, archival and manager reload so a new daemon cannot race
+            // removal. Receipt-only recovery never reads the CLI's config.
+            let mut _recovery_ownership = None;
+            let removed = util::uninstall_service_unit(unit_dir, || {
+                let ownership = state::DaemonOwnership::acquire(std::path::Path::new(
+                    state::DEFAULT_LOCK_PATH,
+                ))?;
+                cleanup_stale_locked(
+                    None,
+                    std::path::Path::new(state::DEFAULT_PID_PATH),
+                    std::path::Path::new(state::DEFAULT_FIREWALL_RECEIPT_PATH),
+                    &ownership,
+                    true,
+                    None,
+                )?;
+                _recovery_ownership = Some(ownership);
+                Ok(())
+            })?;
+            if output.mode().is_json() {
+                output.print_json(&serde_json::json!({
+                    "ok": true,
+                    "operation": "service_uninstall",
+                    "dry_run": false,
+                    "unit_path": removed.unit_path.display().to_string(),
+                    "archive_path": removed.archive_path.as_ref().map(|path| path.display().to_string()),
+                    "changed": removed.changed,
+                    "remaining_fragment_path": removed.remaining_fragment_path.as_ref().map(|path| path.display().to_string()),
+                    "systemd_reloaded": true,
+                }));
+            } else {
+                if let Some(archive) = &removed.archive_path {
+                    output.print_plain(&format!(
+                        "Stopped and disabled rust_proxy; archived {} at {} and reloaded systemd.",
+                        removed.unit_path.display(),
+                        archive.display()
+                    ));
+                } else {
+                    output.print_plain("No local service unit remained; verified stopped state and reloaded systemd.");
+                }
+                if let Some(fragment) = &removed.remaining_fragment_path {
+                    output.print_plain(&format!(
+                        "A separate service unit remains available at {}.",
+                        fragment.display()
+                    ));
+                }
+                output.print_plain(
+                    "Configuration, state, credentials, and systemd drop-ins were retained.",
+                );
             }
             Ok(())
         }

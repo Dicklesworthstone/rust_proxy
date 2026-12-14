@@ -1401,6 +1401,388 @@ pub(crate) struct ServiceInstallResult {
     pub changed: bool,
 }
 
+#[derive(Debug)]
+pub(crate) struct ServiceUninstallResult {
+    pub unit_path: PathBuf,
+    pub archive_path: Option<PathBuf>,
+    pub changed: bool,
+    /// Removing a local override can reveal a vendor-supplied unit. Report it
+    /// without stopping, disabling, or removing that other installation.
+    pub remaining_fragment_path: Option<PathBuf>,
+}
+
+const SERVICE_UNIT_NAME: &str = "rust_proxy.service";
+const SERVICE_MANAGER_TIMEOUT: Duration = Duration::from_secs(15);
+// Generated units permit a 300-second drain and use TimeoutStopSec=330.
+const SERVICE_STOP_TIMEOUT: Duration = Duration::from_secs(340);
+const SERVICE_COMMAND_OUTPUT_LIMIT: u64 = 64 * 1024;
+
+/// Stop the installed service before retiring its unit. The caller's recovery
+/// closure acquires daemon lifetime ownership only after the stop is verified
+/// and retains that guard until this function returns. Recovery must use the
+/// ownership receipt, never configuration-derived firewall names.
+pub(crate) fn uninstall_service_unit(
+    unit_dir: &Path,
+    recover: impl FnOnce() -> Result<()>,
+) -> Result<ServiceUninstallResult> {
+    uninstall_service_unit_with_runner(unit_dir, recover, run_service_manager)
+}
+
+fn uninstall_service_unit_with_runner(
+    unit_dir: &Path,
+    recover: impl FnOnce() -> Result<()>,
+    mut runner: impl FnMut(&[&str], Duration) -> Result<std::process::Output>,
+) -> Result<ServiceUninstallResult> {
+    let _lock = PersistenceLock::acquire_directory(unit_dir)?;
+    let unit_path = unit_dir.join(SERVICE_UNIT_NAME);
+    let previous = optional_service_unit(&unit_path)?;
+    let initial = inspect_service_manager(&mut runner)?;
+    initial.require_fragment(&unit_path)?;
+    verify_service_unit_unchanged(&unit_path, previous.as_ref())?;
+
+    if previous.is_some() && initial.load_state != "not-found" {
+        service_manager_action(
+            &mut runner,
+            &["stop", SERVICE_UNIT_NAME],
+            SERVICE_STOP_TIMEOUT,
+        )
+        .with_context(|| {
+            format!(
+                "Service stop failed; unit retained at {}",
+                unit_path.display()
+            )
+        })?;
+        let stopped = inspect_service_manager(&mut runner)
+            .context("Stop returned, but service state could not be verified; unit retained")?;
+        stopped.require_fragment(&unit_path)?;
+        stopped
+            .require_stopped()
+            .context("Service stop was not confirmed; unit retained")?;
+    } else {
+        // A missing file can follow a successful archive and failed reload.
+        // Do not stop an active unit whose definition has since disappeared.
+        initial
+            .require_stopped()
+            .context("Cannot remove a missing or unloaded unit while the service may be running")?;
+    }
+    verify_service_unit_unchanged(&unit_path, previous.as_ref())?;
+    recover().context("Service is stopped, but owned routing recovery failed; unit retained")?;
+
+    let archive_path = if let Some(previous) = &previous {
+        verify_service_unit_unchanged(&unit_path, Some(previous))?;
+        let stopped = inspect_service_manager(&mut runner).context(
+            "Routing recovered, but the service state could not be rechecked; unit retained",
+        )?;
+        stopped.require_fragment(&unit_path)?;
+        stopped
+            .require_stopped()
+            .context("Service changed during routing recovery; unit retained")?;
+        verify_service_unit_unchanged(&unit_path, Some(previous))?;
+        // Avoid an implicit manager reload until the verified fragment has
+        // been archived. Other configuration, credentials and drop-ins stay put.
+        service_manager_action(
+            &mut runner,
+            &["disable", "--no-reload", SERVICE_UNIT_NAME],
+            SERVICE_MANAGER_TIMEOUT,
+        )
+        .with_context(|| {
+            format!(
+                "Service stopped and routing recovered, but disable failed; unit retained at {}",
+                unit_path.display()
+            )
+        })?;
+        let stopped = inspect_service_manager(&mut runner).context(
+            "Service disabled, but its stopped state could not be rechecked; unit retained",
+        )?;
+        stopped.require_fragment(&unit_path)?;
+        stopped
+            .require_stopped()
+            .context("Service changed after disable; unit retained")?;
+        verify_service_unit_unchanged(&unit_path, Some(previous))?;
+        Some(archive_service_unit(&unit_path)?)
+    } else {
+        verify_service_unit_unchanged(&unit_path, None)?;
+        None
+    };
+    let retained = match &archive_path {
+        Some(path) => format!(
+            "Service stopped, disabled, and unit archived at {}",
+            path.display()
+        ),
+        None => format!(
+            "No local unit at {}; stopped state and routing recovery verified",
+            unit_path.display()
+        ),
+    };
+    service_manager_action(&mut runner, &["daemon-reload"], SERVICE_MANAGER_TIMEOUT).with_context(
+        || format!("{retained}, but daemon-reload failed; rerun service uninstall to retry"),
+    )?;
+    let remaining = inspect_service_manager(&mut runner).with_context(|| {
+        format!("{retained}, but the manager's reloaded state could not be verified")
+    })?;
+    remaining
+        .require_stopped()
+        .with_context(|| format!("{retained}, but a service is active after daemon-reload"))?;
+    anyhow::ensure!(
+        remaining.fragment_path.as_deref() != Some(unit_path.as_path()),
+        "{retained}, but the manager still reports the removed local fragment after daemon-reload; inspect systemctl status before retrying"
+    );
+    verify_service_unit_unchanged(&unit_path, None)
+        .with_context(|| format!("{retained}; another local unit appeared during removal"))?;
+
+    Ok(ServiceUninstallResult {
+        unit_path,
+        changed: archive_path.is_some(),
+        archive_path,
+        remaining_fragment_path: remaining.fragment_path,
+    })
+}
+
+fn optional_service_unit(path: &Path) -> Result<Option<ServiceUnitSnapshot>> {
+    match read_service_unit(path) {
+        Ok(snapshot) => Ok(Some(snapshot)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn verify_service_unit_unchanged(
+    path: &Path,
+    previous: Option<&ServiceUnitSnapshot>,
+) -> Result<()> {
+    let current = optional_service_unit(path)?;
+    anyhow::ensure!(
+        match (previous, current.as_ref()) {
+            (None, None) => true,
+            (Some(previous), Some(current)) => previous.matches(current),
+            _ => false,
+        },
+        "Service unit {} changed during uninstall; preserving the current file for inspection",
+        path.display()
+    );
+    Ok(())
+}
+
+fn archive_service_unit(path: &Path) -> Result<PathBuf> {
+    for _ in 0..128 {
+        let archive = unique_sibling(path, "removed");
+        match rename_service_unit_noreplace(path, &archive) {
+            Ok(()) => {
+                if let Err(error) = std::fs::File::open(nonempty_parent(path))
+                    .and_then(|directory| directory.sync_all())
+                {
+                    tracing::warn!(path = %archive.display(), %error, "Service unit archived but directory durability sync failed");
+                }
+                return Ok(archive);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context(
+                "Service stopped and disabled, but its unit could not be archived; unit retained",
+            ),
+        }
+    }
+    bail!("Service stopped and disabled, but no unused unit archive name was available; unit retained")
+}
+
+fn rename_service_unit_noreplace(path: &Path, archive: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(archive.as_os_str().as_bytes())?;
+    // SAFETY: both CStrings remain alive through the call. The no-replace flag
+    // preserves every earlier archive even if another writer creates its name.
+    let result = unsafe {
+        #[cfg(target_os = "linux")]
+        {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL)
+        }
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[derive(Debug)]
+struct ManagedServiceState {
+    load_state: String,
+    active_state: String,
+    sub_state: String,
+    main_pid: u32,
+    control_pid: u32,
+    fragment_path: Option<PathBuf>,
+}
+
+impl ManagedServiceState {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let text =
+            std::str::from_utf8(bytes).context("Service manager returned non-UTF-8 properties")?;
+        let mut properties = std::collections::HashMap::new();
+        for line in text.lines() {
+            let (name, value) = line
+                .split_once('=')
+                .context("Malformed service manager property")?;
+            anyhow::ensure!(
+                properties.insert(name, value).is_none(),
+                "Duplicate service manager property: {name}"
+            );
+        }
+        let field = |name: &str| {
+            properties
+                .get(name)
+                .copied()
+                .with_context(|| format!("Missing service manager property: {name}"))
+        };
+        let fragment = field("FragmentPath")?;
+        Ok(Self {
+            load_state: field("LoadState")?.to_owned(),
+            active_state: field("ActiveState")?.to_owned(),
+            sub_state: field("SubState")?.to_owned(),
+            main_pid: field("MainPID")?
+                .parse()
+                .context("Invalid service MainPID")?,
+            control_pid: field("ControlPID")?
+                .parse()
+                .context("Invalid service ControlPID")?,
+            fragment_path: (!fragment.is_empty()).then(|| PathBuf::from(fragment)),
+        })
+    }
+
+    fn require_fragment(&self, expected: &Path) -> Result<()> {
+        anyhow::ensure!(
+            self.fragment_path.as_deref() == Some(expected)
+                && matches!(self.load_state.as_str(), "loaded" | "error" | "bad-setting")
+                || self.load_state == "not-found" && self.fragment_path.is_none(),
+            "Refusing to manage another service fragment: expected {}, manager reports {:?} (LoadState={})",
+            expected.display(), self.fragment_path, self.load_state
+        );
+        Ok(())
+    }
+
+    fn require_stopped(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.active_state == "inactive"
+                && self.sub_state == "dead"
+                && self.main_pid == 0
+                && self.control_pid == 0,
+            "Service is not confirmed stopped (ActiveState={}, SubState={}, MainPID={}, ControlPID={})",
+            self.active_state, self.sub_state, self.main_pid, self.control_pid
+        );
+        Ok(())
+    }
+}
+
+fn inspect_service_manager(
+    runner: &mut impl FnMut(&[&str], Duration) -> Result<std::process::Output>,
+) -> Result<ManagedServiceState> {
+    let output = service_manager_action(
+        runner,
+        &[
+            "show",
+            "--all",
+            SERVICE_UNIT_NAME,
+            "--property=LoadState,ActiveState,SubState,MainPID,ControlPID,FragmentPath",
+        ],
+        SERVICE_MANAGER_TIMEOUT,
+    )?;
+    ManagedServiceState::parse(&output.stdout)
+}
+
+fn service_manager_action(
+    runner: &mut impl FnMut(&[&str], Duration) -> Result<std::process::Output>,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<std::process::Output> {
+    let output = runner(args, timeout)
+        .with_context(|| format!("Could not complete systemctl {}", args.join(" ")))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "systemctl {} failed ({}): {}",
+        args.join(" "),
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(output)
+}
+
+fn run_service_manager(args: &[&str], timeout: Duration) -> Result<std::process::Output> {
+    capture_service_command(
+        std::process::Command::new("systemctl")
+            .args(["--no-ask-password", "--no-pager"])
+            .args(args),
+        timeout,
+    )
+}
+
+/// File-backed capture cannot deadlock on a full stdout/stderr pipe. Poll both
+/// sizes and the deadline while the child runs, then read only bounded output.
+/// This helper never detaches the manager client after a timeout or I/O failure.
+fn capture_service_command(
+    command: &mut std::process::Command,
+    timeout: Duration,
+) -> Result<std::process::Output> {
+    use std::io::{Read, Seek};
+    let mut stdout = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile()?;
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .spawn()?;
+    let deadline = std::time::Instant::now() + timeout;
+    let outcome = (|| loop {
+        anyhow::ensure!(
+            stdout.metadata()?.len() <= SERVICE_COMMAND_OUTPUT_LIMIT
+                && stderr.metadata()?.len() <= SERVICE_COMMAND_OUTPUT_LIMIT,
+            "Service manager output exceeded the 64 KiB capture limit"
+        );
+        if let Some(status) = child.try_wait()? {
+            stdout.rewind()?;
+            stderr.rewind()?;
+            let mut output = std::process::Output {
+                status,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            };
+            stdout
+                .take(SERVICE_COMMAND_OUTPUT_LIMIT + 1)
+                .read_to_end(&mut output.stdout)?;
+            stderr
+                .take(SERVICE_COMMAND_OUTPUT_LIMIT + 1)
+                .read_to_end(&mut output.stderr)?;
+            anyhow::ensure!(
+                output.stdout.len() as u64 <= SERVICE_COMMAND_OUTPUT_LIMIT
+                    && output.stderr.len() as u64 <= SERVICE_COMMAND_OUTPUT_LIMIT,
+                "Service manager output exceeded the 64 KiB capture limit"
+            );
+            return Ok(output);
+        }
+        anyhow::ensure!(std::time::Instant::now() < deadline, "Service manager command exceeded its {}-second budget; inspect systemctl status before retrying", timeout.as_secs());
+        std::thread::sleep(Duration::from_millis(10));
+    })();
+    if outcome.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    outcome
+}
+
 /// Publish only the bytes checked by systemd-analyze, then reload systemd.
 /// Replacing a different regular unit requires an explicit opt-in and retains
 /// an independent backup. A reload failure leaves both files available for
@@ -2221,6 +2603,643 @@ mod tests {
         );
         assert!(executed);
         assert_eq!(result.unwrap(), 42);
+    }
+
+    fn service_manager_output(stdout: &str, success: bool) -> std::process::Output {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(if success { 0 } else { 1 << 8 }),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: if success {
+                Vec::new()
+            } else {
+                b"controlled manager failure".to_vec()
+            },
+        }
+    }
+
+    fn service_manager_properties(
+        fragment: Option<&Path>,
+        active: &str,
+        sub: &str,
+        main_pid: u32,
+        control_pid: u32,
+    ) -> String {
+        format!(
+            "LoadState={}\nActiveState={active}\nSubState={sub}\nMainPID={main_pid}\nControlPID={control_pid}\nFragmentPath={}\n",
+            if fragment.is_some() { "loaded" } else { "not-found" },
+            fragment.map(|path| path.display().to_string()).unwrap_or_default()
+        )
+    }
+
+    #[test]
+    fn service_uninstall_stops_recovers_and_archives_before_reloading() -> Result<()> {
+        use std::cell::RefCell;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let directory = tempfile::tempdir()?;
+        let unit = directory.path().join(SERVICE_UNIT_NAME);
+        let contents = b"[Service]\nExecStart=/operator/chosen/binary daemon\n# operator edit\n";
+        std::fs::write(&unit, contents)?;
+        std::fs::set_permissions(&unit, std::fs::Permissions::from_mode(0o640))?;
+        let inode = unit.metadata()?.ino();
+        let dropins = directory.path().join("rust_proxy.service.d");
+        std::fs::create_dir(&dropins)?;
+        std::fs::write(dropins.join("override.conf"), "keep override")?;
+        std::fs::write(directory.path().join("rust_proxy.env"), "keep credentials")?;
+        let events = RefCell::new(Vec::new());
+        let mut observations = 0;
+        let removed = uninstall_service_unit_with_runner(
+            directory.path(),
+            || {
+                events.borrow_mut().push("recover".to_owned());
+                assert!(unit.exists(), "recovery must retain the stop hook");
+                Ok(())
+            },
+            |args, budget| {
+                events.borrow_mut().push(args[0].to_owned());
+                match args[0] {
+                    "show" => {
+                        observations += 1;
+                        let state = match observations {
+                            1 => {
+                                service_manager_properties(Some(&unit), "active", "running", 123, 0)
+                            }
+                            2..=4 => {
+                                service_manager_properties(Some(&unit), "inactive", "dead", 0, 0)
+                            }
+                            5 => service_manager_properties(None, "inactive", "dead", 0, 0),
+                            _ => panic!("unexpected manager observation"),
+                        };
+                        Ok(service_manager_output(&state, true))
+                    }
+                    "stop" => {
+                        assert_eq!(args, ["stop", SERVICE_UNIT_NAME]);
+                        assert_eq!(budget, SERVICE_STOP_TIMEOUT);
+                        Ok(service_manager_output("", true))
+                    }
+                    "disable" => {
+                        assert_eq!(args, ["disable", "--no-reload", SERVICE_UNIT_NAME]);
+                        assert!(events.borrow().iter().any(|event| event == "recover"));
+                        assert!(unit.exists());
+                        Ok(service_manager_output("", true))
+                    }
+                    "daemon-reload" => {
+                        assert!(!unit.exists(), "archive must precede the reload");
+                        Ok(service_manager_output("", true))
+                    }
+                    _ => panic!("unexpected manager mutation"),
+                }
+            },
+        )?;
+        assert_eq!(
+            *events.borrow(),
+            [
+                "show",
+                "stop",
+                "show",
+                "recover",
+                "show",
+                "disable",
+                "show",
+                "daemon-reload",
+                "show"
+            ]
+        );
+        assert_eq!(removed.unit_path, unit);
+        assert!(removed.changed);
+        assert!(removed.remaining_fragment_path.is_none());
+        let archive = removed.archive_path.context("missing archived unit")?;
+        assert_eq!(std::fs::read(&archive)?, contents);
+        assert_eq!(archive.metadata()?.ino(), inode);
+        assert_eq!(archive.metadata()?.mode() & 0o777, 0o640);
+        assert_eq!(
+            std::fs::read_to_string(dropins.join("override.conf"))?,
+            "keep override"
+        );
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("rust_proxy.env"))?,
+            "keep credentials"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn service_uninstall_preserves_unit_when_a_required_phase_fails() -> Result<()> {
+        use std::cell::Cell;
+        for phase in [
+            "inspect",
+            "stop",
+            "inspect-stopped",
+            "recover",
+            "inspect-recovered",
+            "disable",
+            "inspect-disabled",
+        ] {
+            let directory = tempfile::tempdir()?;
+            let unit = directory.path().join(SERVICE_UNIT_NAME);
+            std::fs::write(&unit, "original service")?;
+            let recovered = Cell::new(false);
+            let mut observations = 0;
+            let mut actions = Vec::new();
+            let error = uninstall_service_unit_with_runner(
+                directory.path(),
+                || {
+                    recovered.set(true);
+                    if phase == "recover" {
+                        bail!("controlled receipt recovery failure")
+                    }
+                    Ok(())
+                },
+                |args, _| {
+                    actions.push(args[0].to_owned());
+                    let current = if args[0] == "show" {
+                        observations += 1;
+                        match observations {
+                            1 => "inspect",
+                            2 => "inspect-stopped",
+                            3 => "inspect-recovered",
+                            4 => "inspect-disabled",
+                            _ => panic!("continued after required failure"),
+                        }
+                    } else {
+                        args[0]
+                    };
+                    let state = service_manager_properties(Some(&unit), "inactive", "dead", 0, 0);
+                    Ok(service_manager_output(
+                        if args[0] == "show" { &state } else { "" },
+                        current != phase,
+                    ))
+                },
+            )
+            .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("controlled"),
+                "{phase}: {error:#}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&unit)?,
+                "original service",
+                "{phase}"
+            );
+            assert_eq!(std::fs::read_dir(directory.path())?.count(), 1, "{phase}");
+            assert!(!actions.iter().any(|action| action == "daemon-reload"));
+            assert_eq!(
+                recovered.get(),
+                matches!(
+                    phase,
+                    "recover" | "inspect-recovered" | "disable" | "inspect-disabled"
+                )
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn service_uninstall_requires_exact_fragment_and_verified_stopped_processes() -> Result<()> {
+        for (active, sub, main_pid, control_pid) in [
+            ("active", "running", 100, 0),
+            ("deactivating", "stop-sigterm", 0, 101),
+            ("failed", "failed", 0, 0),
+            ("inactive", "dead", 102, 0),
+            ("inactive", "dead", 0, 103),
+            ("inactive", "unknown", 0, 0),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let unit = directory.path().join(SERVICE_UNIT_NAME);
+            std::fs::write(&unit, "must remain installed")?;
+            let mut observations = 0;
+            let error = uninstall_service_unit_with_runner(
+                directory.path(),
+                || panic!("unverified stop must not reach recovery"),
+                |args, _| {
+                    assert!(matches!(args[0], "show" | "stop"));
+                    if args[0] == "stop" {
+                        return Ok(service_manager_output("", true));
+                    }
+                    observations += 1;
+                    let state = if observations == 1 {
+                        service_manager_properties(Some(&unit), "active", "running", 123, 0)
+                    } else {
+                        service_manager_properties(Some(&unit), active, sub, main_pid, control_pid)
+                    };
+                    Ok(service_manager_output(&state, true))
+                },
+            )
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("not confirmed stopped"));
+            assert_eq!(std::fs::read_to_string(&unit)?, "must remain installed");
+        }
+        for local_exists in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let unit = directory.path().join(SERVICE_UNIT_NAME);
+            if local_exists {
+                std::fs::write(&unit, "local override")?;
+            }
+            let foreign = Path::new("/usr/lib/systemd/system/rust_proxy.service");
+            let error = uninstall_service_unit_with_runner(
+                directory.path(),
+                || panic!("foreign manager identity must not reach recovery"),
+                |args, _| {
+                    assert_eq!(args[0], "show");
+                    Ok(service_manager_output(
+                        &service_manager_properties(Some(foreign), "inactive", "dead", 0, 0),
+                        true,
+                    ))
+                },
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("another service fragment"));
+            assert_eq!(unit.exists(), local_exists);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn service_uninstall_refuses_changed_units_and_preserves_special_files() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        for change in ["file", "fragment"] {
+            let directory = tempfile::tempdir()?;
+            let unit = directory.path().join(SERVICE_UNIT_NAME);
+            std::fs::write(&unit, "original service")?;
+            let mut disabled = false;
+            let error = uninstall_service_unit_with_runner(
+                directory.path(),
+                || Ok(()),
+                |args, _| match args[0] {
+                    "disable" => {
+                        disabled = true;
+                        if change == "file" {
+                            std::fs::write(&unit, "concurrent operator edit")?;
+                        }
+                        Ok(service_manager_output("", true))
+                    }
+                    "show" => {
+                        let fragment = if disabled && change == "fragment" {
+                            Path::new("/usr/lib/systemd/system/rust_proxy.service")
+                        } else {
+                            &unit
+                        };
+                        Ok(service_manager_output(
+                            &service_manager_properties(Some(fragment), "inactive", "dead", 0, 0),
+                            true,
+                        ))
+                    }
+                    "stop" => Ok(service_manager_output("", true)),
+                    _ => panic!("changed unit must not be archived or reloaded"),
+                },
+            )
+            .unwrap_err();
+            assert!(disabled);
+            assert!(error.to_string().contains(if change == "file" {
+                "changed during uninstall"
+            } else {
+                "another service fragment"
+            }));
+            assert_eq!(
+                std::fs::read_to_string(&unit)?,
+                if change == "file" {
+                    "concurrent operator edit"
+                } else {
+                    "original service"
+                }
+            );
+            assert_eq!(std::fs::read_dir(directory.path())?.count(), 1);
+        }
+        for kind in ["symlink", "directory", "fifo"] {
+            let directory = tempfile::tempdir()?;
+            let unit = directory.path().join(SERVICE_UNIT_NAME);
+            let outside = directory.path().join("operator-unit");
+            std::fs::write(&outside, "preserved operator unit")?;
+            match kind {
+                "symlink" => symlink(&outside, &unit)?,
+                "directory" => std::fs::create_dir(&unit)?,
+                "fifo" => {
+                    use std::os::unix::ffi::OsStrExt;
+                    let name = std::ffi::CString::new(unit.as_os_str().as_bytes())?;
+                    // SAFETY: name points to a live NUL-terminated test-owned path.
+                    if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                }
+                _ => unreachable!(),
+            }
+            assert!(uninstall_service_unit_with_runner(
+                directory.path(),
+                || panic!("special unit cannot authorize recovery"),
+                |_, _| panic!("special unit cannot authorize manager changes"),
+            )
+            .is_err());
+            assert!(unit.symlink_metadata().is_ok());
+            assert_eq!(
+                std::fs::read_to_string(&outside)?,
+                "preserved operator unit"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn service_uninstall_reload_failure_retains_archive_and_supports_missing_unit_retry(
+    ) -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let unit = directory.path().join(SERVICE_UNIT_NAME);
+        std::fs::write(&unit, "archived service")?;
+        let error = uninstall_service_unit_with_runner(
+            directory.path(),
+            || Ok(()),
+            |args, _| {
+                let state = service_manager_properties(Some(&unit), "inactive", "dead", 0, 0);
+                Ok(service_manager_output(
+                    if args[0] == "show" { &state } else { "" },
+                    args[0] != "daemon-reload",
+                ))
+            },
+        )
+        .unwrap_err();
+        let archives: Vec<_> = std::fs::read_dir(directory.path())?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<_>>()?;
+        assert_eq!(archives.len(), 1);
+        assert_eq!(std::fs::read_to_string(&archives[0])?, "archived service");
+        assert!(!unit.exists());
+        assert!(error
+            .to_string()
+            .contains(&archives[0].display().to_string()));
+        assert!(error.to_string().contains("daemon-reload failed"));
+
+        let mut observations = 0;
+        let retried = uninstall_service_unit_with_runner(
+            directory.path(),
+            || Ok(()),
+            |args, _| {
+                assert!(matches!(args[0], "show" | "daemon-reload"));
+                if args[0] == "show" {
+                    observations += 1;
+                    let state = service_manager_properties(
+                        (observations == 1).then_some(unit.as_path()),
+                        "inactive",
+                        "dead",
+                        0,
+                        0,
+                    );
+                    Ok(service_manager_output(&state, true))
+                } else {
+                    Ok(service_manager_output("", true))
+                }
+            },
+        )?;
+        assert!(!retried.changed);
+        assert!(retried.archive_path.is_none());
+        assert!(retried.remaining_fragment_path.is_none());
+        assert_eq!(std::fs::read_to_string(&archives[0])?, "archived service");
+
+        let failure = uninstall_service_unit_with_runner(
+            directory.path(),
+            || panic!("missing active unit must not authorize recovery"),
+            |args, _| {
+                assert_eq!(args[0], "show");
+                Ok(service_manager_output(
+                    &service_manager_properties(Some(&unit), "active", "running", 45, 0),
+                    true,
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(failure
+            .to_string()
+            .contains("while the service may be running"));
+        Ok(())
+    }
+
+    #[test]
+    fn service_uninstall_rechecks_before_stop_and_disable() -> Result<()> {
+        use std::cell::Cell;
+        for change in [
+            "inspect-file",
+            "recover-file",
+            "recover-fragment",
+            "recover-active",
+        ] {
+            let directory = tempfile::tempdir()?;
+            let unit = directory.path().join(SERVICE_UNIT_NAME);
+            std::fs::write(&unit, "original service")?;
+            let recovered = Cell::new(false);
+            let mut stopped = false;
+            let error = uninstall_service_unit_with_runner(
+                directory.path(),
+                || {
+                    recovered.set(true);
+                    if change == "recover-file" {
+                        std::fs::write(&unit, "operator edit during recovery")?;
+                    }
+                    Ok(())
+                },
+                |args, _| match args[0] {
+                    "show" => {
+                        if change == "inspect-file" {
+                            std::fs::write(&unit, "operator edit during inspection")?;
+                        }
+                        let fragment = if recovered.get() && change == "recover-fragment" {
+                            Path::new("/usr/lib/systemd/system/rust_proxy.service")
+                        } else {
+                            &unit
+                        };
+                        let active = recovered.get() && change == "recover-active";
+                        let state = service_manager_properties(
+                            Some(fragment),
+                            if active { "active" } else { "inactive" },
+                            if active { "running" } else { "dead" },
+                            if active { 987 } else { 0 },
+                            0,
+                        );
+                        Ok(service_manager_output(&state, true))
+                    }
+                    "stop" => {
+                        assert_ne!(change, "inspect-file", "must recheck before stopping");
+                        stopped = true;
+                        Ok(service_manager_output("", true))
+                    }
+                    _ => panic!("changed service must not be disabled or reloaded"),
+                },
+            )
+            .unwrap_err();
+            let expected_error = match change {
+                "inspect-file" | "recover-file" => "changed during uninstall",
+                "recover-fragment" => "another service fragment",
+                "recover-active" => "not confirmed stopped",
+                _ => unreachable!(),
+            };
+            assert!(
+                format!("{error:#}").contains(expected_error),
+                "{change}: {error:#}"
+            );
+            assert_eq!(stopped, change != "inspect-file");
+            assert_eq!(recovered.get(), change != "inspect-file");
+            assert_eq!(std::fs::read_dir(directory.path())?.count(), 1);
+            assert_eq!(
+                std::fs::read_to_string(&unit)?,
+                match change {
+                    "inspect-file" => "operator edit during inspection",
+                    "recover-file" => "operator edit during recovery",
+                    _ => "original service",
+                },
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn service_uninstall_reports_vendor_fallback_and_rejects_stale_reload() -> Result<()> {
+        for stale in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let unit = directory.path().join(SERVICE_UNIT_NAME);
+            let vendor = Path::new("/usr/lib/systemd/system/rust_proxy.service");
+            std::fs::write(&unit, "local service override")?;
+            let mut reloaded = false;
+            let result = uninstall_service_unit_with_runner(
+                directory.path(),
+                || Ok(()),
+                |args, _| {
+                    if reloaded {
+                        assert_eq!(args[0], "show", "vendor fallback must not be mutated");
+                    }
+                    match args[0] {
+                        "show" => {
+                            let fragment = if reloaded && !stale { vendor } else { &unit };
+                            let state = service_manager_properties(
+                                Some(fragment),
+                                "inactive",
+                                "dead",
+                                0,
+                                0,
+                            );
+                            Ok(service_manager_output(&state, true))
+                        }
+                        "daemon-reload" => {
+                            reloaded = true;
+                            Ok(service_manager_output("", true))
+                        }
+                        "stop" | "disable" => Ok(service_manager_output("", true)),
+                        _ => panic!("unexpected service manager command"),
+                    }
+                },
+            );
+            let archive = std::fs::read_dir(directory.path())?
+                .next()
+                .context("missing retained archive")??
+                .path();
+            assert!(!unit.exists());
+            assert_eq!(std::fs::read_to_string(&archive)?, "local service override");
+            if stale {
+                let error = result.unwrap_err();
+                assert!(error
+                    .to_string()
+                    .contains("still reports the removed local fragment"));
+                assert!(error.to_string().contains(&archive.display().to_string()));
+            } else {
+                let removed = result?;
+                assert!(removed.changed);
+                assert_eq!(removed.archive_path.as_deref(), Some(archive.as_path()));
+                assert_eq!(removed.remaining_fragment_path.as_deref(), Some(vendor));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn service_uninstall_rejects_incomplete_or_malformed_manager_state() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let unit = directory.path().join(SERVICE_UNIT_NAME);
+        std::fs::write(&unit, "preserved service")?;
+        let valid = service_manager_properties(Some(&unit), "inactive", "dead", 0, 0);
+        let missing_fragment = valid
+            .lines()
+            .filter(|line| !line.starts_with("FragmentPath="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for (state, expected_error) in [
+            (String::new(), "Missing service manager property"),
+            (
+                "not a property".to_owned(),
+                "Malformed service manager property",
+            ),
+            (
+                missing_fragment,
+                "Missing service manager property: FragmentPath",
+            ),
+            (
+                valid.replace("ControlPID=0", "ControlPID=not-a-pid"),
+                "Invalid service ControlPID",
+            ),
+            (
+                format!("{valid}MainPID=100\n"),
+                "Duplicate service manager property: MainPID",
+            ),
+        ] {
+            let error = uninstall_service_unit_with_runner(
+                directory.path(),
+                || panic!("unverified properties must not authorize recovery"),
+                |args, _| {
+                    assert_eq!(args[0], "show");
+                    assert!(
+                        args.contains(&"--all"),
+                        "empty FragmentPath must be requested"
+                    );
+                    Ok(service_manager_output(&state, true))
+                },
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(expected_error), "{error:#}");
+            assert_eq!(std::fs::read_to_string(&unit)?, "preserved service");
+            assert_eq!(std::fs::read_dir(directory.path())?.count(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn service_archive_never_overwrites_an_existing_backup() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let unit = directory.path().join(SERVICE_UNIT_NAME);
+        let archive = directory.path().join("rust_proxy.service.removed");
+        std::fs::write(&unit, "current service")?;
+        std::fs::write(&archive, "previously archived service")?;
+        let error = rename_service_unit_noreplace(&unit, &archive).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&unit)?, "current service");
+        assert_eq!(
+            std::fs::read_to_string(&archive)?,
+            "previously archived service"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn service_command_capture_bounds_time_and_output() -> Result<()> {
+        let captured = capture_service_command(
+            std::process::Command::new("/bin/sh").args([
+                "-c",
+                "printf 'captured stdout'; printf 'captured stderr' >&2; exit 7",
+            ]),
+            Duration::from_secs(2),
+        )?;
+        assert_eq!(captured.status.code(), Some(7));
+        assert_eq!(captured.stdout, b"captured stdout");
+        assert_eq!(captured.stderr, b"captured stderr");
+
+        let timeout = capture_service_command(
+            std::process::Command::new("/bin/sh").args(["-c", "exec sleep 5"]),
+            Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert!(timeout.to_string().contains("budget"));
+
+        let excessive = capture_service_command(
+            std::process::Command::new("/bin/sh").args(["-c", "exec head -c 65537 /dev/zero"]),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert!(excessive.to_string().contains("capture limit"));
+        Ok(())
     }
 
     #[test]

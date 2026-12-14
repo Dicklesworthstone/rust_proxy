@@ -1177,6 +1177,9 @@ sudo rust_proxy --state-dir /var/lib/rust_proxy \
 Add `--dry-run` to preview the unit and installation steps. Installation verifies
 the hardened unit with `systemd-analyze verify`, publishes it at
 `/etc/systemd/system/rust_proxy.service`, and runs `systemctl daemon-reload`.
+Both installation and removal accept `--json` or `--format toon`; combining
+either flag with `--dry-run` returns one structured plan without executing
+systemd commands.
 Repeating the command accepts an identical unit and preserves any differing
 unit for manual review. To update an installed unit after changing the binary,
 config path, or state path, add `--replace`:
@@ -1248,6 +1251,32 @@ sudo systemctl restart rust_proxy
 # Stop the service
 sudo systemctl stop rust_proxy
 ```
+
+### Removing the installed service
+
+```bash
+rust_proxy service uninstall --dry-run
+rust_proxy service uninstall --dry-run --json
+sudo rust_proxy service uninstall
+```
+
+Removal first confirms that systemd loaded the regular unit installed at
+`/etc/systemd/system/rust_proxy.service`. It stops that service, verifies that
+its main and control processes have exited, and recovers only firewall resources
+identified by the private ownership receipt. The daemon's lifetime lock remains
+held through the rest of removal, preventing a new daemon from racing cleanup.
+The command then disables the service, archives its unchanged unit under a
+unique name, and reloads systemd. The archive path is included in the result.
+
+Stop, recovery, and disable failures retain the installed unit for inspection
+and retry. A reload failure after archival reports the archive path and can be
+retried with the same command. A missing local unit is checked against the
+manager's state before removal is reported complete. If a separate vendor unit
+becomes visible after reload, its path is reported explicitly.
+
+Configuration, saved state, credentials, and systemd drop-ins are retained.
+Uninstall does not need a readable configuration file, and its dry-run preview
+does not contact systemd, require root, or create files and directories.
 
 ### Configuration Notes
 

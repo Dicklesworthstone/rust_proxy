@@ -3382,68 +3382,220 @@ async fn service_install_replacement_dry_run_never_executes_systemd_or_changes_c
         )?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
     }
-    for (replace, output_flags, format) in [
-        (false, vec![], "json"),
-        (true, vec!["--json"], "json"),
-        (true, vec!["--format", "toon"], "toon"),
-    ] {
-        let mut args = vec![
-            "service",
-            "install",
-            "--config",
-            harness.config_path.to_str().unwrap(),
-            "--dry-run",
-        ];
-        if replace {
-            args.push("--replace");
-        }
-        args.extend(output_flags);
-        let result = cli_8bnf_run(
-            &harness,
-            &args,
-            &[
+    for replace in [false, true] {
+        let mut json_report = None;
+        for (output_flags, output_env, format) in [
+            (vec![], vec![], "json"),
+            (vec!["--json"], vec![], "json"),
+            (vec!["--format", "toon"], vec![], "toon"),
+            (vec![], vec![("RUST_PROXY_OUTPUT_FORMAT", "toon")], "toon"),
+            (vec![], vec![("TOON_DEFAULT_FORMAT", "toon")], "toon"),
+            (vec![], vec![], "plain"),
+        ] {
+            let mut args = vec![
+                "service",
+                "install",
+                "--config",
+                harness.config_path.to_str().unwrap(),
+                "--dry-run",
+            ];
+            if replace {
+                args.push("--replace");
+            }
+            args.extend(output_flags);
+            let mut environment = vec![
                 ("PATH", fake_tools.to_str().unwrap()),
                 ("SERVICE_TEST_LOG", invocation_log.to_str().unwrap()),
-            ],
-        )?;
-        assert!(result.status.success());
-        let report = cli_8bnf_machine(&result, format)?;
-        assert_eq!(report["ok"], true);
-        assert_eq!(report["operation"], "service_install");
-        assert_eq!(report["dry_run"], true);
-        assert_eq!(report["replace"], replace);
-        assert_eq!(
-            report["unit_path"],
-            "/etc/systemd/system/rust_proxy.service"
-        );
-        assert_eq!(report["changes_service_enablement"], false);
-        assert_eq!(report["starts_service"], false);
-        let unit = report["unit"].as_str().unwrap();
-        assert!(unit.contains("[Service]"));
-        assert!(unit.contains("Restart=on-failure"));
-        assert!(unit.contains("cleanup-stale --recorded-only"));
-        let actions = report["actions"].as_array().unwrap();
-        assert_eq!(actions.len(), 3);
-        assert!(actions[0]
-            .as_str()
-            .unwrap()
-            .contains("systemd-analyze verify"));
-        assert!(actions[2]
-            .as_str()
-            .unwrap()
-            .contains("systemctl daemon-reload"));
-        let publication = actions[1].as_str().unwrap();
-        if replace {
-            assert!(publication.contains("Preserve a backup"));
-            assert!(publication.contains("atomically replace"));
-        } else {
-            assert!(publication.contains("preserving any differing existing unit"));
+            ];
+            environment.extend(output_env);
+            let result = if format == "plain" {
+                operational_tty_run(&harness, &args, &environment).await?
+            } else {
+                cli_8bnf_run(&harness, &args, &environment)?
+            };
+            assert!(result.status.success());
+            let stdout = std::str::from_utf8(&result.stdout)?;
+            if format == "plain" {
+                assert!(serde_json::from_str::<serde_json::Value>(stdout).is_err());
+                assert!(stdout.contains("[Service]"));
+                assert!(stdout.contains("Restart=on-failure"));
+                assert!(stdout.contains("systemctl daemon-reload"));
+                if replace {
+                    assert!(stdout.contains("Preserve a backup"));
+                    assert!(stdout.contains("atomically replace"));
+                } else {
+                    assert!(stdout.contains("preserving any differing existing unit"));
+                }
+            } else {
+                let report = cli_8bnf_machine(&result, format)?;
+                assert_eq!(report["ok"], true);
+                assert_eq!(report["operation"], "service_install");
+                assert_eq!(report["dry_run"], true);
+                assert_eq!(report["replace"], replace);
+                assert_eq!(
+                    report["unit_path"],
+                    "/etc/systemd/system/rust_proxy.service"
+                );
+                assert_eq!(report["changes_service_enablement"], false);
+                assert_eq!(report["starts_service"], false);
+                let unit = report["unit"].as_str().context("missing generated unit")?;
+                assert!(unit.contains("[Service]"));
+                assert!(unit.contains("Restart=on-failure"));
+                assert!(unit.contains("cleanup-stale --recorded-only"));
+                assert!(unit.contains(harness.config_path.to_str().unwrap()));
+                assert!(unit.contains(harness.state_dir.to_str().unwrap()));
+                let actions = report["actions"]
+                    .as_array()
+                    .context("missing install actions")?;
+                assert_eq!(actions.len(), 3);
+                assert!(actions
+                    .iter()
+                    .all(|step| step.as_str().is_some_and(|s| !s.is_empty())));
+                assert!(actions[0]
+                    .as_str()
+                    .unwrap()
+                    .contains("systemd-analyze verify"));
+                assert!(actions[2]
+                    .as_str()
+                    .unwrap()
+                    .contains("systemctl daemon-reload"));
+                let publication = actions[1].as_str().unwrap();
+                if replace {
+                    assert!(publication.contains("Preserve a backup"));
+                    assert!(publication.contains("atomically replace"));
+                } else {
+                    assert!(publication.contains("preserving any differing existing unit"));
+                }
+                if let Some(expected) = &json_report {
+                    assert_eq!(&report, expected, "JSON and TOON previews disagree");
+                } else {
+                    json_report = Some(report);
+                }
+            }
+            assert_eq!(std::fs::read(&harness.config_path)?, original_config);
+            assert!(
+                !invocation_log.exists(),
+                "dry-run executed a systemd command"
+            );
         }
-        assert_eq!(std::fs::read(&harness.config_path)?, original_config);
-        assert!(
-            !invocation_log.exists(),
-            "dry-run executed a systemd command"
-        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn service_uninstall_dry_run_needs_no_config_or_system_tools() -> anyhow::Result<()> {
+    let harness = TestHarness::new().await?;
+    let fake_tools = harness.temp_dir.path().join("uninstall-tools");
+    std::fs::create_dir(&fake_tools)?;
+    let invocation_log = harness.temp_dir.path().join("uninstall-invocations");
+    for program in [
+        "systemctl",
+        "systemd-analyze",
+        "iptables",
+        "iptables-restore",
+        "ipset",
+    ] {
+        doctor_test_tool(
+            &fake_tools,
+            program,
+            "printf '%s\\n' \"$0 $*\" >> \"$SERVICE_TEST_LOG\"\nexit 1\n",
+        )?;
+    }
+    let absent_parent = harness.temp_dir.path().join("unused-configuration");
+    let absent_config = absent_parent.join("config.toml");
+    let absent_state = absent_parent.join("state");
+    let malformed_config = harness.temp_dir.path().join("malformed.toml");
+    let malformed = b"[invalid TOML that must not be loaded by a preview\n";
+    std::fs::write(&malformed_config, malformed)?;
+
+    for config in [&absent_config, &malformed_config] {
+        let mut json_report = None;
+        for (output_flags, output_env, format) in [
+            (vec![], vec![], "json"),
+            (vec!["--json"], vec![], "json"),
+            (vec!["--format", "toon"], vec![], "toon"),
+            (vec![], vec![("RUST_PROXY_OUTPUT_FORMAT", "toon")], "toon"),
+            (vec![], vec![("TOON_DEFAULT_FORMAT", "toon")], "toon"),
+            (vec![], vec![], "plain"),
+        ] {
+            let mut args = vec!["service", "uninstall", "--dry-run"];
+            args.extend(output_flags);
+            let mut environment = vec![
+                ("RUST_PROXY_CONFIG", config.to_str().unwrap()),
+                ("RUST_PROXY_STATE_DIR", absent_state.to_str().unwrap()),
+                ("PATH", fake_tools.to_str().unwrap()),
+                ("SERVICE_TEST_LOG", invocation_log.to_str().unwrap()),
+            ];
+            environment.extend(output_env);
+            let result = if format == "plain" {
+                operational_tty_run(&harness, &args, &environment).await?
+            } else {
+                cli_8bnf_run(&harness, &args, &environment)?
+            };
+            assert!(
+                result.status.success(),
+                "uninstall preview failed: {result:?}"
+            );
+            let stdout = std::str::from_utf8(&result.stdout)?;
+            if format == "plain" {
+                assert!(serde_json::from_str::<serde_json::Value>(stdout).is_err());
+                assert!(stdout.contains("rust_proxy.service"));
+                assert!(
+                    !stdout.contains("[Service]"),
+                    "uninstall rendered a new unit"
+                );
+            } else {
+                let report = cli_8bnf_machine(&result, format)?;
+                assert_eq!(report["ok"], true);
+                assert_eq!(report["operation"], "service_uninstall");
+                assert_eq!(report["dry_run"], true);
+                assert_eq!(
+                    report["unit_path"],
+                    "/etc/systemd/system/rust_proxy.service"
+                );
+                assert!(
+                    report.get("unit").is_none(),
+                    "uninstall generated a new unit"
+                );
+                let actions = report["actions"]
+                    .as_array()
+                    .context("missing uninstall actions")?;
+                assert!(!actions.is_empty());
+                assert!(actions
+                    .iter()
+                    .all(|step| step.as_str().is_some_and(|s| !s.is_empty())));
+                let mut previous = None;
+                for action in [
+                    "Inspect",
+                    "systemctl stop",
+                    "recorded firewall",
+                    "systemctl disable",
+                    "Archive",
+                    "systemctl daemon-reload",
+                ] {
+                    let index = actions
+                        .iter()
+                        .position(|step| step.as_str().unwrap().contains(action))
+                        .with_context(|| format!("uninstall preview omitted {action}"))?;
+                    assert!(
+                        previous.is_none_or(|previous| previous < index),
+                        "uninstall preview put {action} out of order"
+                    );
+                    previous = Some(index);
+                }
+                if let Some(expected) = &json_report {
+                    assert_eq!(&report, expected, "JSON and TOON previews disagree");
+                } else {
+                    json_report = Some(report);
+                }
+            }
+            assert!(
+                !absent_parent.exists(),
+                "preview created config/state or lock files"
+            );
+            assert_eq!(std::fs::read(&malformed_config)?, malformed);
+            assert!(!invocation_log.exists(), "preview invoked a system tool");
+        }
     }
     Ok(())
 }
