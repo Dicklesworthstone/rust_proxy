@@ -5007,6 +5007,17 @@ fn validate_daemon_proxy_selection(config: &AppConfig) -> Result<()> {
     Ok(())
 }
 
+fn retryable_config_io(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    error.is::<tokio::time::error::Elapsed>()
+        || error.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::TimedOut
+            ) || matches!(io.raw_os_error(), Some(libc::ESTALE | libc::EIO))
+        })
+}
+
 /// Load and validate a requested reload without publishing it. Pin settings
 /// tied to process-owned sockets and firewall objects until the next restart.
 ///
@@ -5016,16 +5027,17 @@ fn prepare_config_reload(
     old: &AppConfig,
     io_path: &std::path::Path,
     path: &std::path::Path,
-) -> Option<(AppConfig, Vec<String>)> {
+) -> Result<Option<(AppConfig, Vec<String>)>> {
     let mut new_config = match load_config_for_reload_at(io_path, path) {
         Ok(config) => config,
+        Err(err) if retryable_config_io(&err) => return Err(err),
         Err(err) => {
             tracing::warn!(
                 error = %format_args!("{err:#}"),
                 path = %path.display(),
                 "Config reload could not read/parse file; keeping last-known-good configuration"
             );
-            return None;
+            return Ok(None);
         }
     };
 
@@ -5040,7 +5052,7 @@ fn prepare_config_reload(
                 warnings = report.warning_count(),
                 "Rejected invalid config on hot-reload; keeping last-known-good configuration"
             );
-            return None;
+            return Ok(None);
         }
 
         if let Err(error) = validate_daemon_proxy_selection(&new_config) {
@@ -5048,7 +5060,7 @@ fn prepare_config_reload(
                 %error,
                 "Rejected unusable proxy selection on hot-reload; keeping last-known-good configuration"
             );
-            return None;
+            return Ok(None);
         }
     }
 
@@ -5082,7 +5094,10 @@ fn prepare_config_reload(
         .clone_from(&old.settings.metrics_path);
     new_config.settings.metrics_enabled = old.settings.metrics_enabled;
 
-    Some((new_config, pending.into_iter().map(str::to_owned).collect()))
+    Ok(Some((
+        new_config,
+        pending.into_iter().map(str::to_owned).collect(),
+    )))
 }
 
 /// One owner serializes watcher/HUP reloads and periodic routing refresh.
@@ -5180,7 +5195,7 @@ impl DaemonConfigReader {
     ) -> Result<Option<(AppConfig, Vec<String>)>> {
         self.read("Config reload", move || {
             let io_path = captured.as_ref().map_or(path.as_path(), AsRef::as_ref);
-            let prepared = prepare_config_reload(&old, io_path, &path);
+            let prepared = prepare_config_reload(&old, io_path, &path)?;
             if let Some(captured) = captured {
                 if prepared.is_some() {
                     captured.verify_config_selection(&path)?;
@@ -5257,6 +5272,11 @@ async fn routing_owner_loop(
     context: RoutingOwnerContext,
 ) -> Result<RoutingOwnerExit> {
     let mut pending_reload = false;
+    // A watcher event is consumed before I/O begins. Keep one retry for a
+    // transient failure even if the file never changes again. Never retain
+    // the abandoned read's bytes, DNS results, or writer lock for the retry.
+    let mut retry_at = None;
+    let retry_delay = Duration::from_secs(1);
     let mut last_refresh = Instant::now();
     let mut rejected: Option<Arc<AppConfig>> = None;
     loop {
@@ -5275,16 +5295,29 @@ async fn routing_owner_loop(
                     if request.is_none() { bail!("Reload request channel closed unexpectedly"); }
                     true
                 }
+                _ = async {
+                    if let Some(at) = retry_at {
+                        tokio::time::sleep_until(at).await;
+                        // A detached native worker may still own the permit.
+                        // Wait without starting more workers or logging a
+                        // new timeout every ten seconds during an outage.
+                        let _idle = context.config_reader.capacity.acquire().await;
+                    }
+                }, if retry_at.is_some() => true,
                 // Rejected edits must not buy another full refresh interval.
                 _ = tokio::time::sleep(delay.saturating_sub(last_refresh.elapsed())) => false,
             }
         };
         let cfg = if reload {
-            let Ok(Some((requested, _))) = context
+            retry_at = None;
+            let prepared = context
                 .config_reader
                 .prepare_reload(old.clone(), path.clone(), None)
-                .await
-            else {
+                .await;
+            let Ok(Some((requested, _))) = prepared else {
+                if prepared.as_ref().is_err_and(retryable_config_io) {
+                    retry_at = Some(Instant::now() + retry_delay);
+                }
                 metrics::record_config_reload(false);
                 context.runtime.record_reload_rejected().await;
                 continue;
@@ -5325,28 +5358,28 @@ async fn routing_owner_loop(
             Ok(lock) => lock,
             Err(error) => {
                 tracing::warn!(%error, "Routing publication waiting for config mutation");
-                // A writer may legitimately hold the directory longer than a
-                // single CLI lock budget. Preserve its reload notification.
-                pending_reload = reload
-                    && error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|cause| cause.kind() == std::io::ErrorKind::WouldBlock);
+                if reload && retryable_config_io(&error) {
+                    retry_at = Some(Instant::now() + retry_delay);
+                }
                 continue;
             }
         };
         // The caller retains the mutation lock until this read is accepted or
         // rejected. A timed-out worker only owns its captured inputs and can
         // never publish a late result or retain the transaction lock.
-        let Ok(latest) = context
+        let latest = context
             .config_reader
             .prepare_reload(
                 old.clone(),
                 path.clone(),
                 Some(mutation.detached_read_path()),
             )
-            .await
-        else {
+            .await;
+        let Ok(latest) = latest else {
             if reload {
+                if latest.as_ref().is_err_and(retryable_config_io) {
+                    retry_at = Some(Instant::now() + retry_delay);
+                }
                 metrics::record_config_reload(false);
                 context.runtime.record_reload_rejected().await;
             }
@@ -10720,6 +10753,23 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn transient_reload_reads_retry_but_invalid_edits_wait_for_a_new_save() -> Result<()> {
+        for code in [libc::EIO, libc::ESTALE, libc::ETIMEDOUT, libc::EAGAIN] {
+            let error = anyhow::Error::from(std::io::Error::from_raw_os_error(code))
+                .context("Failed reading config");
+            assert!(retryable_config_io(&error));
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let old = startup_admission_config();
+        for invalid in ["[unclosed", "proxies = []"] {
+            std::fs::write(&path, invalid)?;
+            assert!(prepare_config_reload(&old, &path, &path)?.is_none());
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn reload_pins_owned_socket_and_firewall_identity_but_applies_live_settings() {
         let dir = tempfile::tempdir().unwrap();
@@ -10746,7 +10796,10 @@ mod tests {
         requested.settings.metrics_enabled = !original.settings.metrics_enabled;
         requested.settings.dns_refresh_secs = 900;
         std::fs::write(&path, toml::to_string(&requested).unwrap()).unwrap();
-        let applied = prepare_config_reload(&original, &path, &path).unwrap().0;
+        let applied = prepare_config_reload(&original, &path, &path)
+            .unwrap()
+            .unwrap()
+            .0;
         assert_eq!(applied.settings.listen_port, original.settings.listen_port);
         assert_eq!(applied.settings.chain_name, original.settings.chain_name);
         assert_eq!(applied.settings.ipset_name, original.settings.ipset_name);

@@ -131,8 +131,8 @@ fn read_stderr(path: &Path) -> String {
 
 // A regular file can still stall inside a filesystem read after validation.
 // This preload fixture affects only the spawned daemon: the test arms one
-// exact inode, waits for its actual read entry, and never releases that call.
-// The daemon's own startup/shutdown budgets must therefore end the process.
+// exact inode and waits for its actual read entry. Only recovery tests supply
+// a release marker. All other stalls last until the process exits.
 const STALLED_REGULAR_READ_SHIM: &str = r#"
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -160,6 +160,7 @@ ssize_t read(int fd, void *buffer, size_t count) {
     const char *armed = getenv("RUST_PROXY_STALLED_READ_ARMED");
     const char *entered = getenv("RUST_PROXY_STALLED_READ_ENTERED");
     const char *locked_directory = getenv("RUST_PROXY_STALLED_READ_LOCKED_DIRECTORY");
+    const char *release = getenv("RUST_PROXY_STALLED_READ_RELEASE");
     struct stat actual;
     struct stat expected;
     if (count > 0 && target && armed && entered && access(armed, F_OK) == 0 &&
@@ -195,6 +196,15 @@ ssize_t read(int fd, void *buffer, size_t count) {
                 return -1;
             }
             close(marker);
+        }
+        if (release) {
+            // The caller restores the filesystem without touching the
+            // watched configuration or sending the daemon another signal.
+            while (access(release, F_OK) != 0) {
+                usleep(10000);
+            }
+            errno = saved_errno;
+            return next_read ? next_read(fd, buffer, count) : syscall(SYS_read, fd, buffer, count);
         }
         errno = saved_errno;
         // Handled SIGTERM/SIGINT may interrupt pause, but cannot complete
@@ -282,6 +292,7 @@ impl StalledRegularRead {
             .env("LD_PRELOAD", stalled_regular_read_library()?)
             .env("RUST_PROXY_STALLED_READ_TARGET", &self.target)
             .env("RUST_PROXY_STALLED_READ_ARMED", &self.armed)
+            .env_remove("RUST_PROXY_STALLED_READ_RELEASE")
             .env("RUST_PROXY_STALLED_READ_ENTERED", &self.entered);
         if let Some(directory) = &self.locked_directory {
             command.env("RUST_PROXY_STALLED_READ_LOCKED_DIRECTORY", directory);
@@ -1259,6 +1270,135 @@ async fn stalled_config_reload_preserves_traffic_and_cancels_before_cleanup() ->
         })?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn timed_out_reload_applies_proxy_change_after_reader_recovers() -> Result<()> {
+    recover_timed_out_reload(false).await
+}
+
+#[tokio::test]
+async fn timed_out_locked_reload_honors_disable_after_reader_recovers() -> Result<()> {
+    recover_timed_out_reload(true).await
+}
+
+async fn recover_timed_out_reload(locked_disable: bool) -> Result<()> {
+    async fn echo(address: std::net::SocketAddr) -> Result<()> {
+        let mut stream = TcpStream::connect(address).await?;
+        stream.write_all(PAYLOAD).await?;
+        let mut echoed = vec![0; PAYLOAD.len()];
+        tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut echoed)).await??;
+        anyhow::ensure!(echoed == PAYLOAD, "reload changed tunnel bytes");
+        Ok(())
+    }
+
+    require_non_root();
+    let applied = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let requested = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let listen_port = free_listen_port();
+    let home = write_test_config(applied.port, listen_port)?;
+    let root = home._temp.path();
+    let path = root.join(".config/rust_proxy/config.toml");
+    let mut stalled = StalledRegularRead::new(&path);
+    let original = std::fs::read_to_string(&path)?;
+    let next = if locked_disable {
+        stalled.locked_directory = Some(path.parent().context("config parent")?.to_path_buf());
+        format!("{original}routing_enabled = false\n")
+    } else {
+        original.replace(
+            &format!("http://127.0.0.1:{}", applied.port),
+            &format!("http://127.0.0.1:{}", requested.port),
+        )
+    };
+    anyhow::ensure!(next != original, "fixture did not change routing intent");
+    let staged = root.join("next.toml");
+    std::fs::write(&staged, &next)?;
+    let release = root.join("release");
+    let stderr_path = root.join("reload-recovery.stderr.log");
+    let mut command = daemon_command(&home, true, &stderr_path)?;
+    stalled.configure(&mut command)?;
+    let mut child = command
+        .env("RUST_PROXY_STALLED_READ_RELEASE", &release)
+        .spawn()?;
+    let result: Result<()> = async {
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], listen_port));
+        wait_for_listener(address, &home, &mut child).await?;
+        stalled.arm()?;
+        // A single atomic save is the only trigger. DNS refresh is an hour away.
+        std::fs::rename(staged, &path)?;
+        stalled
+            .wait_until_entered(&mut child, Duration::from_secs(5))
+            .await?;
+        tokio::time::timeout(Duration::from_secs(12), async {
+            while !read_stderr(&stderr_path)
+                .contains("Config reload exceeded its ten-second configuration I/O budget")
+            {
+                anyhow::ensure!(child.try_wait()?.is_none(), "daemon exited during reload");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .context("stalled reload never reached its deadline")??;
+        let before = applied.request_count();
+        echo(address).await?;
+        anyhow::ensure!(
+            applied.request_count() > before && requested.request_count() == 0,
+            "timed-out reload replaced the working route"
+        );
+
+        // This marker is outside the subscribed configuration directory.
+        std::fs::write(release, b"resume")?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    anyhow::ensure!(
+                        locked_disable && status.success(),
+                        "unexpected exit: {status}"
+                    );
+                    break;
+                }
+                if !locked_disable
+                    && read_stderr(&stderr_path).contains("Configuration hot-reloaded")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .context("daemon lost the pending edit after a transient read stall")??;
+        if locked_disable {
+            anyhow::ensure!(
+                TcpStream::connect(address).await.is_err(),
+                "disabled listener still active"
+            );
+            anyhow::ensure!(
+                read_stderr(&stderr_path).contains("test mode: skipping iptables cleanup"),
+                "disable skipped normal routing cleanup"
+            );
+        } else {
+            let before = applied.request_count();
+            echo(address).await?;
+            anyhow::ensure!(
+                requested.request_count() == 1 && applied.request_count() == before,
+                "new tunnel did not use the requested proxy"
+            );
+            graceful_shutdown(&mut child)?;
+        }
+        anyhow::ensure!(
+            std::fs::read_to_string(&path)? == next,
+            "pending edit was rewritten"
+        );
+        Ok(())
+    }
+    .await;
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result.with_context(|| read_stderr(&stderr_path))
 }
 
 #[tokio::test]

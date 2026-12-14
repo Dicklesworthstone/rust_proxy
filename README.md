@@ -380,6 +380,13 @@ resolve and verify the applied routes. The daemon retries the pending change
 after refresh, so a DNS outage can clear without another edit or signal.
 Until then, `status` keeps reporting the rejected reload even as the routing
 generation advances.
+
+If a configuration read times out or its filesystem returns a transient I/O
+error, the daemon keeps one pending reload. It waits for the previous reader
+to finish and rereads the current file, including any newer changes. A saved
+disable request can therefore take effect after storage recovers without
+another edit or signal. Invalid TOML still requires a corrected file.
+
 Configuration inputs must be regular UTF-8 files of at most 32 MiB. Symlinks
 to regular files remain supported. FIFOs, devices, directories, and oversized
 inputs are rejected; a FIFO without a writer cannot block the reload owner
