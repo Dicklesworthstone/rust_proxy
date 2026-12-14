@@ -357,10 +357,25 @@ process handle. A stale pidfile cannot cause an unrelated process to be signaled
 
 ```bash
 sudo rust_proxy reload
+sudo rust_proxy reload --wait --timeout-secs 30
 ```
 
-The response confirms `signal_sent`; inspect `status` for the actual reload
-result. Explicit CLI reload requires Linux pidfd support (Linux 5.3 or newer).
+By default the command returns once the signal is sent. Add `--wait` to
+return success only after the same daemon confirms that it applied the
+reload. The response includes `result`, the configuration and routing
+generations, and `pending_restart_fields`. A rejected reload leaves the
+previous generation serving traffic and returns a nonzero exit status.
+
+The wait starts after signaling and defaults to 30 seconds. Set
+`--timeout-secs` to a value from 1 to 3600 with `--wait`. A timeout leaves
+the daemon free to complete its work. A daemon that stops before publishing
+an acknowledgment, including after an explicit disable, cannot confirm
+success. Both cases return nonzero with `signal_sent` still true.
+
+The daemon records the SIGHUP receipt time on the boot clock. Earlier
+signals, file watcher events and periodic DNS refreshes cannot satisfy a
+new wait. Concurrent signals may coalesce into one reload. Explicit CLI
+reload requires Linux pidfd support (Linux 5.3 or newer).
 
 Relative and absolute paths, directory aliases, and file symlinks that resolve
 to the same configuration identify the same running daemon. A different file

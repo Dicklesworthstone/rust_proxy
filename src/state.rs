@@ -279,10 +279,36 @@ pub struct AppliedRoutingSnapshot {
     pub pending_restart_fields: Vec<String>,
     pub last_reload_result: String,
     pub last_reload_at: Option<DateTime<Utc>>,
+    /// Watcher reloads and DNS refreshes must not acknowledge SIGHUP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_signal_reload: Option<SignalReload>,
     pub ipset_entry_count: usize,
     pub sources: Vec<RoutingSourceSnapshot>,
     #[serde(default)]
     pub route_inventory_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignalReload {
+    pub received_boot_nanos: u64,
+    pub applied: bool,
+    pub config_generation: u64,
+    pub routing_generation: u64,
+    pub pending_restart_fields: Vec<String>,
+}
+
+impl AppliedRoutingSnapshot {
+    fn acknowledge_signal(&mut self, received: Option<u64>, applied: bool) {
+        if let Some(received_boot_nanos) = received {
+            self.last_signal_reload = Some(SignalReload {
+                received_boot_nanos,
+                applied,
+                config_generation: self.config_generation,
+                routing_generation: self.routing_generation,
+                pending_restart_fields: self.pending_restart_fields.clone(),
+            });
+        }
+    }
 }
 
 fn display_health_origin(raw: &str) -> String {
@@ -679,10 +705,58 @@ fn configuration_identity_path(path: &Path) -> Result<PathBuf> {
     }
 }
 
+pub struct ReloadRequest {
+    pub identity: ProcessIdentity,
+    sent_after_boot_nanos: u64,
+    config_path: PathBuf,
+}
+
+impl ReloadRequest {
+    /// Use the daemon's receipt clock, not the time a snapshot was written.
+    /// A signal already being processed or an unrelated watcher publication
+    /// can finish after this command starts without satisfying its request.
+    fn acknowledged(&self, observation: RuntimeObservation) -> Result<Option<SignalReload>> {
+        let ready = observation.ready();
+        let Some(snapshot) = observation.snapshot else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            snapshot.identity == self.identity && snapshot.config_path == self.config_path,
+            "Daemon identity or configuration changed while waiting for reload"
+        );
+        anyhow::ensure!(
+            !matches!(observation.status.as_str(), "dead" | "stopped"),
+            "Daemon stopped before confirming the reload"
+        );
+        Ok(snapshot.applied.last_signal_reload.filter(|ack| {
+            ready
+                && ack.received_boot_nanos > self.sent_after_boot_nanos
+                && ack.received_boot_nanos <= snapshot.captured_boot_nanos
+                && ack.config_generation <= snapshot.applied.config_generation
+                && ack.routing_generation <= snapshot.applied.routing_generation
+        }))
+    }
+
+    pub async fn wait(&self, path: &Path) -> Result<SignalReload> {
+        loop {
+            // Bound the caller's wait even if the native observation stalls.
+            // There is never more than one outstanding reader per invocation.
+            let path = path.to_path_buf();
+            let observation = tokio::task::spawn_blocking(move || observe_runtime(&path))
+                .await
+                .context("Reload observation worker failed")?;
+            if let Some(ack) = self.acknowledged(observation)? {
+                return Ok(ack);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
 /// Signal only the process identified by a fresh, config-bound runtime
 /// snapshot. A numeric pidfile alone cannot distinguish a recycled PID from
 /// the daemon that originally wrote it.
-pub fn request_runtime_reload(config_path: &Path) -> Result<u32> {
+pub fn request_runtime_reload(config_path: &Path) -> Result<ReloadRequest> {
     let observation = observe_runtime(config_path);
     anyhow::ensure!(
         observation.ready(),
@@ -693,8 +767,13 @@ pub fn request_runtime_reload(config_path: &Path) -> Result<u32> {
     let snapshot = observation
         .snapshot
         .context("Ready daemon observation has no runtime snapshot")?;
+    let sent_after_boot_nanos = boot_time_nanos()?;
     signal_identified_process(&snapshot.identity, libc::SIGHUP)?;
-    Ok(snapshot.identity.pid)
+    Ok(ReloadRequest {
+        identity: snapshot.identity,
+        sent_after_boot_nanos,
+        config_path: snapshot.config_path,
+    })
 }
 
 fn signal_identified_process(identity: &ProcessIdentity, signal: libc::c_int) -> Result<()> {
@@ -1251,6 +1330,8 @@ impl StateStore {
 struct RuntimeStateInner {
     // In-flight connections pin their generation, including its target and source lists.
     applied: Option<Arc<AppliedRoutingSnapshot>>,
+    queued_sighup: Option<u64>,
+    staging_sighup: Option<u64>,
     routing_inventory: Option<Arc<crate::routing::AppliedRouteInventory>>,
     ready: bool,
     observation_sequence: u64,
@@ -1299,6 +1380,8 @@ impl RuntimeState {
             emit_degradation_events: true,
             inner: Arc::new(RwLock::new(RuntimeStateInner {
                 applied: None,
+                queued_sighup: None,
+                staging_sighup: None,
                 routing_inventory: None,
                 ready: false,
                 observation_sequence: 0,
@@ -1331,6 +1414,20 @@ impl RuntimeState {
             .context("Runtime configuration not initialized")
     }
 
+    pub async fn queue_sighup(&self, received_boot_nanos: u64) {
+        self.inner.write().await.queued_sighup = Some(received_boot_nanos);
+    }
+
+    pub async fn begin_reload(&self) {
+        // A newer edit can supersede an in-progress stage. Carry its signal
+        // to the replacement stage, but never attach a signal that arrived
+        // during publication to a configuration read before its arrival.
+        let mut inner = self.inner.write().await;
+        if let Some(received) = inner.queued_sighup.take() {
+            inner.staging_sighup = Some(received);
+        }
+    }
+
     pub async fn record_applied_config(
         &self,
         config: &crate::config::AppConfig,
@@ -1354,7 +1451,7 @@ impl RuntimeState {
         let mut inner = self.inner.write().await;
         let previous = inner.applied.as_ref();
         let first = previous.is_none();
-        inner.applied = Some(Arc::new(AppliedRoutingSnapshot {
+        let mut next = AppliedRoutingSnapshot {
             config: projected,
             config_generation: previous
                 .map_or(0, |previous| previous.config_generation)
@@ -1376,18 +1473,26 @@ impl RuntimeState {
             } else {
                 previous.and_then(|previous| previous.last_reload_at)
             },
+            last_signal_reload: previous.and_then(|previous| previous.last_signal_reload.clone()),
             ipset_entry_count,
             sources,
             route_inventory_available: routing_inventory.is_some(),
-        }));
+        };
+        if reload {
+            next.acknowledge_signal(inner.staging_sighup.take(), true);
+        }
+        inner.applied = Some(Arc::new(next));
         inner.routing_inventory = routing_inventory.map(Arc::new);
     }
 
     pub async fn record_reload_rejected(&self) {
-        if let Some(applied) = &mut self.inner.write().await.applied {
+        let mut inner = self.inner.write().await;
+        let received = inner.staging_sighup.take();
+        if let Some(applied) = &mut inner.applied {
             let applied = Arc::make_mut(applied);
             applied.last_reload_result = "rejected".into();
             applied.last_reload_at = Some(Utc::now());
+            applied.acknowledge_signal(received, false);
         }
     }
 
@@ -2347,6 +2452,57 @@ mod tests {
                 true,
             )
             .await
+    }
+
+    #[tokio::test]
+    async fn signal_ack_follows_the_read_that_started_after_receipt() -> Result<()> {
+        let runtime = RuntimeState::new(None);
+        let apply = async |reload| {
+            runtime
+                .record_applied_config(&Default::default(), Vec::new(), Vec::new(), 0, reload, None)
+                .await;
+        };
+        apply(false).await;
+        // A watcher read already in flight cannot satisfy a subsequent signal.
+        runtime.begin_reload().await;
+        runtime.queue_sighup(10).await;
+        apply(true).await;
+        let snapshot = async || runtime.inner.read().await.applied.clone().unwrap();
+        assert!(snapshot().await.last_signal_reload.is_none());
+
+        runtime.begin_reload().await;
+        // The signaled stage was superseded by a newer edit before publication.
+        runtime.begin_reload().await;
+        runtime.queue_sighup(20).await;
+        runtime.record_reload_rejected().await;
+        let rejected = snapshot().await;
+        let ack = rejected.last_signal_reload.as_ref().unwrap();
+        assert_eq!(ack.received_boot_nanos, 10);
+        assert!(!ack.applied);
+        assert_eq!(ack.config_generation, 2);
+
+        // A periodic verification cannot acknowledge an outstanding signal.
+        apply(false).await;
+        assert_eq!(
+            snapshot()
+                .await
+                .last_signal_reload
+                .as_ref()
+                .unwrap()
+                .received_boot_nanos,
+            10
+        );
+        runtime.begin_reload().await;
+        apply(true).await;
+        runtime.begin_reload().await;
+        runtime.record_reload_rejected().await;
+        let current = snapshot().await;
+        let ack = current.last_signal_reload.as_ref().unwrap();
+        assert_eq!(current.last_reload_result, "rejected");
+        assert!(ack.applied);
+        assert_eq!(ack.config_generation, 3);
+        assert_eq!(ack.received_boot_nanos, 20);
+        Ok(())
     }
 
     #[tokio::test]

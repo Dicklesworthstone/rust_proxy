@@ -382,6 +382,163 @@ async fn reload_cli_uses_live_identity_and_rejects_stale_or_foreign_snapshots() 
     Ok(())
 }
 
+async fn reload_with_wait(
+    home: &ReloadHome,
+    state_dir: &Path,
+    pid: u32,
+    timeout_secs: u64,
+    expected: &str,
+) -> Result<serde_json::Value> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(timeout_secs + 3),
+        tokio::process::Command::new(proxy_binary())
+            .args(["reload", "--wait", "--timeout-secs"])
+            .arg(timeout_secs.to_string())
+            .env("RUST_PROXY_CONFIG", &home.config_path)
+            .env("RUST_PROXY_STATE_DIR", state_dir)
+            .env_remove("RUST_PROXY_OUTPUT_FORMAT")
+            .env_remove("TOON_DEFAULT_FORMAT")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("reload --wait did not honor its deadline")??;
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("reload --wait returned invalid JSON: {output:?}"))?;
+    assert_eq!(reply["signal_sent"], true, "{reply}");
+    assert_eq!(reply["pid"], pid, "{reply}");
+    assert_eq!(reply["result"], expected, "{reply}");
+    assert_eq!(output.status.success(), expected == "applied", "{reply}");
+    if expected != "timeout" {
+        // A watch event can commit a different generation before status is
+        // read. Match the signal-specific observation in the live heartbeat.
+        let status = reload_fields_status(home)?;
+        let ack = &status["daemon"]["snapshot"]["applied"]["last_signal_reload"];
+        assert_eq!(ack["applied"], expected == "applied");
+        assert_eq!(
+            reply["pending_restart_fields"],
+            ack["pending_restart_fields"]
+        );
+        for key in [
+            "received_boot_nanos",
+            "config_generation",
+            "routing_generation",
+        ] {
+            assert!(reply[key].is_u64(), "{key}: {reply}");
+            assert_eq!(reply[key], ack[key], "{key}: {ack}");
+        }
+    }
+    Ok(reply)
+}
+
+#[tokio::test]
+async fn reload_wait_distinguishes_each_signal_from_previous_and_watcher_results() -> Result<()> {
+    require_non_root();
+    let alpha = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let beta = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    let home = write_test_config(alpha.port, port, "alpha")?;
+    let state_dir = home.temp.path().join(".state/rust_proxy");
+    let mut child = reload_fields_spawn(&home)?;
+    let pid = child.0.id();
+    let address = ([127, 0, 0, 1], port).into();
+    let mut baseline = reload_fields_wait(&home, &mut child, |_| true).await?;
+    reload_fields_traffic(address, &[(&alpha, 2), (&beta, 0)], "before wait").await?;
+
+    // The listener is already bound, so the newly allocated port is distinct.
+    // Its pending restart must not prevent the live upstream change.
+    let pending_port = free_listen_port();
+    assert_ne!(pending_port, port);
+    let staged = home.config_path.with_extension("new");
+    std::fs::write(&staged, render_config(beta.port, pending_port, "beta"))?;
+    std::fs::rename(&staged, &home.config_path)?;
+    for phase in ["saved proxy", "unchanged configuration"] {
+        let before = &baseline["daemon"]["snapshot"];
+        let reply = reload_with_wait(&home, &state_dir, pid, 5, "applied").await?;
+        assert_eq!(
+            reply["pending_restart_fields"],
+            serde_json::json!(["listen_port"])
+        );
+        for key in ["config_generation", "routing_generation"] {
+            let generation = before["applied"][key].as_u64().context("live generation")?;
+            assert!(
+                reply[key].as_u64().is_some_and(|next| next > generation),
+                "{phase}: {reply}"
+            );
+        }
+        let captured = before["captured_boot_nanos"]
+            .as_u64()
+            .context("heartbeat time")?;
+        assert!(reply["received_boot_nanos"]
+            .as_u64()
+            .is_some_and(|time| time > captured));
+        // No polling for working traffic after the command returns.
+        reload_fields_traffic(address, &[(&alpha, 0), (&beta, 2)], phase).await?;
+        baseline = reload_fields_status(&home)?;
+    }
+
+    // First let the watcher reject the invalid file. Neither that rejection
+    // nor an earlier rejected signal can acknowledge a new request.
+    std::fs::write(&staged, "active_proxy = [")?;
+    std::fs::rename(staged, &home.config_path)?;
+    let rejected = reload_fields_wait(&home, &mut child, |status| {
+        status["daemon"]["snapshot"]["applied"]["last_reload_result"] == "rejected"
+    })
+    .await?;
+    let snapshot = &rejected["daemon"]["snapshot"];
+    let mut previous = snapshot["captured_boot_nanos"]
+        .as_u64()
+        .context("watcher rejection time")?;
+    for _ in 0..2 {
+        let reply = reload_with_wait(&home, &state_dir, pid, 5, "rejected").await?;
+        assert_eq!(
+            reply["pending_restart_fields"],
+            serde_json::json!(["listen_port"])
+        );
+        let received = reply["received_boot_nanos"]
+            .as_u64()
+            .context("signal receipt")?;
+        assert!(received > previous, "reused a stale rejection: {reply}");
+        previous = received;
+        for key in ["config_generation", "routing_generation"] {
+            assert_eq!(reply[key], snapshot["applied"][key], "{reply}");
+        }
+        reload_fields_traffic(address, &[(&alpha, 0), (&beta, 2)], "after rejection").await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reload_wait_times_out_when_a_fresh_snapshot_never_advances() -> Result<()> {
+    require_non_root();
+    let proxy = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let port = free_listen_port();
+    let home = write_test_config(proxy.port, port, "wait-timeout")?;
+    let mut child = reload_fields_spawn(&home)?;
+    let pid = child.0.id();
+    reload_fields_wait(&home, &mut child, |_| true).await?;
+    let live = home.temp.path().join(".state/rust_proxy");
+    let previous = reload_with_wait(&home, &live, pid, 5, "applied").await?;
+    let generation = previous["config_generation"]
+        .as_u64()
+        .context("applied generation")?;
+
+    // Preserve the real process and listener identity, with an earlier
+    // success, but withhold the next heartbeat from this CLI invocation.
+    let frozen = home.temp.path().join("frozen");
+    std::fs::create_dir(&frozen)?;
+    std::fs::copy(live.join("runtime.json"), frozen.join("runtime.json"))?;
+    let started = tokio::time::Instant::now();
+    reload_with_wait(&home, &frozen, pid, 1, "timeout").await?;
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    reload_fields_wait(&home, &mut child, |status| {
+        reload_fields_generation(status).is_ok_and(|next| next > generation)
+    })
+    .await?;
+    tunnel_attempt(([127, 0, 0, 1], port).into()).await?;
+    Ok(())
+}
+
 /// Operational identity must refer to the same configuration through every
 /// equivalent spelling, while still refusing a different file with equal bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

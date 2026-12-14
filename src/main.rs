@@ -119,7 +119,14 @@ enum Commands {
         action: ServiceAction,
     },
     /// Reload configuration of the running daemon (sends SIGHUP)
-    Reload,
+    Reload {
+        /// Wait for the identified daemon to apply or reject the signaled reload
+        #[arg(long)]
+        wait: bool,
+        /// Seconds to wait after signaling (default 30)
+        #[arg(long, requires = "wait", value_parser = clap::value_parser!(u64).range(1..=3600))]
+        timeout_secs: Option<u64>,
+    },
     /// Run transparent proxy daemon (requires sudo)
     Daemon,
     /// Show current status
@@ -515,9 +522,13 @@ async fn async_main() -> Result<()> {
             service_cmd(action, &output)?
         }
         Commands::Daemon => run_daemon().await?,
-        Commands::Reload => {
+        Commands::Reload { wait, timeout_secs } => {
             let output = OutputDispatcher::from_flags(false, false, None);
-            reload_cmd(&output)?
+            reload_cmd(
+                &output,
+                wait.then(|| Duration::from_secs(timeout_secs.unwrap_or(30))),
+            )
+            .await?
         }
         Commands::Status(args) => {
             let output =
@@ -1899,19 +1910,55 @@ fn cleanup_action(
     }
 }
 
-fn reload_cmd(output: &OutputDispatcher) -> Result<()> {
-    match state::request_runtime_reload(&config::config_path()?) {
-        Ok(pid) => {
-            output.print_json(&serde_json::json!({
-                "signal_sent": true,
-                "pid": pid,
-                "message": "Reload signal sent; check status for the reload result",
-            }));
-            Ok(())
-        }
+async fn reload_cmd(output: &OutputDispatcher, wait: Option<Duration>) -> Result<()> {
+    let path = config::config_path()?;
+    let request = match state::request_runtime_reload(&path) {
+        Ok(request) => request,
         Err(error) => {
             output.print_json(&serde_json::json!({
                 "signal_sent": false,
+                "reason": error.to_string(),
+            }));
+            return Err(error);
+        }
+    };
+    let pid = request.identity.pid;
+    let Some(wait) = wait else {
+        output.print_json(&serde_json::json!({
+            "signal_sent": true,
+            "pid": pid,
+            "message": "Reload signal sent; check status for the reload result",
+        }));
+        return Ok(());
+    };
+    let response = tokio::time::timeout(wait, request.wait(&path))
+        .await
+        .context("Timed out waiting for reload acknowledgement")
+        .and_then(|response| response);
+    match response {
+        Ok(ack) => {
+            output.print_json(&serde_json::json!({
+                "signal_sent": true,
+                "pid": pid,
+                "result": if ack.applied { "applied" } else { "rejected" },
+                "received_boot_nanos": ack.received_boot_nanos,
+                "config_generation": ack.config_generation,
+                "routing_generation": ack.routing_generation,
+                "pending_restart_fields": ack.pending_restart_fields,
+            }));
+            anyhow::ensure!(ack.applied, "Daemon rejected the requested configuration");
+            Ok(())
+        }
+        Err(error) => {
+            let result = if error.is::<tokio::time::error::Elapsed>() {
+                "timeout"
+            } else {
+                "unconfirmed"
+            };
+            output.print_json(&serde_json::json!({
+                "signal_sent": true,
+                "pid": pid,
+                "result": result,
                 "reason": error.to_string(),
             }));
             Err(error)
@@ -5310,6 +5357,7 @@ async fn routing_owner_loop(
         };
         let cfg = if reload {
             retry_at = None;
+            context.runtime.begin_reload().await;
             let prepared = context
                 .config_reader
                 .prepare_reload(old.clone(), path.clone(), None)
@@ -5360,6 +5408,9 @@ async fn routing_owner_loop(
                 tracing::warn!(%error, "Routing publication waiting for config mutation");
                 if reload && retryable_config_io(&error) {
                     retry_at = Some(Instant::now() + retry_delay);
+                } else if reload {
+                    metrics::record_config_reload(false);
+                    context.runtime.record_reload_rejected().await;
                 }
                 continue;
             }
@@ -6319,6 +6370,10 @@ async fn run_daemon() -> Result<()> {
             }
             _ = sighup.recv() => {
                 tracing::info!("SIGHUP received: reloading configuration");
+                match state::boot_time_nanos() {
+                    Ok(received) => runtime_state.queue_sighup(received).await,
+                    Err(error) => tracing::warn!(%error, "Cannot timestamp reload request"),
+                }
                 let _ = reload_requests.try_send(());
             }
         }
