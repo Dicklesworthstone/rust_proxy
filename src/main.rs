@@ -294,6 +294,54 @@ enum ProxyCmd {
         username_env: Option<String>,
         #[arg(long)]
         password_env: Option<String>,
+        /// Failover priority (lower values are preferred)
+        #[arg(long)]
+        priority: Option<u32>,
+        /// Relative share for weighted routing (default 100)
+        #[arg(long, default_value_t = 100)]
+        weight: u32,
+        /// GET URL to use instead of the default health target
+        #[arg(long)]
+        health_check_url: Option<String>,
+        #[command(flatten)]
+        output: OutputArgs,
+    },
+    /// Update an existing proxy without clearing the active selection
+    Update {
+        id: String,
+        /// Replace the upstream HTTP or HTTPS endpoint
+        #[arg(long)]
+        url: Option<String>,
+        /// Replace the username and stop reading its environment source
+        #[arg(long, conflicts_with = "username_env")]
+        username: Option<String>,
+        /// Replace the password and stop reading its environment source
+        #[arg(long, conflicts_with = "password_env")]
+        password: Option<String>,
+        /// Read the username from this variable and discard its stored value
+        #[arg(long)]
+        username_env: Option<String>,
+        /// Read the password from this variable and discard its stored value
+        #[arg(long)]
+        password_env: Option<String>,
+        /// Remove all credentials, including URL userinfo
+        #[arg(long, conflicts_with_all = ["username", "password", "username_env", "password_env"])]
+        clear_auth: bool,
+        /// Failover priority (lower values are preferred)
+        #[arg(long, conflicts_with = "clear_priority")]
+        priority: Option<u32>,
+        /// Restore default failover priority
+        #[arg(long)]
+        clear_priority: bool,
+        /// Relative share for weighted routing; zero excludes this proxy when positive weights exist
+        #[arg(long)]
+        weight: Option<u32>,
+        /// GET URL to use instead of the default health target
+        #[arg(long, conflicts_with = "clear_health_check_url")]
+        health_check_url: Option<String>,
+        /// Use the configured default health target again
+        #[arg(long)]
+        clear_health_check_url: bool,
         #[command(flatten)]
         output: OutputArgs,
     },
@@ -479,6 +527,7 @@ async fn async_main() -> Result<()> {
         Commands::Proxy { command } => {
             let (ProxyCmd::List(args)
             | ProxyCmd::Add { output: args, .. }
+            | ProxyCmd::Update { output: args, .. }
             | ProxyCmd::Remove { output: args, .. }) = &command;
             let output =
                 OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
@@ -684,6 +733,9 @@ fn proxy_cmd(cmd: ProxyCmd, output: &OutputDispatcher) -> Result<()> {
             password,
             username_env,
             password_env,
+            priority,
+            weight,
+            health_check_url,
             ..
         } => {
             if config.proxies.iter().any(|p| p.id == id) {
@@ -695,16 +747,16 @@ fn proxy_cmd(cmd: ProxyCmd, output: &OutputDispatcher) -> Result<()> {
                 username_env,
                 password_env,
             };
-            let endpoint = util::parse_proxy_url(&url)?;
-            auth.validate_for_storage(endpoint.username, endpoint.password)?;
-            config.proxies.push(ProxyConfig {
+            let proxy = ProxyConfig {
                 id: id.clone(),
                 url,
                 auth,
-                priority: None,
-                health_check_url: None,
-                weight: 100,
-            });
+                priority,
+                health_check_url,
+                weight,
+            };
+            validate_proxy_for_storage(&proxy)?;
+            config.proxies.push(proxy);
             config.save(
                 mutation
                     .as_ref()
@@ -714,6 +766,106 @@ fn proxy_cmd(cmd: ProxyCmd, output: &OutputDispatcher) -> Result<()> {
                 output.print_json(&serde_json::json!({"ok": true, "added": true, "id": id}));
             } else {
                 output.print_plain("Proxy added.");
+            }
+        }
+        ProxyCmd::Update {
+            id,
+            url,
+            username,
+            password,
+            username_env,
+            password_env,
+            clear_auth,
+            priority,
+            clear_priority,
+            weight,
+            health_check_url,
+            clear_health_check_url,
+            ..
+        } => {
+            let proxy = config
+                .proxies
+                .iter_mut()
+                .find(|proxy| proxy.id == id)
+                .with_context(|| format!("Proxy not found: {id}"))?;
+            anyhow::ensure!(
+                url.is_some()
+                    || username.is_some()
+                    || password.is_some()
+                    || username_env.is_some()
+                    || password_env.is_some()
+                    || clear_auth
+                    || priority.is_some()
+                    || clear_priority
+                    || weight.is_some()
+                    || health_check_url.is_some()
+                    || clear_health_check_url,
+                "No proxy changes requested; use --url, credential options, --priority, --weight, or --health-check-url"
+            );
+            let previous = proxy.clone();
+            if let Some(url) = url {
+                proxy.url = url;
+            }
+            if clear_auth {
+                // Validate before removing userinfo so malformed URLs are not
+                // silently repaired. The shared redactor retains host/scheme/port.
+                util::parse_proxy_url(&proxy.url)?;
+                proxy.url = util::redact_proxy_url(&proxy.url);
+                proxy.auth = ProxyAuth::default();
+            } else {
+                if let Some(username) = username {
+                    proxy.auth.username = Some(username);
+                    proxy.auth.username_env = None;
+                }
+                if let Some(password) = password {
+                    proxy.auth.password = Some(password);
+                    proxy.auth.password_env = None;
+                }
+                if let Some(username_env) = username_env {
+                    proxy.auth.username_env = Some(username_env);
+                    proxy.auth.username = None;
+                }
+                if let Some(password_env) = password_env {
+                    proxy.auth.password_env = Some(password_env);
+                    proxy.auth.password = None;
+                }
+            }
+            if clear_priority {
+                proxy.priority = None;
+            } else if let Some(priority) = priority {
+                proxy.priority = Some(priority);
+            }
+            if let Some(weight) = weight {
+                proxy.weight = weight;
+            }
+            if clear_health_check_url {
+                proxy.health_check_url = None;
+            } else if let Some(url) = health_check_url {
+                proxy.health_check_url = Some(url);
+            }
+            validate_proxy_for_storage(proxy)?;
+            let updated = *proxy != previous;
+            if updated {
+                config.save(
+                    mutation
+                        .as_ref()
+                        .context("Missing configuration transaction")?,
+                )?;
+            }
+            if output.mode().is_json() {
+                output.print_json(&serde_json::json!({
+                    "ok": true,
+                    "updated": updated,
+                    "id": id,
+                    "routing_enabled": config.settings.routing_enabled,
+                    "active_proxy": config.active_proxy,
+                }));
+            } else {
+                output.print_plain(if updated {
+                    "Proxy updated. A running daemon will apply the saved change on reload."
+                } else {
+                    "Proxy already has the requested configuration."
+                });
             }
         }
         ProxyCmd::Remove { id, .. } => {
@@ -773,6 +925,15 @@ fn proxy_cmd(cmd: ProxyCmd, output: &OutputDispatcher) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+fn validate_proxy_for_storage(proxy: &ProxyConfig) -> Result<()> {
+    let endpoint = util::parse_proxy_url(&proxy.url)?;
+    proxy
+        .auth
+        .validate_for_storage(endpoint.username, endpoint.password)?;
+    proxy.health_target(&config::HealthCheckTarget::default())?;
     Ok(())
 }
 

@@ -2043,6 +2043,251 @@ async fn proxy_credentials_are_redacted_without_modifying_persisted_configuratio
 }
 
 #[tokio::test]
+async fn proxy_update_preserves_selection_and_rotates_credential_sources_atomically(
+) -> anyhow::Result<()> {
+    let harness = TestHarness::new().await?;
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rust_proxy"))
+            .arg("proxy")
+            .args(args)
+            .env("RUST_PROXY_CONFIG", &harness.config_path)
+            .env("RUST_PROXY_STATE_DIR", &harness.state_dir)
+            .env_remove("RUST_PROXY_OUTPUT_FORMAT")
+            .env_remove("TOON_DEFAULT_FORMAT")
+            .env_remove("RP_UPDATE_SERVICE_USERNAME")
+            .env_remove("RP_UPDATE_SERVICE_PASSWORD")
+            .output()
+    };
+    let added = run(&[
+        "add",
+        "editable",
+        "http://update-url-user:update-url-secret@127.0.0.1:23456",
+        "--priority",
+        "7",
+        "--weight",
+        "4294967295",
+        "--health-check-url",
+        "https://health.invalid/ready?token=update-health-secret",
+        "--json",
+    ])?;
+    assert!(added.status.success());
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&harness.config_path)?)?;
+    assert_eq!(config["proxies"][0]["priority"].as_integer(), Some(7));
+    assert_eq!(
+        config["proxies"][0]["weight"].as_integer(),
+        Some(4294967295)
+    );
+    config["active_proxy"] = "editable".into();
+    config["activation_request"] = "retain-operator-selection".into();
+    std::fs::write(&harness.config_path, toml::to_string(&config)?)?;
+    let previous = config.clone();
+
+    let changed = run(&[
+        "update",
+        "editable",
+        "--url",
+        "https://[::1]:23457",
+        "--username-env",
+        "RP_UPDATE_SERVICE_USERNAME",
+        "--password-env",
+        "RP_UPDATE_SERVICE_PASSWORD",
+        "--priority",
+        "0",
+        "--weight",
+        "0",
+        "--json",
+    ])?;
+    assert!(changed.status.success());
+    let reply: serde_json::Value = serde_json::from_slice(&changed.stdout)?;
+    assert_eq!(reply["updated"], true);
+    assert_eq!(reply["active_proxy"], "editable");
+    assert_eq!(reply["routing_enabled"], true);
+    config = toml::from_str(&std::fs::read_to_string(&harness.config_path)?)?;
+    for field in ["active_proxy", "activation_request", "settings", "targets"] {
+        assert_eq!(config[field], previous[field], "update changed {field}");
+    }
+    let proxy = &config["proxies"][0];
+    assert_eq!(proxy["url"].as_str(), Some("https://[::1]:23457"));
+    assert_eq!(proxy["weight"].as_integer(), Some(0));
+    assert_eq!(proxy["priority"].as_integer(), Some(0));
+    assert_eq!(
+        proxy["health_check_url"],
+        previous["proxies"][0]["health_check_url"]
+    );
+    assert_eq!(
+        proxy["auth"]["username_env"].as_str(),
+        Some("RP_UPDATE_SERVICE_USERNAME")
+    );
+    assert_eq!(
+        proxy["auth"]["password_env"].as_str(),
+        Some("RP_UPDATE_SERVICE_PASSWORD")
+    );
+    assert!(proxy["auth"].get("username").is_none());
+    assert!(proxy["auth"].get("password").is_none());
+
+    let unchanged_bytes = std::fs::read(&harness.config_path)?;
+    let unchanged = run(&["update", "editable", "--weight", "0", "--format", "toon"])?;
+    assert!(unchanged.status.success());
+    let reply: serde_json::Value =
+        toon_rust::try_decode(std::str::from_utf8(&unchanged.stdout)?, None)?.into();
+    assert_eq!(reply["updated"], false);
+    assert_eq!(std::fs::read(&harness.config_path)?, unchanged_bytes);
+
+    let rotated = run(&[
+        "update",
+        "editable",
+        "--username",
+        "update-stored-user",
+        "--password",
+        "update-stored-secret",
+        "--json",
+    ])?;
+    assert!(rotated.status.success());
+    config = toml::from_str(&std::fs::read_to_string(&harness.config_path)?)?;
+    let auth = &config["proxies"][0]["auth"];
+    assert_eq!(auth["password"].as_str(), Some("update-stored-secret"));
+    assert!(auth.get("username_env").is_none());
+    assert!(auth.get("password_env").is_none());
+
+    let cleared = run(&[
+        "update",
+        "editable",
+        "--url",
+        "https://update-url-user:update-url-secret@[::1]:23458",
+        "--clear-auth",
+        "--clear-priority",
+        "--clear-health-check-url",
+        "--json",
+    ])?;
+    assert!(cleared.status.success());
+    config = toml::from_str(&std::fs::read_to_string(&harness.config_path)?)?;
+    let proxy = &config["proxies"][0];
+    assert_eq!(proxy["url"].as_str(), Some("https://[::1]:23458"));
+    assert!(proxy["auth"].as_table().unwrap().is_empty());
+    assert!(proxy.get("priority").is_none());
+    assert!(proxy.get("health_check_url").is_none());
+    for output in [&added, &changed, &unchanged, &rotated, &cleared] {
+        cli_8bnf_clean_output(output);
+        let rendered = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for secret in [
+            "update-url-user",
+            "update-url-secret",
+            "update-stored-user",
+            "update-stored-secret",
+            "update-health-secret",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "proxy edit exposed a credential or health URL"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn proxy_update_rejects_invalid_edits_without_publishing_partial_changes(
+) -> anyhow::Result<()> {
+    let harness = TestHarness::new().await?;
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rust_proxy"))
+            .arg("proxy")
+            .args(args)
+            .env("RUST_PROXY_CONFIG", &harness.config_path)
+            .env("RUST_PROXY_STATE_DIR", &harness.state_dir)
+            .output()
+    };
+    assert!(run(&["add", "editable", "http://127.0.0.1:23456"])?
+        .status
+        .success());
+    let original = std::fs::read(&harness.config_path)?;
+    for args in [
+        vec!["update", "editable"],
+        vec!["update", "missing", "--weight", "5"],
+        vec![
+            "update",
+            "editable",
+            "--url",
+            "localhost:0",
+            "--priority",
+            "5",
+        ],
+        vec![
+            "update",
+            "editable",
+            "--url",
+            "socks5://update-invalid-secret@localhost",
+        ],
+        vec!["update", "editable", "--password", "update-invalid-secret"],
+        vec![
+            "update",
+            "editable",
+            "--username",
+            "user",
+            "--password-env",
+            "BAD=NAME",
+        ],
+        vec![
+            "update",
+            "editable",
+            "--health-check-url",
+            "https://update-invalid-secret@host/path",
+        ],
+        vec![
+            "update",
+            "editable",
+            "--health-check-url",
+            "file:///tmp/update-invalid-secret",
+        ],
+        vec![
+            "update",
+            "editable",
+            "--clear-auth",
+            "--password",
+            "update-invalid-secret",
+        ],
+        vec!["update", "editable", "--priority", "2", "--clear-priority"],
+        vec![
+            "update",
+            "editable",
+            "--health-check-url",
+            "https://host/",
+            "--clear-health-check-url",
+        ],
+        vec!["update", "editable", "--weight", "4294967296"],
+        vec![
+            "add",
+            "bad",
+            "http://localhost:23457",
+            "--health-check-url",
+            "file:///tmp/secret",
+        ],
+    ] {
+        let result = run(&args)?;
+        assert!(!result.status.success(), "invalid proxy edit succeeded");
+        assert_eq!(
+            std::fs::read(&harness.config_path)?,
+            original,
+            "rejected edit changed configuration"
+        );
+        let rendered = format!(
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            !rendered.contains("update-invalid-secret"),
+            "rejected edit exposed credentials"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn proxy_inventory_machine_outputs_and_atomic_endpoint_admission() -> anyhow::Result<()> {
     let harness = TestHarness::new().await?;
     // Keep credential-bearing arguments out of the test harness's command log.

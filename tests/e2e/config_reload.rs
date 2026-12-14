@@ -267,6 +267,114 @@ fn reload_fields_generation(status: &serde_json::Value) -> Result<u64> {
 }
 
 #[tokio::test]
+async fn proxy_update_rotates_authenticated_endpoint_without_stopping_existing_tunnels(
+) -> Result<()> {
+    use base64::Engine as _;
+
+    require_non_root();
+    let alpha = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
+    let beta = MockProxy::new(
+        0,
+        MockBehavior::AuthenticatedTunnelEcho {
+            token: base64::engine::general_purpose::STANDARD
+                .encode("live-update-user:live-update-secret"),
+        },
+    )
+    .await?;
+    let port = free_listen_port();
+    let home = write_test_config(alpha.port, port, "editable")?;
+    let mut child = reload_fields_spawn(&home)?;
+    let pid = child.0.id();
+    let address = ([127, 0, 0, 1], port).into();
+    wait_for_listener(address, &home, &mut child).await?;
+    reload_fields_traffic(address, &[(&alpha, 2), (&beta, 0)], "before proxy update").await?;
+
+    // This tunnel must remain on its originally admitted endpoint after the
+    // new endpoint starts receiving subsequent connections.
+    let mut established = TcpStream::connect(address).await?;
+    established.write_all(PAYLOAD).await?;
+    let mut echoed = vec![0; PAYLOAD.len()];
+    tokio::time::timeout(Duration::from_secs(3), established.read_exact(&mut echoed)).await??;
+    assert_eq!(echoed, PAYLOAD);
+
+    let updated_url = format!("http://127.0.0.1:{}", beta.port);
+    let state_dir = home.temp.path().join(".state/rust_proxy");
+    let changed = Command::new(proxy_binary())
+        .args([
+            "proxy",
+            "update",
+            "editable",
+            "--url",
+            &updated_url,
+            "--username",
+            "live-update-user",
+            "--password",
+            "live-update-secret",
+            "--priority",
+            "2",
+            "--weight",
+            "500",
+            "--json",
+        ])
+        .env("RUST_PROXY_CONFIG", &home.config_path)
+        .env("RUST_PROXY_STATE_DIR", &state_dir)
+        .output()?;
+    assert!(changed.status.success(), "proxy update command failed");
+    let reply: serde_json::Value = serde_json::from_slice(&changed.stdout)?;
+    assert_eq!(reply["updated"], true);
+    assert_eq!(reply["active_proxy"], "editable");
+    assert_eq!(reply["routing_enabled"], true);
+    reload_with_wait(&home, &state_dir, pid, 5, "applied").await?;
+    let status = reload_fields_wait(&home, &mut child, |status| {
+        status["daemon"]["snapshot"]["applied"]["config"]["proxies"][0]["url"] == updated_url
+    })
+    .await?;
+    let applied = &status["daemon"]["snapshot"]["applied"]["config"];
+    assert_eq!(applied["active_proxy"], "editable");
+    assert_eq!(applied["proxies"][0]["weight"], 500);
+    assert_eq!(applied["proxies"][0]["priority"], 2);
+    reload_fields_traffic(
+        address,
+        &[(&alpha, 0), (&beta, 3)],
+        "updated authenticated endpoint",
+    )
+    .await?;
+    established.write_all(PAYLOAD).await?;
+    tokio::time::timeout(Duration::from_secs(3), established.read_exact(&mut echoed)).await??;
+    assert_eq!(echoed, PAYLOAD, "update interrupted an existing tunnel");
+
+    let saved = std::fs::read(&home.config_path)?;
+    let rejected = Command::new(proxy_binary())
+        .args(["proxy", "update", "editable", "--url", "http://invalid:0"])
+        .env("RUST_PROXY_CONFIG", &home.config_path)
+        .env("RUST_PROXY_STATE_DIR", &state_dir)
+        .output()?;
+    assert!(!rejected.status.success());
+    assert_eq!(std::fs::read(&home.config_path)?, saved);
+    reload_fields_traffic(
+        address,
+        &[(&alpha, 0), (&beta, 2)],
+        "rejected endpoint update",
+    )
+    .await?;
+    assert_alive(&mut child.0, "after proxy updates");
+    let observed = format!(
+        "{}{}{}{}",
+        status,
+        read_stderr(&home.temp.path().join("fields-daemon.stderr.log")),
+        String::from_utf8_lossy(&changed.stdout),
+        String::from_utf8_lossy(&changed.stderr)
+    );
+    assert!(!observed.contains("live-update-user"));
+    assert!(!observed.contains("live-update-secret"));
+    drop(established);
+    // SAFETY: ChildGuard retains this exact live child until it is reaped.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) }, 0);
+    wait_for_proxy_removal_shutdown(&mut child, address).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn reload_cli_uses_live_identity_and_rejects_stale_or_foreign_snapshots() -> Result<()> {
     require_non_root();
     let proxy = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
