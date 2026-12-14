@@ -27,9 +27,8 @@ pub(crate) fn excludes_zero_weight(strategy: LoadBalanceStrategy, proxies: &[Pro
     strategy == LoadBalanceStrategy::Weighted && proxies.iter().any(|proxy| proxy.weight > 0)
 }
 
-/// Scheduling credits are kept only for the current eligible weighted set.
-/// Resetting on membership or weight changes prevents recovered/new endpoints
-/// from inheriting stale debt, without accumulating entries for removed proxies.
+/// Primary credits follow the configured pool. A peer earns no credit while
+/// unavailable, but an unrelated outage must not erase everyone else's turn.
 #[derive(Default)]
 struct WeightedSchedule {
     entries: Vec<WeightedEntry>,
@@ -38,6 +37,7 @@ struct WeightedSchedule {
 struct WeightedEntry {
     id: String,
     weight: u32,
+    share: u32,
     credit: i128,
 }
 
@@ -73,7 +73,7 @@ pub struct LoadBalancer {
     /// Next configured position for a newly admitted round-robin connection.
     round_robin_cursor: AtomicUsize,
     /// Independent schedules keep retries fair without changing admission order.
-    primary_scheduler: SelectionScheduler,
+    primary_scheduler: Mutex<WeightedSchedule>,
     fallback_scheduler: SelectionScheduler,
     /// Selection counts per proxy (ephemeral stats)
     selection_counts: RwLock<HashMap<String, AtomicU64>>,
@@ -86,7 +86,7 @@ impl LoadBalancer {
     pub fn new() -> Self {
         Self {
             round_robin_cursor: AtomicUsize::new(0),
-            primary_scheduler: SelectionScheduler::new(1),
+            primary_scheduler: Mutex::new(WeightedSchedule::default()),
             // A failing connection can traverse several recurring candidate
             // sets. Preserve their independent credits with bounded storage.
             fallback_scheduler: SelectionScheduler::new(32),
@@ -163,13 +163,34 @@ impl LoadBalancer {
         state: &StateStore,
         preferred: Option<&str>,
     ) -> Option<String> {
-        if strategy == LoadBalanceStrategy::RoundRobin {
-            let id = self.select_round_robin(proxies, state).await?;
-            self.record_selection(&id);
-            return Some(id);
-        }
-        self.select_with_scheduler(&self.primary_scheduler, strategy, proxies, state, preferred)
-            .await
+        let id = match strategy {
+            LoadBalanceStrategy::RoundRobin => self.select_round_robin(proxies, state).await?,
+            LoadBalanceStrategy::Weighted => {
+                let exclude_zero = excludes_zero_weight(strategy, proxies);
+                let mut eligible = Vec::with_capacity(proxies.len());
+                for (index, proxy) in proxies.iter().enumerate() {
+                    if (!exclude_zero || proxy.weight > 0)
+                        && matches!(
+                            state.get_health_status(&proxy.id).await,
+                            HealthStatus::Healthy | HealthStatus::Unknown
+                        )
+                    {
+                        eligible.push(index);
+                    }
+                }
+                self.primary_scheduler
+                    .lock()
+                    .unwrap()
+                    .admit(proxies, &eligible)?
+            }
+            _ => {
+                return self
+                    .select_filtered_proxy(strategy, proxies, state, preferred)
+                    .await
+            }
+        };
+        self.record_selection(&id);
+        Some(id)
     }
 
     /// Select an untried alternative without advancing or resetting the
@@ -182,13 +203,12 @@ impl LoadBalancer {
         proxies: &[ProxyConfig],
         state: &StateStore,
     ) -> Option<String> {
-        self.select_with_scheduler(&self.fallback_scheduler, strategy, proxies, state, None)
+        self.select_filtered_proxy(strategy, proxies, state, None)
             .await
     }
 
-    async fn select_with_scheduler(
+    async fn select_filtered_proxy(
         &self,
-        scheduler: &SelectionScheduler,
         strategy: LoadBalanceStrategy,
         proxies: &[ProxyConfig],
         state: &StateStore,
@@ -208,9 +228,6 @@ impl LoadBalancer {
         }
 
         if healthy.is_empty() {
-            if scheduler.max_cached_subsets == 1 {
-                scheduler.schedules.lock().unwrap().clear();
-            }
             tracing::debug!("No healthy proxies available for load balancing");
             return None;
         }
@@ -219,9 +236,13 @@ impl LoadBalancer {
             LoadBalanceStrategy::Single => self.select_single(preferred, &healthy),
             // Only retries reach this arm. Each recurring subset gets its
             // own equal-weight rotation, independent of the admission cursor.
-            LoadBalanceStrategy::RoundRobin => scheduler.select_balanced(&healthy, false),
+            LoadBalanceStrategy::RoundRobin => {
+                self.fallback_scheduler.select_balanced(&healthy, false)
+            }
             LoadBalanceStrategy::LeastLatency => self.select_least_latency(&healthy, state).await,
-            LoadBalanceStrategy::Weighted => scheduler.select_weighted(&healthy),
+            LoadBalanceStrategy::Weighted => {
+                self.fallback_scheduler.select_balanced(&healthy, true)
+            }
         };
 
         // Record the selection for statistics
@@ -327,14 +348,93 @@ impl LoadBalancer {
     }
 
     #[cfg(test)]
-    fn select_weighted(&self, healthy: &[&ProxyConfig]) -> Option<String> {
-        self.primary_scheduler.select_weighted(healthy)
+    fn select_weighted(&self, proxies: &[ProxyConfig]) -> Option<String> {
+        let skip_zero = excludes_zero_weight(LoadBalanceStrategy::Weighted, proxies);
+        let eligible: Vec<_> = (0..proxies.len())
+            .filter(|&index| !skip_zero || proxies[index].weight > 0)
+            .collect();
+        self.primary_scheduler
+            .lock()
+            .unwrap()
+            .admit(proxies, &eligible)
     }
 
     /// Restart primary rotation from the first configured proxy.
     #[allow(dead_code)]
     pub fn reset_round_robin(&self) {
         self.round_robin_cursor.store(0, Ordering::Relaxed);
+    }
+}
+
+impl WeightedSchedule {
+    fn new<'a>(pool: impl Iterator<Item = (&'a str, u32)> + Clone) -> Self {
+        // Reduce the ratio once per configured pool. Equivalent weight scales
+        // must resolve ties identically even as the eligible subset changes.
+        let divisor = pool
+            .clone()
+            .fold(0, |mut a, (_, mut b)| {
+                while b != 0 {
+                    (a, b) = (b, a % b);
+                }
+                a
+            })
+            .max(1);
+        let entries = pool
+            .map(|(id, weight)| WeightedEntry {
+                id: id.to_owned(),
+                weight,
+                share: weight / divisor,
+                credit: 0,
+            })
+            .collect();
+        Self { entries }
+    }
+
+    fn matches<'a>(&self, mut pool: impl Iterator<Item = (&'a str, u32)>) -> bool {
+        self.entries.iter().all(|entry| {
+            pool.next()
+                .is_some_and(|(id, weight)| entry.id == id && entry.weight == weight)
+        }) && pool.next().is_none()
+    }
+
+    fn admit(&mut self, proxies: &[ProxyConfig], eligible: &[usize]) -> Option<String> {
+        let pool = proxies
+            .iter()
+            .map(|proxy| (proxy.id.as_str(), proxy.weight));
+        if !self.matches(pool.clone()) {
+            *self = Self::new(pool);
+        }
+        self.advance(eligible.iter().copied())
+    }
+
+    fn advance(&mut self, mut eligible: impl Iterator<Item = usize> + Clone) -> Option<String> {
+        let total: i128 = eligible
+            .clone()
+            .map(|i| i128::from(self.entries[i].share))
+            .sum();
+        if total == 0 {
+            // No candidates, or the first eligible peer in an all-zero pool.
+            return eligible.next().map(|i| self.entries[i].id.clone());
+        }
+        // Keep one turn comparable across different healthy weight totals.
+        // A common integer multiplier preserves exact smooth weighted order
+        // within a fixed pool. Debit exactly the amount credited, so rounding
+        // cannot introduce accumulated debt. Even a 32 MiB configuration
+        // with maximum u32 weights leaves ample precision and signed headroom.
+        let unit = (1_i128 << 96) / total;
+        let mut selected = None;
+        let mut best_credit = i128::MIN;
+        for index in eligible {
+            let entry = &mut self.entries[index];
+            entry.credit += i128::from(entry.share) * unit;
+            if entry.credit > best_credit {
+                best_credit = entry.credit;
+                selected = Some(index);
+            }
+        }
+        let entry = &mut self.entries[selected?];
+        entry.credit -= total * unit;
+        Some(entry.id.clone())
     }
 }
 
@@ -346,66 +446,28 @@ impl SelectionScheduler {
         }
     }
 
-    /// Smooth weighted round robin distributes requests throughout each cycle.
-    /// Weights are relative: multiplying every weight by the same factor must
-    /// not change the sequence or create a long burst on a single endpoint.
-    fn select_weighted(&self, healthy: &[&ProxyConfig]) -> Option<String> {
-        self.select_balanced(healthy, true)
-    }
-
     fn select_balanced(&self, healthy: &[&ProxyConfig], weighted: bool) -> Option<String> {
-        let eligible = || healthy.iter().filter(|proxy| !weighted || proxy.weight > 0);
-        let weight = |proxy: &ProxyConfig| if weighted { proxy.weight } else { 1 };
+        let eligible = healthy
+            .iter()
+            .filter(|proxy| !weighted || proxy.weight > 0)
+            .map(|proxy| (proxy.id.as_str(), if weighted { proxy.weight } else { 1 }));
         let mut schedules = self.schedules.lock().unwrap();
-        let eligible_count = eligible().count();
+        let eligible_count = eligible.clone().count();
         if eligible_count == 0 {
-            if self.max_cached_subsets == 1 {
-                schedules.clear();
-            }
             // Preserve the all-zero contract; a mixed set excludes zero weights.
             return healthy.first().map(|proxy| proxy.id.clone());
         }
         let existing = schedules.iter().position(|schedule| {
-            schedule.entries.len() == eligible_count
-                && schedule
-                    .entries
-                    .iter()
-                    .zip(eligible())
-                    .all(|(entry, proxy)| entry.id == proxy.id && entry.weight == weight(proxy))
+            schedule.entries.len() == eligible_count && schedule.matches(eligible.clone())
         });
         let mut schedule = existing
             .and_then(|index| schedules.remove(index))
-            .unwrap_or_else(|| WeightedSchedule {
-                entries: eligible()
-                    .map(|proxy| WeightedEntry {
-                        id: proxy.id.clone(),
-                        weight: weight(proxy),
-                        credit: 0,
-                    })
-                    .collect(),
-            });
+            .unwrap_or_else(|| WeightedSchedule::new(eligible));
 
-        // Wide signed credits support maximum u32 weights and negative debt.
-        // Unlike a request counter, credits are reduced on every selection and
-        // do not grow with daemon uptime. No weight-sized expanded list is built.
-        let mut total_weight = 0_i128;
-        let mut best_credit = i128::MIN;
-        let mut selected = 0;
-        for (index, entry) in schedule.entries.iter_mut().enumerate() {
-            let weight = i128::from(entry.weight);
-            total_weight += weight;
-            entry.credit += weight;
-            if entry.credit > best_credit {
-                best_credit = entry.credit;
-                selected = index;
-            }
-        }
-        let entry = &mut schedule.entries[selected];
-        entry.credit -= total_weight;
-        let selected = entry.id.clone();
+        let selected = schedule.advance(0..eligible_count);
         schedules.push_front(schedule);
         schedules.truncate(self.max_cached_subsets);
-        Some(selected)
+        selected
     }
 }
 
@@ -538,12 +600,11 @@ mod tests {
         // Total weight = 4
         // Over 4 selections, A should be selected ~3 times, B ~1 time
         let proxies = [make_proxy("a", None, 3), make_proxy("b", None, 1)];
-        let refs: Vec<_> = proxies.iter().collect();
 
         let mut a_count = 0;
         let mut b_count = 0;
         for _ in 0..4 {
-            let selected = balancer.select_weighted(&refs);
+            let selected = balancer.select_weighted(&proxies);
             match selected.as_deref() {
                 Some("a") => a_count += 1,
                 Some("b") => b_count += 1,
@@ -563,11 +624,9 @@ mod tests {
             make_proxy("a", None, u32::MAX),
             make_proxy("b", None, u32::MAX),
         ];
-        let refs: Vec<_> = proxies.iter().collect();
-
         for _ in 0..6 {
-            assert_eq!(balancer.select_weighted(&refs).as_deref(), Some("a"));
-            assert_eq!(balancer.select_weighted(&refs).as_deref(), Some("b"));
+            assert_eq!(balancer.select_weighted(&proxies).as_deref(), Some("a"));
+            assert_eq!(balancer.select_weighted(&proxies).as_deref(), Some("b"));
         }
     }
 
@@ -578,17 +637,15 @@ mod tests {
             make_proxy("a", None, 3_000_000_000),
             make_proxy("b", None, 1_000_000_000),
         ];
-        let small_refs: Vec<_> = small.iter().collect();
-        let large_refs: Vec<_> = large.iter().collect();
         let small_balancer = LoadBalancer::new();
         let large_balancer = LoadBalancer::new();
         let mut counts = HashMap::new();
 
         for _ in 0..40 {
-            let selected = large_balancer.select_weighted(&large_refs).unwrap();
+            let selected = large_balancer.select_weighted(&large).unwrap();
             assert_eq!(
                 Some(&selected),
-                small_balancer.select_weighted(&small_refs).as_ref(),
+                small_balancer.select_weighted(&small).as_ref(),
                 "multiplying every weight must not change the routing sequence"
             );
             *counts.entry(selected).or_insert(0) += 1;
@@ -605,11 +662,10 @@ mod tests {
             make_proxy("b", None, u32::MAX - 1),
             make_proxy("c", None, u32::MAX - 2),
         ];
-        let refs: Vec<_> = proxies.iter().collect();
         let mut counts = HashMap::new();
         for _ in 0..300 {
             *counts
-                .entry(balancer.select_weighted(&refs).unwrap())
+                .entry(balancer.select_weighted(&proxies).unwrap())
                 .or_insert(0) += 1;
         }
         assert_eq!(counts.get("a"), Some(&100));
@@ -621,37 +677,23 @@ mod tests {
     fn weighted_schedule_reconciles_membership_weights_and_recovery() {
         let balancer = LoadBalancer::new();
         let mut proxies = [make_proxy("a", None, 3), make_proxy("b", None, 1)];
-        assert_eq!(
-            balancer
-                .select_weighted(&proxies.iter().collect::<Vec<_>>())
-                .as_deref(),
-            Some("a")
-        );
+        assert_eq!(balancer.select_weighted(&proxies).as_deref(), Some("a"));
         // Removing a peer must also remove its scheduling credit. Rejoining
         // starts a new cycle, rather than compensating for unavailable time.
         for _ in 0..8 {
             assert_eq!(
-                balancer.select_weighted(&[&proxies[1]]).as_deref(),
+                balancer.select_weighted(&proxies[1..]).as_deref(),
                 Some("b")
             );
         }
-        assert_eq!(
-            balancer
-                .select_weighted(&proxies.iter().collect::<Vec<_>>())
-                .as_deref(),
-            Some("a")
-        );
+        assert_eq!(balancer.select_weighted(&proxies).as_deref(), Some("a"));
 
         proxies[0].weight = 1;
         proxies[1].weight = 3;
         let mut counts = HashMap::new();
         for _ in 0..8 {
             *counts
-                .entry(
-                    balancer
-                        .select_weighted(&proxies.iter().collect::<Vec<_>>())
-                        .unwrap(),
-                )
+                .entry(balancer.select_weighted(&proxies).unwrap())
                 .or_insert(0) += 1;
         }
         assert_eq!(counts.get("a"), Some(&2));
@@ -660,10 +702,100 @@ mod tests {
         assert_eq!(balancer.select_weighted(&[]), None);
         assert!(balancer
             .primary_scheduler
-            .schedules
             .lock()
             .unwrap()
+            .entries
             .is_empty());
+    }
+
+    #[test]
+    fn weighted_credits_freeze_during_outages_and_reset_on_reconfiguration() {
+        let mut schedule = WeightedSchedule::default();
+        let mut proxies = [make_proxy("a", None, 1), make_proxy("b", None, 1)];
+        assert_eq!(schedule.admit(&proxies, &[0, 1]).as_deref(), Some("a"));
+        // B was owed half a turn before losing connectivity. It must not
+        // lose that credit or accumulate any additional credit while down.
+        let owed = schedule.entries[1].credit;
+        for _ in 0..50 {
+            assert_eq!(schedule.admit(&proxies, &[]), None);
+            assert_eq!(schedule.admit(&proxies, &[0]).as_deref(), Some("a"));
+            assert_eq!(schedule.entries[1].credit, owed);
+        }
+        assert_eq!(schedule.admit(&proxies, &[0, 1]).as_deref(), Some("b"));
+        assert_eq!(schedule.admit(&proxies, &[0, 1]).as_deref(), Some("a"));
+        proxies[0].weight = 2;
+        assert_eq!(schedule.admit(&proxies, &[0, 1]).as_deref(), Some("a"));
+        proxies[1].id = "replacement".into();
+        assert_eq!(schedule.admit(&proxies, &[0, 1]).as_deref(), Some("a"));
+    }
+
+    #[tokio::test]
+    async fn weighted_admissions_track_eligible_shares_across_sixty_four_health_subsets() {
+        let state = StateStore::new_for_testing();
+        let small = LoadBalancer::new();
+        let large = LoadBalancer::new();
+        let proxies: Vec<_> = (0..8)
+            .map(|i| make_proxy(&format!("varying-{i}"), None, if i == 0 { 3 } else { 1 }))
+            .collect();
+        let mut scaled = proxies.clone();
+        for proxy in &mut scaled {
+            proxy.weight *= 1_000_000_000;
+        }
+        // The two steady peers have a 3:1 ratio. The other six cycle
+        // through more subsets than fit in the retry cache. 2520 is
+        // divisible by every possible healthy weight total (4..=10).
+        const TURN: u64 = 2520;
+        let mut ideal = [0_u64; 8];
+        for mask in (0_u32..64).cycle().take(768) {
+            let eligible = |i: usize| i < 2 || mask & (1 << (i - 2)) != 0;
+            let total = u64::from(4 + mask.count_ones());
+            for (i, proxy) in proxies.iter().enumerate() {
+                if eligible(i) {
+                    ideal[i] += TURN * u64::from(proxy.weight) / total;
+                }
+                if i >= 2 {
+                    state
+                        .record_health_check(&proxy.id, eligible(i), None, None, 1)
+                        .await;
+                }
+            }
+            let chosen = small
+                .select_proxy(LoadBalanceStrategy::Weighted, &proxies, &state, None)
+                .await
+                .unwrap();
+            let index = proxies.iter().position(|p| p.id == chosen).unwrap();
+            assert!(
+                eligible(index),
+                "selected unavailable {chosen} in {mask:06b}"
+            );
+            assert_eq!(
+                large
+                    .select_proxy(LoadBalanceStrategy::Weighted, &scaled, &state, None)
+                    .await,
+                Some(chosen),
+                "weight scaling changed a decision in {mask:06b}"
+            );
+        }
+        let stats = small.get_stats();
+        assert_eq!(stats.total, 768);
+        for (i, proxy) in proxies.iter().enumerate() {
+            let actual = stats.selections[&proxy.id] * TURN;
+            assert!(
+                actual.abs_diff(ideal[i]) < TURN,
+                "unexpected share for {}",
+                proxy.id
+            );
+        }
+        let schedule = small.primary_scheduler.lock().unwrap();
+        assert_eq!(schedule.entries.len(), proxies.len());
+        assert_eq!(
+            schedule
+                .entries
+                .iter()
+                .map(|entry| entry.credit)
+                .sum::<i128>(),
+            0
+        );
     }
 
     #[test]
@@ -673,14 +805,13 @@ mod tests {
             make_proxy("a", None, 3_000_000_000),
             make_proxy("b", None, 1_000_000_000),
         ];
-        let refs: Vec<_> = proxies.iter().collect();
         let counts = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..8)
                 .map(|_| {
                     scope.spawn(|| {
                         let mut counts = [0; 2];
                         for _ in 0..200 {
-                            let selected = balancer.select_weighted(&refs).unwrap();
+                            let selected = balancer.select_weighted(&proxies).unwrap();
                             counts[usize::from(selected == "b")] += 1;
                         }
                         counts
@@ -963,11 +1094,9 @@ mod tests {
             make_proxy("zero", None, 0),
             make_proxy("nonzero", None, 100),
         ];
-        let refs: Vec<_> = proxies.iter().collect();
-
         // Zero-weight proxy should never be selected
         for _ in 0..10 {
-            let selected = balancer.select_weighted(&refs);
+            let selected = balancer.select_weighted(&proxies);
             assert_eq!(selected, Some("nonzero".to_string()));
         }
     }
@@ -977,10 +1106,8 @@ mod tests {
         let balancer = LoadBalancer::new();
 
         let proxies = [make_proxy("zero1", None, 0), make_proxy("zero2", None, 0)];
-        let refs: Vec<_> = proxies.iter().collect();
-
         // Should fall back to first proxy when all weights are zero
-        let selected = balancer.select_weighted(&refs);
+        let selected = balancer.select_weighted(&proxies);
         assert_eq!(selected, Some("zero1".to_string()));
     }
 
@@ -1063,7 +1190,7 @@ mod tests {
 
         assert_eq!(balancer.select_single(None, &refs), None);
         assert_eq!(balancer.select_round_robin(&[], &state).await, None);
-        assert_eq!(balancer.select_weighted(&refs), None);
+        assert_eq!(balancer.select_weighted(&[]), None);
     }
 
     #[test]
@@ -1392,7 +1519,7 @@ mod tests {
                 Some("only-one".to_string())
             );
             assert_eq!(
-                balancer.select_weighted(&refs),
+                balancer.select_weighted(&proxies),
                 Some("only-one".to_string())
             );
         }

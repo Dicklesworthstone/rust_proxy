@@ -823,8 +823,10 @@ Set `settings.load_balance_strategy` to `single`, `round_robin`, `least_latency`
 or `weighted`. Weighted routing uses each proxy's `weight` as a relative share:
 `3:1` and `3000000000:1000000000` produce the same smooth distribution. Equal
 weights alternate fairly even at the maximum `u32` value; requests are not
-grouped into weight-sized bursts. Eligible membership or weight changes start
-a new primary scheduling cycle.
+grouped into weight-sized bursts. A health change preserves the turns earned
+by other proxies. An unavailable proxy earns no additional credit until it
+recovers. Editing the configured proxy IDs, order or weights starts a new
+primary scheduling cycle. Retries use independent schedules.
 
 Zero-weight proxies are excluded from normal weighted routing whenever the
 configuration contains a positive weight. This remains true when every

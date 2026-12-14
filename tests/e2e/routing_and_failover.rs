@@ -2415,6 +2415,41 @@ async fn daemon_load_balancing_routes_without_samples_and_with_boundary_weights(
 /// Check every CONNECT, since aggregate counts hide a skipped turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn round_robin_keeps_the_next_healthy_turn_through_exclusion_and_recovery() -> Result<()> {
+    verify_turns_during_outages(
+        "round_robin",
+        0,
+        &[
+            ("healthy", &[[1, 0, 0]]),
+            ("unhealthy", &[[1, 1, 0], [1, 1, 1]]),
+            ("healthy", &[[2, 1, 1], [2, 2, 1], [2, 2, 2]]),
+        ],
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn weighted_health_churn_preserves_the_steady_peers_turns() -> Result<()> {
+    // With equal weights, a cycle reset on every change sends all five
+    // clients to the first proxy even though the second never failed.
+    verify_turns_during_outages(
+        "weighted",
+        2,
+        &[
+            ("healthy", &[[1, 0, 0]]),
+            ("unhealthy", &[[1, 1, 0]]),
+            ("healthy", &[[1, 1, 1]]),
+            ("unhealthy", &[[2, 1, 1]]),
+            ("healthy", &[[2, 2, 1]]),
+        ],
+    )
+    .await
+}
+
+async fn verify_turns_during_outages(
+    strategy: &str,
+    intermittent: usize,
+    phases: &[(&str, &[[usize; 3]])],
+) -> Result<()> {
     require_non_root();
     let primary = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
     let secondary = MockProxy::new(0, MockBehavior::TunnelEcho).await?;
@@ -2431,18 +2466,14 @@ async fn round_robin_keeps_the_next_healthy_turn_through_exclusion_and_recovery(
         .as_array_mut()
         .context("proxy fixture")?
         .push(peer);
-    config["settings"]["load_balance_strategy"] = "round_robin".into();
+    config["settings"]["load_balance_strategy"] = strategy.into();
     config["settings"]["consecutive_failures_threshold"] = 1.into();
     std::fs::write(path, toml::to_string(&config)?)?;
     let mut daemon = spawn_runtime_daemon(&home)?;
     let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let counts = || [&primary, &secondary, &third].map(client_connect_count);
-    for (phase, expected) in [
-        ("healthy", &[[1, 0, 0]][..]),
-        ("unhealthy", &[[1, 1, 0], [1, 1, 1]][..]),
-        ("healthy", &[[2, 1, 1], [2, 2, 1], [2, 2, 2]][..]),
-    ] {
-        primary.set_behavior(if phase == "healthy" {
+    let peers = [&primary, &secondary, &third];
+    for &(phase, expected) in phases {
+        peers[intermittent].set_behavior(if phase == "healthy" {
             MockBehavior::TunnelEcho
         } else {
             MockBehavior::Failing {
@@ -2452,17 +2483,25 @@ async fn round_robin_keeps_the_next_healthy_turn_through_exclusion_and_recovery(
         wait_runtime(&home, &mut daemon, |status| {
             let health = &status["daemon"]["snapshot"]["proxy_health"];
             status["daemon_running"] == true
-                && health["primary"]["health_status"] == phase
-                && health["secondary"]["health_status"] == "healthy"
-                && health["third"]["health_status"] == "healthy"
+                && ["primary", "secondary", "third"]
+                    .into_iter()
+                    .enumerate()
+                    .all(|(i, id)| {
+                        health[id]["health_status"]
+                            == if i == intermittent { phase } else { "healthy" }
+                    })
         })
         .await?;
         for &expected_counts in expected {
             anyhow::ensure!(
                 drive_tunnel(address, Duration::from_secs(3)).await?,
-                "round-robin tunnel failed"
+                "{strategy} tunnel failed"
             );
-            assert_eq!(counts(), expected_counts, "primary {phase}");
+            assert_eq!(
+                peers.map(client_connect_count),
+                expected_counts,
+                "{strategy} peer {intermittent} {phase}"
+            );
         }
     }
     assert!(graceful_shutdown(&mut daemon.0)?.success());
