@@ -2788,7 +2788,7 @@ mod tests {
             // writes can advance the deadline during the following drain.
             client.write_all(payload).await?;
             client.shutdown().await?;
-            for expected in payload.chunks_exact(4) {
+            for expected in payload.as_chunks::<4>().0 {
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 let mut delivered = [0; 4];
                 target.read_exact(&mut delivered).await?;
