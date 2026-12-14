@@ -1709,8 +1709,12 @@ fn service_manager_action(
     args: &[&str],
     timeout: Duration,
 ) -> Result<std::process::Output> {
-    let output = runner(args, timeout)
-        .with_context(|| format!("Could not complete systemctl {}", args.join(" ")))?;
+    let output = runner(args, timeout).with_context(|| {
+        format!(
+            "Could not complete systemctl {}; a dispatched manager job may still be running, so inspect systemctl status rust_proxy.service before retrying",
+            args.join(" ")
+        )
+    })?;
     anyhow::ensure!(
         output.status.success(),
         "systemctl {} failed ({}): {}",
@@ -1732,12 +1736,13 @@ fn run_service_manager(args: &[&str], timeout: Duration) -> Result<std::process:
 
 /// File-backed capture cannot deadlock on a full stdout/stderr pipe. Poll both
 /// sizes and the deadline while the child runs, then read only bounded output.
-/// This helper never detaches the manager client after a timeout or I/O failure.
+/// This helper never detaches the command after a timeout or I/O failure.
 fn capture_service_command(
     command: &mut std::process::Command,
     timeout: Duration,
 ) -> Result<std::process::Output> {
     use std::io::{Read, Seek};
+    let program = command.get_program().to_string_lossy().into_owned();
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
     let mut child = command
@@ -1750,7 +1755,7 @@ fn capture_service_command(
         anyhow::ensure!(
             stdout.metadata()?.len() <= SERVICE_COMMAND_OUTPUT_LIMIT
                 && stderr.metadata()?.len() <= SERVICE_COMMAND_OUTPUT_LIMIT,
-            "Service manager output exceeded the 64 KiB capture limit"
+            "{program} output exceeded the 64 KiB capture limit"
         );
         if let Some(status) = child.try_wait()? {
             stdout.rewind()?;
@@ -1769,11 +1774,14 @@ fn capture_service_command(
             anyhow::ensure!(
                 output.stdout.len() as u64 <= SERVICE_COMMAND_OUTPUT_LIMIT
                     && output.stderr.len() as u64 <= SERVICE_COMMAND_OUTPUT_LIMIT,
-                "Service manager output exceeded the 64 KiB capture limit"
+                "{program} output exceeded the 64 KiB capture limit"
             );
             return Ok(output);
         }
-        anyhow::ensure!(std::time::Instant::now() < deadline, "Service manager command exceeded its {}-second budget; inspect systemctl status before retrying", timeout.as_secs());
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "{program} exceeded its {timeout:?} execution budget"
+        );
         std::thread::sleep(Duration::from_millis(10));
     })();
     if outcome.is_err() {
@@ -1793,9 +1801,7 @@ pub(crate) fn install_service_unit(
     replace: bool,
 ) -> Result<ServiceInstallResult> {
     install_service_unit_with_reload(unit, unit_dir, replace, || {
-        std::process::Command::new("systemctl")
-            .arg("daemon-reload")
-            .output()
+        run_service_manager(&["daemon-reload"], SERVICE_MANAGER_TIMEOUT)
     })
 }
 
@@ -1803,7 +1809,7 @@ fn install_service_unit_with_reload(
     unit: &str,
     unit_dir: &Path,
     replace: bool,
-    reload: impl FnOnce() -> std::io::Result<std::process::Output>,
+    reload: impl FnOnce() -> Result<std::process::Output>,
 ) -> Result<ServiceInstallResult> {
     // The directory inode survives publication. Serialize concurrent installs
     // through the reload, without creating or following a lock-file symlink.
@@ -1818,7 +1824,7 @@ fn install_service_unit_with_reload(
         None => format!("Unit installed at {}", installed.unit_path.display()),
     };
     let reload = reload().with_context(|| {
-        format!("{location}, but systemctl daemon-reload could not run; retry the install command")
+        format!("{location}, but systemctl daemon-reload did not complete; a dispatched manager job may still be running. Inspect systemctl status rust_proxy.service, then retry the install command")
     })?;
     if !reload.status.success() {
         bail!("{location}, but systemctl daemon-reload failed ({}): {}. Rerun the install command to retry.",
@@ -1832,6 +1838,22 @@ fn publish_verified_unit(
     unit_dir: &Path,
     replace: bool,
 ) -> Result<ServiceInstallResult> {
+    publish_verified_unit_with_verifier(unit, unit_dir, replace, |staged| {
+        capture_service_command(
+            std::process::Command::new("systemd-analyze")
+                .arg("verify")
+                .arg(staged),
+            SERVICE_MANAGER_TIMEOUT,
+        )
+    })
+}
+
+fn publish_verified_unit_with_verifier(
+    unit: &str,
+    unit_dir: &Path,
+    replace: bool,
+    verify: impl FnOnce(&Path) -> Result<std::process::Output>,
+) -> Result<ServiceInstallResult> {
     use std::os::unix::fs::PermissionsExt;
     let staging = tempfile::Builder::new()
         .prefix(".rust_proxy-")
@@ -1841,11 +1863,8 @@ fn publish_verified_unit(
     let staged = staging.path().join("rust_proxy.service");
     std::fs::write(&staged, unit)?;
     std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o644))?;
-    let verification = std::process::Command::new("systemd-analyze")
-        .arg("verify")
-        .arg(&staged)
-        .output()
-        .context("Failed to run systemd-analyze verify")?;
+    let verification = verify(&staged)
+        .context("systemd-analyze verify did not complete; no unit was published")?;
     if !verification.status.success() {
         bail!(
             "systemd rejected the generated unit ({}): {}",
@@ -3344,6 +3363,57 @@ mod tests {
     }
 
     #[test]
+    fn service_verifier_failure_never_publishes_or_backs_up_a_unit() -> Result<()> {
+        let original = "[Service]\nExecStart=/bin/true\nRestartSec=5\n";
+        let replacement = "[Service]\nExecStart=/bin/true\nRestartSec=20\n";
+        for has_previous in [false, true] {
+            for (command, budget, expected_error) in [
+                (
+                    "exec sleep 5",
+                    Duration::from_millis(50),
+                    "execution budget",
+                ),
+                (
+                    "exec head -c 65537 /dev/zero",
+                    Duration::from_secs(2),
+                    "capture limit",
+                ),
+            ] {
+                let directory = tempfile::tempdir()?;
+                let dest = directory.path().join(SERVICE_UNIT_NAME);
+                if has_previous {
+                    std::fs::write(&dest, original)?;
+                }
+                let error = publish_verified_unit_with_verifier(
+                    replacement,
+                    directory.path(),
+                    true,
+                    |staged| {
+                        assert_eq!(std::fs::read_to_string(staged)?, replacement);
+                        assert_eq!(dest.exists(), has_previous);
+                        capture_service_command(
+                            std::process::Command::new("/bin/sh").args(["-c", command]),
+                            budget,
+                        )
+                    },
+                )
+                .unwrap_err();
+                assert!(error.to_string().contains("no unit was published"));
+                assert!(format!("{error:#}").contains(expected_error), "{error:#}");
+                assert_eq!(dest.exists(), has_previous);
+                if has_previous {
+                    assert_eq!(std::fs::read_to_string(&dest)?, original);
+                }
+                assert_eq!(
+                    std::fs::read_dir(directory.path())?.count(),
+                    usize::from(has_previous)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn service_reload_failure_keeps_installed_unit_and_backup_for_retry() -> Result<()> {
         use std::os::unix::process::ExitStatusExt;
         if matches!(
@@ -3352,46 +3422,66 @@ mod tests {
         ) {
             return Ok(());
         }
-        let directory = tempfile::tempdir()?;
-        let dest = directory.path().join("rust_proxy.service");
         let original = "[Service]\nExecStart=/bin/true\nRestartSec=5\n";
         let replacement = "[Service]\nExecStart=/bin/true\nRestartSec=20\n";
-        std::fs::write(&dest, original)?;
-        let error = install_service_unit_with_reload(replacement, directory.path(), true, || {
-            assert_eq!(std::fs::read_to_string(&dest).unwrap(), replacement);
-            Ok(std::process::Output {
-                status: std::process::ExitStatus::from_raw(1 << 8),
-                stdout: Vec::new(),
-                stderr: b"controlled manager rejection".to_vec(),
-            })
-        })
-        .unwrap_err();
-        let backups: Vec<_> = std::fs::read_dir(directory.path())?
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| path != &dest)
-            .collect();
-        assert_eq!(backups.len(), 1);
-        assert_eq!(std::fs::read_to_string(&backups[0])?, original);
-        let message = error.to_string();
-        assert!(message.contains("Unit installed at"));
-        assert!(message.contains(&dest.display().to_string()));
-        assert!(message.contains(&backups[0].display().to_string()));
-        assert!(message.contains("controlled manager rejection"));
-        assert_eq!(std::fs::read_to_string(&dest)?, replacement);
-
-        // The retry needs no --replace and must not destroy the original backup.
-        let retried =
-            install_service_unit_with_reload(replacement, directory.path(), false, || {
-                Ok(std::process::Output {
-                    status: std::process::ExitStatus::from_raw(0),
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
+        for failure in ["exit", "timeout", "output-limit"] {
+            let directory = tempfile::tempdir()?;
+            let dest = directory.path().join(SERVICE_UNIT_NAME);
+            std::fs::write(&dest, original)?;
+            let error =
+                install_service_unit_with_reload(replacement, directory.path(), true, || {
+                    assert_eq!(std::fs::read_to_string(&dest).unwrap(), replacement);
+                    if failure == "exit" {
+                        return Ok(std::process::Output {
+                            status: std::process::ExitStatus::from_raw(1 << 8),
+                            stdout: Vec::new(),
+                            stderr: b"controlled manager rejection".to_vec(),
+                        });
+                    }
+                    let (command, budget) = if failure == "timeout" {
+                        ("exec sleep 5", Duration::from_millis(50))
+                    } else {
+                        ("exec head -c 65537 /dev/zero", Duration::from_secs(2))
+                    };
+                    capture_service_command(
+                        std::process::Command::new("/bin/sh").args(["-c", command]),
+                        budget,
+                    )
                 })
-            })?;
-        assert!(!retried.changed);
-        assert!(retried.backup_path.is_none());
-        assert_eq!(std::fs::read_to_string(&backups[0])?, original);
-        assert_eq!(std::fs::read_dir(directory.path())?.count(), 2);
+                .unwrap_err();
+            let backups: Vec<_> = std::fs::read_dir(directory.path())?
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| path != &dest)
+                .collect();
+            assert_eq!(backups.len(), 1);
+            assert_eq!(std::fs::read_to_string(&backups[0])?, original);
+            let message = format!("{error:#}");
+            assert!(message.contains("Unit installed at"));
+            assert!(message.contains(&dest.display().to_string()));
+            assert!(message.contains(&backups[0].display().to_string()));
+            let expected_error = match failure {
+                "exit" => "controlled manager rejection",
+                "timeout" => "execution budget",
+                "output-limit" => "capture limit",
+                _ => unreachable!(),
+            };
+            assert!(message.contains(expected_error), "{failure}: {message}");
+            assert_eq!(std::fs::read_to_string(&dest)?, replacement);
+
+            // The retry needs no --replace and must not destroy the original backup.
+            let retried =
+                install_service_unit_with_reload(replacement, directory.path(), false, || {
+                    Ok(std::process::Output {
+                        status: std::process::ExitStatus::from_raw(0),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    })
+                })?;
+            assert!(!retried.changed);
+            assert!(retried.backup_path.is_none());
+            assert_eq!(std::fs::read_to_string(&backups[0])?, original);
+            assert_eq!(std::fs::read_dir(directory.path())?.count(), 2);
+        }
         Ok(())
     }
 

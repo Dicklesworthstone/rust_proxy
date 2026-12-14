@@ -1278,6 +1278,13 @@ Configuration, saved state, credentials, and systemd drop-ins are retained.
 Uninstall does not need a readable configuration file, and its dry-run preview
 does not contact systemd, require root, or create files and directories.
 
+Installation verification, manager inspections, disabling, and reload each
+have a 15-second execution limit. Stopping permits up to 340 seconds for the
+daemon's drain and systemd stop hooks. A command fails if either output stream
+exceeds 64 KiB. Terminating a timed-out `systemctl` client does not cancel a job
+it already submitted: inspect `systemctl status rust_proxy.service` before
+retrying.
+
 ### Configuration Notes
 
 - The installed template runs as root. Generated custom-user units use the explicit capability contract above for iptables/ipset, marked sockets and persistence.
