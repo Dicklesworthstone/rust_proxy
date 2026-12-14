@@ -1271,6 +1271,14 @@ load succeeds, restart the daemon to adopt later certificate changes. The
 connection to the proxy is encrypted, and applications retain their own
 end-to-end TLS inside the CONNECT tunnel.
 
+Provider feeds also recover from failed native trust initialization. AWS,
+Cloudflare, and Google requests share one HTTP-client constructor, including
+when a trust read outlives a request's ten-second budget. After construction
+fails, the next feed request at least five seconds later retries it. Repairing
+an empty or unreadable CA bundle can therefore restore feed updates without
+restarting the daemon; concurrent requests do not spawn extra trust readers.
+A successful client keeps its verified trust store until the process restarts.
+
 Each TCP connection attempt has a five-second deadline. Timeouts and socket
 errors follow the configured retry/backoff policy, within the same ten-second
 overall CONNECT establishment deadline. Retries cannot extend that total budget.

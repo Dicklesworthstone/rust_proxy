@@ -1045,13 +1045,13 @@ mod tests {
                 })
                 .await?;
         }
-        let entries = cache.entries.lock();
-        assert_eq!(entries.len(), MAX_CACHED_UPSTREAMS);
-        assert!(!entries.contains_key(&("proxy-0.cache.invalid".into(), 3128)));
-        assert!(
-            entries.contains_key(&(format!("proxy-{MAX_CACHED_UPSTREAMS}.cache.invalid"), 3128))
-        );
-        drop(entries);
+        {
+            let entries = cache.entries.lock();
+            assert_eq!(entries.len(), MAX_CACHED_UPSTREAMS);
+            assert!(!entries.contains_key(&("proxy-0.cache.invalid".into(), 3128)));
+            assert!(entries
+                .contains_key(&(format!("proxy-{MAX_CACHED_UPSTREAMS}.cache.invalid"), 3128)));
+        }
 
         let literals = UpstreamDnsCache::default();
         for host in ["192.0.2.1", "2001:db8::1"] {

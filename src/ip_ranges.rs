@@ -3,12 +3,13 @@ use futures::FutureExt;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::LazyLock;
 use std::time::Duration;
+use tokio::time::Instant;
 
 const MAX_FEED_BYTES: usize = 16 * 1024 * 1024;
+const FEED_CLIENT_RETRY: Duration = Duration::from_secs(5);
 type FeedClient = futures::future::Shared<
-    futures::future::BoxFuture<'static, std::result::Result<reqwest::Client, String>>,
+    futures::future::BoxFuture<'static, std::result::Result<reqwest::Client, (Instant, String)>>,
 >;
 /// Provider feeds use the background DNS quota before the global worker pool.
 /// Cancelling a request retains both permits while native resolution runs,
@@ -35,22 +36,59 @@ fn feed_client_builder() -> reqwest::ClientBuilder {
         .timeout(Duration::from_secs(10))
 }
 
-static FEED_CLIENT: LazyLock<FeedClient> = LazyLock::new(|| {
+static FEED_CLIENT: parking_lot::Mutex<Option<FeedClient>> = parking_lot::Mutex::new(None);
+
+fn start_feed_client() -> FeedClient {
     // Native TLS trust discovery can perform blocking filesystem I/O. Its one
     // owned constructor survives a timed-out caller; later probes adopt its
     // result instead of spawning another stalled trust reader.
     let task = tokio::task::spawn_blocking(|| {
-        feed_client_builder()
-            .build()
-            .map_err(|error| format!("Failed building provider-feed HTTP client: {error}"))
+        feed_client_builder().build().map_err(|error| {
+            (
+                Instant::now(),
+                format!("Failed building provider-feed HTTP client: {error}"),
+            )
+        })
     });
     async move {
-        task.await
-            .map_err(|error| format!("Provider-feed client constructor failed: {error}"))?
+        task.await.map_err(|error| {
+            (
+                Instant::now(),
+                format!("Provider-feed client constructor failed: {error}"),
+            )
+        })?
     }
     .boxed()
     .shared()
-});
+}
+
+/// Retain one native trust reader even if every current request times out.
+/// Failed initialization may be transient (for example while repairing the
+/// system CA bundle); retry it on demand after a cooldown. A successful client
+/// remains shared, preserving its connection pool and verified trust store.
+async fn feed_client() -> Result<reqwest::Client> {
+    loop {
+        let attempt = {
+            let mut cached = FEED_CLIENT.lock();
+            if matches!(
+                cached.as_ref().and_then(FeedClient::peek),
+                Some(Err((failed, _))) if failed.elapsed() >= FEED_CLIENT_RETRY
+            ) {
+                *cached = None;
+            }
+            cached.get_or_insert_with(start_feed_client).clone()
+        };
+        match attempt.await {
+            Ok(client) => return Ok(client),
+            Err((failed, reason)) if failed.elapsed() < FEED_CLIENT_RETRY => {
+                return Err(anyhow::Error::msg(reason));
+            }
+            // A canceled observer can leave a completed error unpolled until
+            // after its cooldown. Adopt a fresh attempt in this same request.
+            Err(_) => continue,
+        }
+    }
+}
 
 async fn fetch_body(url: &str) -> Result<Vec<u8>> {
     tokio::time::timeout(Duration::from_secs(10), fetch_body_with_client(url))
@@ -59,7 +97,7 @@ async fn fetch_body(url: &str) -> Result<Vec<u8>> {
 }
 
 async fn fetch_body_with_client(url: &str) -> Result<Vec<u8>> {
-    let client = FEED_CLIENT.clone().await.map_err(anyhow::Error::msg)?;
+    let client = feed_client().await?;
     let mut response = client
         .get(url)
         .send()
@@ -377,6 +415,192 @@ mod tests {
         }
         result??;
         tokio::time::timeout(Duration::from_secs(1), server).await???;
+        Ok(())
+    }
+
+    /// Exercise the real reqwest constructor and platform trust loader without
+    /// changing the process-wide cache or environment of neighboring tests.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn feed_client_recovers_after_a_timed_out_native_trust_load() -> Result<()> {
+        use base64::Engine;
+        use std::fs;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::Arc;
+        use tokio::time::timeout;
+        use tokio_rustls::rustls::{
+            pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+            ServerConfig,
+        };
+
+        const CHILD: &str = "RUST_PROXY_TEST_FEED_TRUST_REPAIR";
+        let Some(bundle) = std::env::var_os(CHILD) else {
+            let directory = tempfile::tempdir()?;
+            let bundle = directory.path().join("roots.pem");
+            let empty = directory.path().join("empty");
+            fs::create_dir(&empty)?;
+            let path = std::ffi::CString::new(bundle.as_os_str().as_encoded_bytes())?;
+            // SAFETY: mkfifo only reads this live, NUL-terminated pathname.
+            if unsafe { libc::mkfifo(path.as_ptr(), 0o600) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let status = timeout(
+                Duration::from_secs(35),
+                tokio::process::Command::new(std::env::current_exe()?)
+                    .args([
+                        "--exact",
+                        "ip_ranges::tests::feed_client_recovers_after_a_timed_out_native_trust_load",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, &bundle)
+                    .env("SSL_CERT_FILE", &bundle)
+                    .env("SSL_CERT_DIR", empty)
+                    .env("NO_PROXY", "localhost,127.0.0.1")
+                    .env("no_proxy", "localhost,127.0.0.1")
+                    .kill_on_drop(true)
+                    .status(),
+            )
+            .await??;
+            anyhow::ensure!(
+                status.success(),
+                "isolated feed trust test failed: {status}"
+            );
+            return Ok(());
+        };
+
+        let bundle = std::path::PathBuf::from(bundle);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let url = format!("https://localhost:{port}/ranges");
+        let started = std::time::Instant::now();
+        let first = tokio::spawn({
+            let url = url.clone();
+            async move { fetch_body(&url).await }
+        });
+        let mut writer = timeout(Duration::from_secs(4), async {
+            loop {
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&bundle)
+                {
+                    Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    result => return result,
+                }
+            }
+        })
+        .await??;
+        let attempt = FEED_CLIENT.lock().as_ref().unwrap().clone();
+        // No fixture deadline closes the native reader. The ordinary request's
+        // ten-second total budget must return while that reader is still stuck.
+        let error = timeout(Duration::from_secs(12), first).await??.unwrap_err();
+        assert!(error.to_string().contains("total request/body budget"));
+        assert!(started.elapsed() < Duration::from_secs(12));
+        assert!(attempt.ptr_eq(FEED_CLIENT.lock().as_ref().unwrap()));
+
+        let waiters = futures::future::join_all((0..16).map(|_| feed_client()));
+        tokio::pin!(waiters);
+        assert!(futures::poll!(&mut waiters).is_pending());
+        assert!(attempt.ptr_eq(FEED_CLIENT.lock().as_ref().unwrap()));
+        writer.write_all(b"-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n")?;
+        drop(writer);
+        for result in waiters.await {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("Failed building provider-feed HTTP client"));
+        }
+        assert!(timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err());
+
+        // Public test-only localhost key/certificate, valid through 2036-10-10.
+        // Only this isolated child trusts it; production verification is intact.
+        const CERTIFICATE: &str = "MIIBUDCCAQKgAwIBAgIULmnM1+XLhtNukcbaA14gGFGiG5EwBQYDK2VwMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAeFw0yNjEwMTMyMzEzMDRaFw0zNjEwMTAyMzEzMDRaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAqMAUGAytlcAMhALYa962bMj17JGFmOxgZH9kXD0ttqdAMMiVNIc6wo7TIo2YwZDAdBgNVHQ4EFgQUH2t/rhROpYaECVM8h2lBBM0uZocwHwYDVR0jBBgwFoAUH2t/rhROpYaECVM8h2lBBM0uZocwFAYDVR0RBA0wC4IJbG9jYWxob3N0MAwGA1UdEwEB/wQCMAAwBQYDK2VwA0EAauAETyQzW6rUFYIv7C9jIZzLq4F9DBsE7tjU2tNt/PLOhOs89yRvf4XuvEsoFng+j4M9kxz3DAzoFmoosk5aBQ==";
+        let replacement = bundle.with_extension("new");
+        fs::write(
+            &replacement,
+            format!("-----BEGIN CERTIFICATE-----\n{CERTIFICATE}\n-----END CERTIFICATE-----\n"),
+        )?;
+        fs::rename(replacement, &bundle)?;
+        assert!(
+            feed_client().await.is_err(),
+            "ignored failed-reader cooldown"
+        );
+        assert!(attempt.ptr_eq(FEED_CLIENT.lock().as_ref().unwrap()));
+        tokio::time::sleep(FEED_CLIENT_RETRY).await;
+
+        let cert =
+            CertificateDer::from(base64::engine::general_purpose::STANDARD.decode(CERTIFICATE)?);
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            base64::engine::general_purpose::STANDARD
+                .decode("MC4CAQAwBQYDK2VwBCIEIFiwy4LYMtUWxMvfd8cYBG+nlCvuEXsIyOq3MJSZGwLa")?,
+        ));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)?,
+        ));
+        for _ in 0..2 {
+            let server = async {
+                let (socket, _) = listener.accept().await?;
+                let mut stream = acceptor.accept(socket).await?;
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).await?;
+                    request.push(byte[0]);
+                    anyhow::ensure!(request.len() <= 4096, "unexpectedly large request");
+                }
+                let request = String::from_utf8(request)?;
+                assert!(request.starts_with("GET /ranges HTTP/1.1\r\n"));
+                assert!(request.contains(crate::USER_AGENT));
+                let body = r#"{"prefixes":[{"ipv4Prefix":"192.0.2.0/24"}]}"#;
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await?;
+                stream.shutdown().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (body, ()) = timeout(Duration::from_secs(4), async {
+                tokio::try_join!(fetch_body(&url), server)
+            })
+            .await??;
+            assert_eq!(
+                parse_google_ranges(&body)?,
+                HashSet::from(["192.0.2.0/24".to_owned()])
+            );
+            assert!(!attempt.ptr_eq(FEED_CLIENT.lock().as_ref().unwrap()));
+            // A verified successful client keeps its trust and connection pool.
+            // The next fresh TLS connection must not reread this empty bundle.
+            fs::write(&bundle, "")?;
+        }
+
+        let wrong_host = format!("https://127.0.0.1:{port}/ranges");
+        let (client, server) = timeout(Duration::from_secs(4), async {
+            tokio::join!(fetch_body(&wrong_host), async {
+                let (socket, _) = listener.accept().await?;
+                acceptor.accept(socket).await
+            })
+        })
+        .await?;
+        assert!(
+            client.is_err(),
+            "recovery disabled certificate hostname checks"
+        );
+        assert!(
+            server.is_err(),
+            "invalid-host client completed its TLS handshake"
+        );
         Ok(())
     }
 
