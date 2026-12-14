@@ -6100,10 +6100,6 @@ async fn run_daemon() -> Result<()> {
     validate_daemon_proxy_selection(&config)?;
     let active_id = config.active_proxy.clone();
 
-    if config.targets.is_empty() {
-        bail!("No targets configured. Add domains with `rust_proxy targets add`.");
-    }
-
     metrics::set_target_proxy_counts(config.targets.len(), config.proxies.len());
     metrics::set_effective_proxy(
         config.proxies.iter().map(|p| p.id.as_str()),
@@ -7380,16 +7376,12 @@ fn stage_target_outcomes(
 ) -> Result<(RouteInventory, HashSet<String>)> {
     let mut candidate = inventory.clone();
     let entries = candidate.apply(outcomes);
-    // A deliberate removal may withdraw the last resolved target while an
-    // already-configured target still has no usable addresses. Do not keep
-    // routing the removed target merely to satisfy the startup coverage gate.
+    // A deliberate removal may withdraw the last usable domain or feed while
+    // an already-configured source still has no usable addresses. Do not keep
+    // routing the removed source merely to satisfy the startup coverage gate.
     // Subsequent refreshes of that intentionally empty generation are valid
-    // too. Startup and wholly unresolved new domain/provider sources still
-    // require usable target coverage before they can be published.
-    let only_applied_sources = inventory
-        .sources
-        .keys()
-        .any(|source| matches!(source, RouteSource::Domain(_)))
+    // too. Startup and wholly unresolved new sources still require coverage.
+    let only_applied_sources = !inventory.sources.is_empty()
         && candidate
             .sources
             .keys()
@@ -7401,6 +7393,19 @@ fn stage_target_outcomes(
         && !only_applied_sources
     {
         bail!("No configured target has usable IPv4 coverage; refusing to publish provider-only routing");
+    }
+    // An empty domain list explicitly selects provider-only or idle routing.
+    // Failed enabled feeds must not masquerade as an intentional idle config;
+    // at least one needs coverage when this generation has no applied history.
+    let provider_ranges_enabled = config.settings.include_aws_ip_ranges
+        || config.settings.include_cloudflare_ip_ranges
+        || config.settings.include_google_ip_ranges;
+    if config.targets.is_empty()
+        && provider_ranges_enabled
+        && entries.is_empty()
+        && !only_applied_sources
+    {
+        bail!("No enabled provider feed has usable IPv4 coverage; refusing to publish empty provider routing");
     }
     Ok((candidate, entries))
 }
@@ -9851,6 +9856,172 @@ mod tests {
             )],
         );
         assert!(replacement.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn provider_only_startup_requires_coverage_and_retains_partial_failures() -> Result<()> {
+        let config = AppConfig {
+            targets: Vec::new(),
+            settings: Settings {
+                include_aws_ip_ranges: true,
+                include_cloudflare_ip_ranges: true,
+                include_google_ip_ranges: false,
+                ..Settings::default()
+            },
+            ..AppConfig::default()
+        };
+        let aws = RouteSource::Provider("aws");
+        let cloudflare = RouteSource::Provider("cloudflare");
+        let empty = RouteInventory::default();
+        for outcome in [Ok(HashSet::new()), Err(anyhow::anyhow!("provider outage"))] {
+            let result = stage_target_outcomes(
+                &config,
+                &empty,
+                vec![
+                    (aws.clone(), outcome),
+                    (cloudflare.clone(), Err(anyhow::anyhow!("provider outage"))),
+                ],
+            );
+            let error = result
+                .err()
+                .context("unusable provider-only startup accepted")?;
+            assert!(error
+                .to_string()
+                .contains("No enabled provider feed has usable IPv4 coverage"));
+            assert!(empty.sources.is_empty());
+        }
+
+        let (usable, entries) = stage_target_outcomes(
+            &config,
+            &empty,
+            vec![
+                (aws.clone(), Err(anyhow::anyhow!("provider outage"))),
+                (cloudflare.clone(), Ok(route_set(&["198.51.100.0/24"]))),
+            ],
+        )?;
+        assert_eq!(entries, route_set(&["198.51.100.0/24"]));
+        assert!(usable.sources[&cloudflare].last_success_at.is_some());
+        assert!(usable.sources[&cloudflare].last_error.is_none());
+        assert!(usable.sources[&aws].entries.is_empty());
+        assert!(usable.sources[&aws].last_success_at.is_none());
+        assert!(usable.sources[&aws].last_error.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn idle_startup_can_add_sources_but_cannot_mask_new_provider_failure() -> Result<()> {
+        let mut config = AppConfig {
+            targets: Vec::new(),
+            settings: Settings {
+                include_aws_ip_ranges: false,
+                include_cloudflare_ip_ranges: false,
+                include_google_ip_ranges: false,
+                ..Settings::default()
+            },
+            ..AppConfig::default()
+        };
+        let (idle, entries) =
+            stage_target_outcomes(&config, &RouteInventory::default(), Vec::new())?;
+        assert!(idle.sources.is_empty());
+        assert!(entries.is_empty());
+
+        config.settings.include_cloudflare_ip_ranges = true;
+        assert!(stage_target_outcomes(
+            &config,
+            &idle,
+            vec![(
+                RouteSource::Provider("cloudflare"),
+                Err(anyhow::anyhow!("new provider outage")),
+            )],
+        )
+        .is_err());
+        let (routed, entries) = stage_target_outcomes(
+            &config,
+            &idle,
+            vec![(
+                RouteSource::Provider("cloudflare"),
+                Ok(route_set(&["198.51.100.0/24"])),
+            )],
+        )?;
+        assert_eq!(entries, route_set(&["198.51.100.0/24"]));
+
+        // Removing the last configured source produces the same idle state
+        // that an intentional zero-source startup admits.
+        config.settings.include_cloudflare_ip_ranges = false;
+        let (withdrawn, entries) = stage_target_outcomes(&config, &routed, Vec::new())?;
+        assert!(withdrawn.sources.is_empty());
+        assert!(entries.is_empty());
+
+        config.targets = vec![TargetSpec::Simple("new-idle-target.invalid".into())];
+        let domain = RouteSource::Domain("new-idle-target.invalid".into());
+        assert!(stage_target_outcomes(
+            &config,
+            &withdrawn,
+            vec![(domain.clone(), Err(anyhow::anyhow!("new target outage")))],
+        )
+        .is_err());
+        let (_, entries) = stage_target_outcomes(
+            &config,
+            &withdrawn,
+            vec![(domain, Ok(route_set(&["198.51.100.7"])))],
+        )?;
+        assert_eq!(entries, route_set(&["198.51.100.7"]));
+        Ok(())
+    }
+
+    #[test]
+    fn provider_only_withdrawal_can_remain_empty_and_later_recover() -> Result<()> {
+        let aws = RouteSource::Provider("aws");
+        let cloudflare = RouteSource::Provider("cloudflare");
+        let google = RouteSource::Provider("google");
+        let mut previous = RouteInventory::default();
+        previous.apply(vec![
+            (aws.clone(), Ok(route_set(&["198.51.100.0/24"]))),
+            (cloudflare.clone(), Err(anyhow::anyhow!("provider outage"))),
+        ]);
+        let mut config = AppConfig {
+            targets: Vec::new(),
+            settings: Settings {
+                include_aws_ip_ranges: false,
+                include_cloudflare_ip_ranges: true,
+                include_google_ip_ranges: false,
+                ..Settings::default()
+            },
+            ..AppConfig::default()
+        };
+        for _ in 0..3 {
+            let (withdrawn, entries) = stage_target_outcomes(
+                &config,
+                &previous,
+                vec![(cloudflare.clone(), Err(anyhow::anyhow!("provider outage")))],
+            )?;
+            assert!(entries.is_empty());
+            assert!(!withdrawn.sources.contains_key(&aws));
+            assert!(withdrawn.sources[&cloudflare].last_error.is_some());
+            previous = withdrawn;
+        }
+
+        config.settings.include_google_ip_ranges = true;
+        assert!(stage_target_outcomes(
+            &config,
+            &previous,
+            vec![
+                (cloudflare.clone(), Err(anyhow::anyhow!("provider outage"))),
+                (google.clone(), Err(anyhow::anyhow!("new provider outage"))),
+            ],
+        )
+        .is_err());
+        let (recovered, entries) = stage_target_outcomes(
+            &config,
+            &previous,
+            vec![
+                (cloudflare, Err(anyhow::anyhow!("provider outage"))),
+                (google, Ok(route_set(&["203.0.113.0/24"]))),
+            ],
+        )?;
+        assert!(!recovered.sources.contains_key(&aws));
+        assert_eq!(entries, route_set(&["203.0.113.0/24"]));
         Ok(())
     }
 

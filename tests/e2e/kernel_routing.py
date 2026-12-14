@@ -11,6 +11,7 @@ import shlex
 import shutil
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -22,6 +23,7 @@ CLIENT = "198.18.0.1"
 UPSTREAM = "198.18.0.2"
 TARGET = "198.18.0.3"
 CONTROL = "198.18.0.4"
+FEED = "198.18.0.5"
 ORIGIN_PORT = 18080
 PROXY_PORT = 13128
 PID_FILE = Path("/run/rust_proxy.pid")
@@ -97,11 +99,58 @@ async def peer(ready, log, upstream=UPSTREAM, target=TARGET, control=CONTROL):
                 backend.close()
             writer.close()
 
+    async def provider_feed(reader, writer):
+        try:
+            request = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=4)
+            with (ready.parent / "feed.log").open("ab") as stream:
+                stream.write(request)
+            headers = request.lower().split(b"\r\n")
+            require(request.startswith(b"GET /ips-v4 HTTP/1.1\r\n")
+                    and b"host: www.cloudflare.com" in headers
+                    and any(header.startswith(b"user-agent: rust_proxy/") for header in headers),
+                    f"unexpected production feed request: {request!r}")
+            mode = (ready.parent / "feed-mode").read_text().strip()
+            require(mode in ("ready", "error", "empty"), f"unknown feed mode {mode}")
+            status = b"503 Unavailable" if mode == "error" else b"200 OK"
+            body = f"{target}/32\n".encode() if mode == "ready" else b""
+            writer.write(b"HTTP/1.1 " + status + b"\r\nContent-Length: "
+                         + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+            await writer.drain()
+        finally:
+            writer.close()
+
+    feed_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    feed_tls.load_cert_chain(ready.parent / "feed.crt", ready.parent / "feed.key")
     async with await asyncio.start_server(origin, target, ORIGIN_PORT), \
             await asyncio.start_server(origin, control, ORIGIN_PORT), \
-            await asyncio.start_server(connect, upstream, PROXY_PORT):
+            await asyncio.start_server(connect, upstream, PROXY_PORT), \
+            await asyncio.start_server(provider_feed, FEED, 443, ssl=feed_tls):
         ready.touch()
         await asyncio.Event().wait()
+
+
+def prepare_provider_feed_fixture():
+    """Trust a private CA while exercising the unchanged production HTTPS URL."""
+    ca_key, ca_cert = WORK / "feed-ca.key", WORK / "feed-ca.crt"
+    key, request, cert = WORK / "feed.key", WORK / "feed.csr", WORK / "feed.crt"
+    extensions = WORK / "feed.ext"
+    extensions.write_text("basicConstraints=critical,CA:FALSE\n"
+                          "keyUsage=critical,digitalSignature,keyEncipherment\n"
+                          "extendedKeyUsage=serverAuth\n"
+                          "subjectAltName=DNS:www.cloudflare.com\n")
+    run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+        "-keyout", str(ca_key), "-out", str(ca_cert),
+        "-subj", "/CN=rust_proxy isolated feed CA",
+        "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign", stderr=subprocess.STDOUT)
+    run("openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key),
+        "-out", str(request), "-subj", "/CN=www.cloudflare.com", stderr=subprocess.STDOUT)
+    run("openssl", "x509", "-req", "-in", str(request), "-CA", str(ca_cert),
+        "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(cert), "-days", "2",
+        "-extfile", str(extensions), stderr=subprocess.STDOUT)
+    (WORK / "feed-mode").write_text("ready")
+    (WORK / "feed.log").touch()
+    (WORK / "empty-cert-dir").mkdir()
 
 
 def exchange(address, source, label):
@@ -377,6 +426,126 @@ allow_direct_fallback = {str(health).lower()}
 degradation_delay_secs = 0
 metrics_enabled = false
 ''')
+
+
+def qualify_source_only_startup(binary, env, config, log, baseline):
+    """Cold provider-only and idle starts use the real resolver, HTTPS and NAT."""
+    chain, ipset, _ = FIRST
+    write_config(config, FIRST)
+    expected_connect = f"CONNECT {TARGET}:{ORIGIN_PORT} HTTP/1.1"
+    for scenario in ("idle", "provider", "idle-restart"):
+        if scenario == "provider":
+            run(binary, "targets", "ranges", "--enable", "cloudflare", env=env)
+        before_requests = log.read_text().splitlines()
+        with (WORK / f"source-{scenario}.log").open("w+") as daemon_log:
+            with subprocess.Popen([binary, "daemon"], env=env, stdout=daemon_log,
+                                  stderr=subprocess.STDOUT) as daemon:
+                observed = {}
+
+                def ready():
+                    status = json.loads(run(binary, "status", "--json", env=env))
+                    return (status["daemon_running"] and status["rules_active"]
+                            and status["daemon"]["snapshot"]["identity"]["pid"] == daemon.pid)
+
+                def applied(names, after=0, stale=False):
+                    report = json.loads(run(binary, "targets", "routes", "--json", env=env))
+                    if not report["inventory_available"] or report["routing_generation"] <= after:
+                        return False
+                    sources = {source["source"]: source for source in report["sources"]
+                               if source["kind"] in ("dns", "provider")}
+                    if sources.keys() != names or any(source["stale"] != stale
+                                                     for source in sources.values()):
+                        return False
+                    observed.update(report=report, sources=sources)
+                    return True
+
+                try:
+                    wait_for(daemon, f"{scenario} daemon readiness", ready)
+                    initial_sources = {"provider:cloudflare"} if scenario == "provider" else set()
+                    wait_for(daemon, f"{scenario} initial source inventory",
+                             lambda: applied(initial_sources))
+                    require(run("iptables", "-t", "nat", "-S").splitlines()
+                            .count(f"-A OUTPUT -j {chain}") == 1,
+                            f"{scenario} did not install exactly one owned OUTPUT jump")
+                    if scenario == "provider":
+                        provider = observed["sources"]["provider:cloudflare"]
+                        require(provider["entries"] == [f"{TARGET}/32"]
+                                and provider["last_success_at"] is not None,
+                                f"provider-only startup published incorrect coverage: {provider}")
+                        require("GET /ips-v4 HTTP/1.1" in (WORK / "feed.log").read_text(),
+                                "provider-only startup did not fetch the production HTTPS feed")
+                        run("ipset", "test", ipset, TARGET)
+                        exchange("selected.test", UPSTREAM, "provider-only startup tunnels its range")
+                        exchange("unlisted.test", CLIENT, "provider-only startup leaves other IPs direct")
+                        before_generation = observed["report"]["routing_generation"]
+                        (WORK / "feed-mode").write_text("error")
+                        daemon.send_signal(signal.SIGHUP)
+                        wait_for(daemon, "provider-only feed failure retains coverage",
+                                 lambda: applied(initial_sources, before_generation, stale=True))
+                        retained = observed["sources"]["provider:cloudflare"]
+                        require(retained["entries"] == provider["entries"]
+                                and retained["last_success_at"] == provider["last_success_at"],
+                                "failed feed replaced the last usable provider-only generation")
+                        exchange("selected.test", UPSTREAM, "provider-only routing survives feed outage")
+                        before_generation = observed["report"]["routing_generation"]
+                        run(binary, "targets", "ranges", "--disable", "cloudflare", env=env)
+                        wait_for(daemon, "withdrawal of the last provider range",
+                                 lambda: applied(set(), before_generation))
+                        (WORK / "feed-mode").write_text("ready")
+                        expected_requests = before_requests + [expected_connect, expected_connect]
+                    elif scenario == "idle":
+                        exchange("selected.test", CLIENT, "zero-source startup leaves traffic direct")
+                        before_generation = observed["report"]["routing_generation"]
+                        run(binary, "targets", "add", "selected.test", env=env)
+                        wait_for(daemon, "first domain added to an idle daemon",
+                                 lambda: applied({"dns:selected.test"}, before_generation))
+                        run("ipset", "test", ipset, TARGET)
+                        exchange("selected.test", UPSTREAM, "idle daemon starts routing after target add")
+                        before_generation = observed["report"]["routing_generation"]
+                        run(binary, "targets", "remove", "selected.test", env=env)
+                        wait_for(daemon, "last domain removed from the running daemon",
+                                 lambda: applied(set(), before_generation))
+                        expected_requests = before_requests + [expected_connect]
+                    else:
+                        # This is the exact configuration left by the preceding
+                        # live removal, with no rewrite or extra target added.
+                        expected_requests = before_requests
+                    require(not any(line.startswith(f"add {ipset} ")
+                                    for line in run("ipset", "save", ipset).splitlines()),
+                            f"{scenario} kept a withdrawn route in the kernel")
+                    exchange("selected.test", CLIENT, f"{scenario} empty routing stays direct")
+                    require(log.read_text().splitlines() == expected_requests,
+                            f"{scenario} established unexpected upstream tunnels")
+                    daemon.send_signal(signal.SIGTERM)
+                    require(daemon.wait(timeout=15) == 0, f"{scenario} shutdown failed")
+                finally:
+                    if daemon.poll() is None:
+                        daemon.kill()
+                        daemon.wait(timeout=3)
+                    if sys.exc_info()[0]:
+                        daemon_log.seek(0)
+                        print(daemon_log.read(), file=sys.stderr)
+        require(firewall() == baseline, f"{scenario} startup/teardown changed foreign routing")
+        require(not PID_FILE.exists() and not RECEIPT.exists(),
+                f"{scenario} teardown retained ownership evidence")
+        print(f"PASS {scenario} startup and source transitions through production routing", flush=True)
+
+    for failure in ("error", "empty", "unresolved-domain"):
+        write_config(config, FIRST)
+        run(binary, "targets", "ranges", "--enable", "cloudflare", env=env)
+        (WORK / "feed-mode").write_text("ready" if failure == "unresolved-domain" else failure)
+        if failure == "unresolved-domain":
+            run(binary, "targets", "add", "unresolved.test", env=env)
+        refused = subprocess.run([binary, "daemon"], env=env, text=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+        expected = ("No configured target has usable IPv4 coverage" if failure == "unresolved-domain"
+                    else "No enabled provider feed has usable IPv4 coverage")
+        require(refused.returncode > 0 and expected in refused.stdout,
+                f"{failure} startup was not refused with its coverage failure:\n{refused.stdout}")
+        require(firewall() == baseline and not PID_FILE.exists() and not RECEIPT.exists(),
+                f"{failure} startup left routing or ownership evidence behind")
+        print(f"PASS {failure} startup refuses unusable source coverage and rolls back", flush=True)
+    (WORK / "feed-mode").write_text("ready")
 
 
 def acquisition_wrapper():
@@ -906,7 +1075,8 @@ def isolated(binary, namespace_fds):
         WORK.mkdir(mode=0o700)
         hosts = WORK / "hosts"
         hosts.write_text(f"127.0.0.1 localhost\n{TARGET} selected.test shared.test\n"
-                         f"{CONTROL} unlisted.test\n2001:db8::1 unresolved.test\n")
+                         f"{CONTROL} unlisted.test\n2001:db8::1 unresolved.test\n"
+                         f"{FEED} www.cloudflare.com\n")
         run("mount", "--bind", str(hosts), "/etc/hosts")
         run("ip", "link", "set", "lo", "up")
         run("ip", "netns", "add", "rp-peer")
@@ -917,7 +1087,7 @@ def isolated(binary, namespace_fds):
         run("ip", "-n", "rp-peer", "link", "set", "lo", "up")
         run("ip", "-n", "rp-peer", "addr", "add", f"{UPSTREAM}/24", "dev", "rp-far")
         run("ip", "-n", "rp-peer", "link", "set", "rp-far", "up")
-        for address in (TARGET, CONTROL):
+        for address in (TARGET, CONTROL, FEED):
             run("ip", "-n", "rp-peer", "addr", "add", f"{address}/32", "dev", "rp-far")
         # Foreign entries must survive teardown, including their contents.
         run("ipset", "create", "rp_foreign", "hash:net")
@@ -928,11 +1098,15 @@ def isolated(binary, namespace_fds):
     except subprocess.CalledProcessError as error:
         return unavailable(f"isolated namespace/kernel setup failed: {error}")
 
+    prepare_provider_feed_fixture()
     config = WORK / "config.toml"
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith("RUST_PROXY_") and k != "NOTIFY_SOCKET"}
+           if not k.startswith("RUST_PROXY_") and k != "NOTIFY_SOCKET"
+           and k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
     env.update(RUST_PROXY_CONFIG=str(config), RUST_PROXY_STATE_DIR=str(WORK / "state"),
-               RUST_LOG="info", RUST_PROXY_OUTPUT_FORMAT="json")
+               RUST_LOG="info", RUST_PROXY_OUTPUT_FORMAT="json",
+               SSL_CERT_FILE=str(WORK / "feed-ca.crt"),
+               SSL_CERT_DIR=str(WORK / "empty-cert-dir"))
     ready, log = WORK / "peer.ready", WORK / "connect.log"
     log.touch()
     baseline = firewall()
@@ -941,6 +1115,7 @@ def isolated(binary, namespace_fds):
         try:
             wait_for(remote, "peer listeners", ready.exists)
             exchange("selected.test", CLIENT, "direct before startup")
+            qualify_source_only_startup(binary, env, config, log, baseline)
             write_config(config, FIRST)
             qualify_daemon(binary, env, log, FIRST, baseline, signal.SIGKILL,
                            verify_target_withdrawal=True)
@@ -1532,7 +1707,7 @@ def main():
     if sys.platform != "linux" or os.geteuid() != 0:
         return unavailable("requires Linux root with namespace and firewall capabilities")
     for tool in ("unshare", "mount", "ip", "iptables", "iptables-restore", "iptables-save", "ipset",
-                 "setpriv"):
+                 "setpriv", "openssl"):
         if not shutil.which(tool):
             return unavailable(f"missing {tool}")
     firewall_version = run("iptables", "--version").strip()

@@ -101,6 +101,21 @@ pub fn validate_config(config: &AppConfig, config_path: &Path) -> ValidationRepo
 
     // Validate targets
     results.extend(validate_targets(&config.targets));
+    if config.targets.is_empty()
+        && !config.settings.include_aws_ip_ranges
+        && !config.settings.include_cloudflare_ip_ranges
+        && !config.settings.include_google_ip_ranges
+    {
+        results.push(
+            ValidationResult::warning(
+                "target",
+                "No domains or provider feeds configured; daemon will start idle with no intercepted traffic",
+            )
+            .with_suggestion(
+                "Add domains with `rust_proxy targets add <domain>` or enable feeds with `rust_proxy targets ranges --enable <provider>`",
+            ),
+        );
+    }
 
     // Validate settings
     results.extend(validate_settings(&config.settings));
@@ -290,14 +305,6 @@ pub fn validate_targets(targets: &[TargetSpec]) -> Vec<ValidationResult> {
                 }
             }
         }
-    }
-
-    // Warn if no targets defined
-    if targets.is_empty() {
-        results.push(
-            ValidationResult::warning("target", "No targets configured")
-                .with_suggestion("Add targets with: rust_proxy targets add <domain>"),
-        );
     }
 
     results
@@ -990,6 +997,57 @@ mod tests {
         let targets = vec![TargetSpec::Simple("api.example.com/v1".to_string())];
         let results = validate_targets(&targets);
         assert!(results.iter().any(|r| r.message.contains("path")));
+    }
+
+    #[test]
+    fn source_validation_distinguishes_provider_only_routing_from_idle() {
+        let mut config = AppConfig {
+            targets: Vec::new(),
+            active_proxy: Some("provider-upstream".into()),
+            proxies: vec![ProxyConfig {
+                id: "provider-upstream".into(),
+                url: "http://127.0.0.1:3128".into(),
+                auth: ProxyAuth::default(),
+                priority: None,
+                health_check_url: None,
+                weight: 100,
+            }],
+            ..AppConfig::default()
+        };
+        for settings in [
+            Settings {
+                include_aws_ip_ranges: true,
+                ..Settings::default()
+            },
+            Settings {
+                include_cloudflare_ip_ranges: true,
+                ..Settings::default()
+            },
+            Settings {
+                include_google_ip_ranges: true,
+                ..Settings::default()
+            },
+        ] {
+            config.settings = settings;
+            let report = validate_config(&config, Path::new("provider-only.toml"));
+            assert!(!report.has_errors(), "{report:?}");
+            assert!(!report.has_warnings(), "{report:?}");
+        }
+
+        config.settings = Settings::default();
+        let report = validate_config(&config, Path::new("idle.toml"));
+        assert!(!report.has_errors(), "{report:?}");
+        let target_warnings: Vec<_> = report
+            .results
+            .iter()
+            .filter(|result| result.category == "target")
+            .collect();
+        assert_eq!(target_warnings.len(), 1);
+        assert_eq!(target_warnings[0].severity, ValidationSeverity::Warning);
+        assert!(target_warnings[0].message.contains("start idle"));
+        assert!(target_warnings[0]
+            .message
+            .contains("no intercepted traffic"));
     }
 
     #[test]

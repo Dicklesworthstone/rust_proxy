@@ -318,6 +318,11 @@ The command reports configured choices. A running daemon reconciles saved
 changes through its normal reload path; `rust_proxy status` shows the applied
 routing generation and source freshness.
 
+Provider ranges can also supply the entire routing set when `targets = []`.
+Startup then requires usable IPv4 ranges from at least one enabled feed; failed
+feeds remain visible as stale sources. Subsequent feed outages preserve the
+last usable ranges until that feed is explicitly disabled.
+
 **Routing scope:** the kernel matches destination IPv4 addresses for TCP, not
 HTTP hostnames or TLS SNI. Even with all feeds disabled, other domains sharing
 a resolved target address can be routed through the proxy. Enabling a feed adds
@@ -371,6 +376,18 @@ Run the transparent proxy daemon (requires sudo).
 ```bash
 sudo rust_proxy daemon
 ```
+
+An empty domain list with every provider feed disabled starts an idle daemon
+with an empty routing set. Traffic stays direct, and adding a target or enabling
+a feed starts routing through the normal live reload. Removing the last source
+returns the daemon to the same idle state, which also survives a restart.
+The configured upstream selection must still be valid.
+
+Configured sources must supply usable coverage at startup. A nonempty domain
+list needs at least one target with an IPv4 address, even when provider feeds
+succeed. With no domains and enabled feeds, at least one feed must succeed.
+Resolution or feed failures cannot silently turn those configurations into
+an idle daemon.
 
 ### `rust_proxy deactivate`
 
@@ -1110,8 +1127,9 @@ Upstream Proxy → Internet
 
 ### Qualifying Linux kernel routing
 
-On a Linux test host with Python 3.10+, util-linux, iproute2, iptables, nftables and
-ipset, run the same packet-path test used by Linux CI against a freshly built binary:
+On a Linux test host with Python 3.10+, OpenSSL, util-linux, iproute2, iptables,
+nftables and ipset, run the same packet-path test used by Linux CI against a
+freshly built binary:
 
 ```bash
 cargo build --locked
@@ -1177,10 +1195,17 @@ rust_proxy proxy list
 # verify credentials and reachability
 ```
 
-### "No targets configured"
+### "No usable IPv4 coverage" at startup
+
+Check DNS for configured domains and HTTPS connectivity for enabled provider
+feeds. A nonempty domain list needs a usable IPv4 target; successful provider
+downloads do not hide unresolved domain targets. For provider-only routing,
+at least one enabled feed must supply ranges. To start intentionally idle,
+use `targets = []` and disable all provider feeds, then add sources when ready.
 
 ```bash
 rust_proxy targets add api.openai.com
+rust_proxy targets ranges --json
 ```
 
 ## Limitations
