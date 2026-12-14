@@ -548,18 +548,58 @@ impl RestartRoutingInventory {
 
 /// Read an already-published pair while the caller owns the daemon lifetime
 /// lock. Invalid history is optional startup evidence: callers log its error
-/// and continue fresh discovery. The bounded native reader owns this short
-/// persistence transaction, and never changes runtime or firewall state.
-pub(crate) fn load_restart_routing_inventory(
+/// and continue fresh discovery. Only the awaiting caller owns the persistence
+/// transaction: a timed-out native read must not block fresh startup publication.
+pub(crate) async fn load_restart_routing_inventory(
     config_path: &Path,
 ) -> Result<Option<RestartRoutingInventory>> {
-    load_restart_routing_inventory_at(config_path, &runtime_snapshot_path()?)
+    let config_path = config_path.to_path_buf();
+    tokio::time::timeout(Duration::from_secs(10), async move {
+        let prepared = tokio::task::spawn_blocking(move || {
+            prepare_restart_routing_read(&config_path, &runtime_snapshot_path()?)
+        })
+        .await
+        .context("Historical routing preparation worker failed")??;
+        let Some((transaction, read)) = prepared else {
+            return Ok(None);
+        };
+        let result = tokio::task::spawn_blocking(move || read_restart_routing_inventory(read))
+            .await
+            .context("Historical routing reader worker failed")?;
+        drop(transaction);
+        result
+    })
+    .await
+    .context("Historical routing inventory exceeded its ten-second configuration I/O budget")?
 }
 
+#[cfg(test)]
 fn load_restart_routing_inventory_at(
     config_path: &Path,
     runtime_path: &Path,
 ) -> Result<Option<RestartRoutingInventory>> {
+    let Some((_transaction, read)) = prepare_restart_routing_read(config_path, runtime_path)?
+    else {
+        return Ok(None);
+    };
+    read_restart_routing_inventory(read)
+}
+
+struct RestartRoutingRead {
+    config_path: PathBuf,
+    runtime_path: PathBuf,
+    expected_config: PathBuf,
+    trusted_owners: [u32; 3],
+    target: crate::util::LockedDirectoryPath,
+}
+
+/// Only acquire the transaction here. Historical file reads run after the lock
+/// has transferred to the async caller, so cancellation can release it even if
+/// the reader stays blocked inside an ordinary file read.
+fn prepare_restart_routing_read(
+    config_path: &Path,
+    runtime_path: &Path,
+) -> Result<Option<(crate::util::PersistenceLock, RestartRoutingRead)>> {
     use std::os::unix::fs::MetadataExt;
 
     // A new installation has no history. Do not create a directory merely to
@@ -581,12 +621,32 @@ fn load_restart_routing_inventory_at(
     // SAFETY: geteuid has no arguments or memory-safety preconditions.
     let trusted_owners = [0, unsafe { libc::geteuid() }, config_metadata.uid()];
     let transaction = crate::util::PersistenceLock::acquire(runtime_path)?;
-    let directory = transaction
-        .io_path()
+    let read = RestartRoutingRead {
+        config_path: config_path.to_path_buf(),
+        runtime_path: runtime_path.to_path_buf(),
+        expected_config,
+        trusted_owners,
+        target: transaction.detached_read_path(),
+    };
+    Ok(Some((transaction, read)))
+}
+
+fn read_restart_routing_inventory(
+    read: RestartRoutingRead,
+) -> Result<Option<RestartRoutingInventory>> {
+    let RestartRoutingRead {
+        config_path,
+        runtime_path,
+        expected_config,
+        trusted_owners,
+        target,
+    } = read;
+    let directory = target
+        .as_ref()
         .parent()
         .context("Restart routing history has no persistence directory")?;
     validate_restart_metadata(&fs::metadata(directory)?, &trusted_owners, true)?;
-    let (runtime_bytes, _) = read_restart_file(transaction.io_path(), &trusted_owners)?;
+    let (runtime_bytes, _) = read_restart_file(target.as_ref(), &trusted_owners)?;
     let snapshot: LiveRuntimeSnapshot =
         serde_json::from_slice(&runtime_bytes).context("Invalid restart runtime publication")?;
     anyhow::ensure!(
@@ -607,8 +667,7 @@ fn load_restart_routing_inventory_at(
     let expected_file = snapshot
         .routing_inventory_file
         .context("Restart runtime publication has no inventory fingerprint")?;
-    let inventory_path =
-        transaction.sibling_target(&routing_inventory_path(transaction.io_path()))?;
+    let inventory_path = target.sibling_target(&routing_inventory_path(target.as_ref()))?;
     let (inventory_bytes, inventory_metadata) =
         read_restart_file(&inventory_path, &trusted_owners)?;
     anyhow::ensure!(
@@ -710,11 +769,9 @@ fn load_restart_routing_inventory_at(
     // Do not accept a replaced directory or an alias switched while reading.
     // The pair remains historical even if its owner is stopped or has crashed;
     // deliberately do not require readiness or a currently live old process.
-    transaction
-        .detached_read_path()
-        .verify_config_selection(runtime_path)?;
+    target.verify_config_selection(&runtime_path)?;
     anyhow::ensure!(
-        configuration_identity_path(config_path)? == expected_config,
+        configuration_identity_path(&config_path)? == expected_config,
         "Configuration selection changed while reading restart routing history"
     );
     validate_restart_metadata(&fs::metadata(directory)?, &trusted_owners, true)?;
@@ -5407,6 +5464,142 @@ mod tests {
         let absent = work.join("absent").join("runtime.json");
         assert!(load_restart_routing_inventory_at(&config, &absent)?.is_none());
         assert!(!absent.parent().unwrap().exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn restart_reader_cancellation_releases_lock_before_native_completion() -> Result<()> {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        use std::process::Stdio;
+
+        const CHILD: &str = "RUST_PROXY_TEST_CANCELLED_RESTART_HISTORY";
+        if let Some(work) = std::env::var_os(CHILD) {
+            let work = PathBuf::from(work);
+            let config = work.join("config.toml");
+            let path = work.join("runtime.json");
+            let before = fs::metadata(&path)?;
+            let read_config = config.clone();
+            let reader =
+                tokio::spawn(async move { load_restart_routing_inventory(&read_config).await });
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while fs::read(work.join("entered")).ok().as_deref() != Some(b"1") {
+                    anyhow::ensure!(
+                        !reader.is_finished(),
+                        "history reader finished before fault"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .context("native history read never entered the injected stall")??;
+            let directory = fs::File::open(&work)?;
+            // SAFETY: this separate live descriptor only probes the existing
+            // transaction; a failed nonblocking flock acquires no lock.
+            assert_eq!(
+                unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                -1
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            // Future publications must read normally; the already-entered
+            // native call still waits for an independent release marker.
+            fs::rename(work.join("armed"), work.join("armed-used"))?;
+            reader.abort();
+            assert!(reader.await.unwrap_err().is_cancelled());
+            assert!(!work.join("release").exists());
+            let mut replacement =
+                snapshot_with_inventory(live_fixture(&config, 0).await?, &["198.51.100.19"]);
+            replacement.applied.config_generation += 1;
+            replacement.applied.routing_generation += 1;
+            publish_runtime_snapshot(&path, &replacement)
+                .context("cancelled history retained the publication lock")?;
+            let committed = fs::read(&path)?;
+            let routes = fs::read(routing_inventory_path(&path))?;
+            fs::write(work.join("release"), b"released")?;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let retained =
+                        fs::read_dir("/proc/self/fd")?
+                            .filter_map(Result::ok)
+                            .any(|fd| {
+                                fs::metadata(fd.path()).is_ok_and(|metadata| {
+                                    (metadata.dev(), metadata.ino()) == (before.dev(), before.ino())
+                                })
+                            });
+                    if !retained {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .context("abandoned native history read did not finish after release")??;
+            assert_eq!(fs::read(&path)?, committed);
+            assert_eq!(fs::read(routing_inventory_path(&path))?, routes);
+            return Ok(());
+        }
+
+        let work = tempfile::tempdir()?.keep();
+        restart_inventory_fixture(&work).await?;
+        fs::write(work.join("armed"), b"armed")?;
+        let library = work.join("stalled-history-read.so");
+        let mut compiler = std::process::Command::new("cc")
+            .args([
+                "-std=c11", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror", "-x", "c",
+                "-", "-o",
+            ])
+            .arg(&library)
+            .arg("-ldl")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("native history-read fixture requires a working C compiler")?;
+        compiler
+            .stdin
+            .take()
+            .context("C compiler has no input pipe")?
+            .write_all(include_str!("../tests/e2e/stalled_regular_read.c").as_bytes())?;
+        let compiled = compiler.wait_with_output()?;
+        anyhow::ensure!(
+            compiled.status.success(),
+            "history-read fixture compilation failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let output = tokio::time::timeout(
+            Duration::from_secs(12),
+            tokio::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "state::tests::restart_reader_cancellation_releases_lock_before_native_completion",
+                    "--nocapture",
+                ])
+                .env(CHILD, &work)
+                .env("LD_PRELOAD", &library)
+                .env("RUST_PROXY_STATE_DIR", &work)
+                .env("RUST_PROXY_STALLED_READ_TARGET", work.join("runtime.json"))
+                .env("RUST_PROXY_STALLED_READ_ARMED", work.join("armed"))
+                .env("RUST_PROXY_STALLED_READ_ENTERED", work.join("entered"))
+                .env("RUST_PROXY_STALLED_READ_RELEASE", work.join("release"))
+                .env_remove("RUST_PROXY_STALLED_READ_LOCKED_DIRECTORY")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .context("cancelled native history-reader child did not exit")??;
+        anyhow::ensure!(
+            output.status.success(),
+            "cancelled native history-reader child failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         Ok(())
     }
 

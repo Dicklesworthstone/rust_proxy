@@ -8,6 +8,8 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
+use crate::routing::SourceObservation;
+
 /// Maximum concurrent DNS lookups to avoid overwhelming the resolver
 const MAX_CONCURRENT_DNS: usize = 32;
 static SYSTEM_LOOKUP_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_DNS);
@@ -70,6 +72,7 @@ struct UpstreamDnsObservation {
 pub(crate) struct NativeDnsAnswer {
     addresses: Vec<SocketAddr>,
     started_at: Instant,
+    observed: SourceObservation,
     lookup: Arc<()>,
 }
 
@@ -78,6 +81,7 @@ impl NativeDnsAnswer {
         Self {
             addresses,
             started_at: Instant::now(),
+            observed: SourceObservation::now(),
             lookup: Arc::new(()),
         }
     }
@@ -90,6 +94,7 @@ fn observe_native_lookup(
     lookup().map(|addresses| NativeDnsAnswer {
         addresses,
         started_at,
+        observed: SourceObservation::now(),
         lookup: Arc::new(()),
     })
 }
@@ -276,7 +281,7 @@ impl UpstreamDnsCache {
             entry.succeeded_at = None;
         } else {
             entry.addresses = addresses.to_vec();
-            entry.succeeded_at = Some(now);
+            entry.succeeded_at = Some(answer.observed.monotonic);
         }
         entry.used_at = now;
         entry.warned_at = None;
@@ -351,6 +356,7 @@ impl UpstreamDnsCache {
             Ok(NativeDnsAnswer {
                 addresses: lookup.await?,
                 started_at,
+                observed: SourceObservation::now(),
                 lookup: Arc::new(()),
             })
         })
@@ -457,10 +463,15 @@ pub(crate) async fn lookup_upstream_with_fallback(
 #[allow(dead_code)]
 pub struct DnsResolutionReport {
     pub resolved: Vec<(String, Vec<IpAddr>)>,
+    /// One observation for each resolved answer, including duplicate hosts.
+    /// It belongs to the native worker's completion, not batch delivery.
+    pub(crate) observations: Vec<SourceObservation>,
     pub failed: Vec<(String, String)>,
     pub total_domains: usize,
     pub elapsed: Duration,
 }
+
+type ObservedHostOutcome<'a> = Result<(&'a [IpAddr], Option<SourceObservation>), &'a str>;
 
 /// IPv4-mapped IPv6 sockets emit IPv4 packets. Other IPv6 addresses never
 /// enter the IPv4 NAT rules, including IPv4-compatible and NAT64 addresses.
@@ -480,13 +491,14 @@ impl DnsResolutionReport {
     pub(crate) fn outcomes_by_host(
         &self,
         accept_answer: impl Fn(&[IpAddr]) -> bool,
-    ) -> HashMap<&str, Result<&[IpAddr], &str>> {
+    ) -> HashMap<&str, ObservedHostOutcome<'_>> {
         let mut index = HashMap::with_capacity(self.resolved.len() + self.failed.len());
-        for (host, addresses) in &self.resolved {
+        for (position, (host, addresses)) in self.resolved.iter().enumerate() {
             if accept_answer(addresses) {
-                index
-                    .entry(host.as_str())
-                    .or_insert(Ok(addresses.as_slice()));
+                index.entry(host.as_str()).or_insert(Ok((
+                    addresses.as_slice(),
+                    self.observations.get(position).copied(),
+                )));
             }
         }
         for (host, error) in &self.failed {
@@ -555,12 +567,8 @@ impl DnsResolutionReport {
 }
 
 /// Resolve a single domain to its IP addresses
-async fn resolve_domain(domain: &str) -> Result<Vec<IpAddr>> {
-    Ok(lookup_background_socket_addrs(domain, 0)
-        .await?
-        .into_iter()
-        .map(|address| address.ip())
-        .collect())
+async fn resolve_domain(domain: &str) -> Result<NativeDnsAnswer> {
+    lookup_background_observed_socket_addrs(domain, 0).await
 }
 
 /// Share one bound on native resolver workers across routing refreshes,
@@ -808,6 +816,12 @@ pub(crate) async fn lookup_background_socket_addrs(
     host: &str,
     port: u16,
 ) -> Result<Vec<SocketAddr>> {
+    Ok(lookup_background_observed_socket_addrs(host, port)
+        .await?
+        .addresses)
+}
+
+async fn lookup_background_observed_socket_addrs(host: &str, port: u16) -> Result<NativeDnsAnswer> {
     lookup_socket_addrs_with_quotas(
         host,
         port,
@@ -824,23 +838,24 @@ async fn lookup_socket_addrs_with_quotas(
     slots: &'static Semaphore,
     non_forwarding_slots: Option<&'static Semaphore>,
     background_slots: Option<&'static Semaphore>,
-) -> Result<Vec<SocketAddr>> {
+) -> Result<NativeDnsAnswer> {
     // Numeric endpoints need no system resolver and must remain usable even
     // when stalled native lookups have exhausted the shared worker budget.
     if let Ok(address) = host.parse::<IpAddr>() {
-        return Ok(vec![SocketAddr::new(address, port)]);
+        return Ok(NativeDnsAnswer::new(vec![SocketAddr::new(address, port)]));
     }
     let host = host.to_owned();
-    let lookup = move || Ok((host.as_str(), port).to_socket_addrs()?.collect());
+    let lookup =
+        move || observe_native_lookup(|| Ok((host.as_str(), port).to_socket_addrs()?.collect()));
     bounded_system_lookup_with_quotas(slots, non_forwarding_slots, background_slots, lookup).await
 }
 
-async fn bounded_system_lookup_with_quotas(
+async fn bounded_system_lookup_with_quotas<T: Send + 'static>(
     slots: &'static Semaphore,
     non_forwarding_slots: Option<&'static Semaphore>,
     background_slots: Option<&'static Semaphore>,
-    lookup: impl FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
-) -> Result<Vec<SocketAddr>> {
+    lookup: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T> {
     // Acquire the most restricted quota first: queued discovery must not hold
     // probe capacity, and queued probes must not hold forwarding capacity.
     let background_slot = match background_slots {
@@ -862,10 +877,10 @@ async fn bounded_system_lookup_with_quotas(
     .await
 }
 
-async fn bounded_system_lookup(
+async fn bounded_system_lookup<T: Send + 'static>(
     slots: &'static Semaphore,
-    lookup: impl FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
-) -> Result<Vec<SocketAddr>> {
+    lookup: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T> {
     let slot = slots.acquire().await?;
     // getaddrinfo may keep running after its async caller times out or the
     // refresh is cancelled. Only the blocking worker can release this slot.
@@ -888,7 +903,7 @@ fn is_transient_dns_error(err: &anyhow::Error) -> bool {
 }
 
 /// Resolve a domain with retry for transient failures
-async fn resolve_with_retry(domain: &str, timeout: Duration) -> Result<Vec<IpAddr>> {
+async fn resolve_with_retry(domain: &str, timeout: Duration) -> Result<NativeDnsAnswer> {
     match tokio::time::timeout(timeout, resolve_domain(domain)).await {
         Ok(Ok(ips)) => Ok(ips),
         Ok(Err(e)) if is_transient_dns_error(&e) => {
@@ -915,12 +930,27 @@ pub async fn resolve_parallel_with_options(
     max_concurrent: usize,
     timeout: Duration,
 ) -> DnsResolutionReport {
+    resolve_parallel_with_lookup(domains, max_concurrent, |domain| async move {
+        resolve_with_retry(&domain, timeout).await
+    })
+    .await
+}
+
+async fn resolve_parallel_with_lookup<F>(
+    domains: &[String],
+    max_concurrent: usize,
+    lookup: impl Fn(String) -> F,
+) -> DnsResolutionReport
+where
+    F: Future<Output = Result<NativeDnsAnswer>>,
+{
     let start = Instant::now();
     let total_domains = domains.len();
 
     if domains.is_empty() {
         return DnsResolutionReport {
             resolved: Vec::new(),
+            observations: Vec::new(),
             failed: Vec::new(),
             total_domains: 0,
             elapsed: start.elapsed(),
@@ -931,7 +961,10 @@ pub async fn resolve_parallel_with_options(
     // Slots retain input order for diagnostics even when a later lookup wins.
     let mut results: Vec<_> = (0..total_domains).map(|_| None).collect();
     let mut pending = stream::iter(0..total_domains)
-        .map(|index| async move { (index, resolve_with_retry(&domains[index], timeout).await) })
+        .map(|index| {
+            let result = lookup(domains[index].clone());
+            async move { (index, result.await) }
+        })
         .buffer_unordered(max_concurrent.clamp(1, MAX_CONCURRENT_DNS));
     while let Some((index, result)) = pending.next().await {
         results[index] = Some(result);
@@ -942,11 +975,17 @@ pub async fn resolve_parallel_with_options(
         .observe(elapsed.as_secs_f64());
 
     let mut resolved = Vec::new();
+    let mut observations = Vec::new();
     let mut failed = Vec::new();
 
     for (domain, result) in domains.iter().zip(results) {
         match result.expect("completed DNS batch has one result per hostname") {
-            Ok(ips) => {
+            Ok(answer) => {
+                let ips: Vec<_> = answer
+                    .addresses
+                    .iter()
+                    .map(|address| address.ip())
+                    .collect();
                 crate::metrics::DNS_RESOLUTIONS
                     .with_label_values(&["success"])
                     .inc();
@@ -956,6 +995,7 @@ pub async fn resolve_parallel_with_options(
                     "Resolved domain"
                 );
                 resolved.push((domain.clone(), ips));
+                observations.push(answer.observed);
             }
             Err(e) => {
                 let result = if e.to_string().to_ascii_lowercase().contains("timeout") {
@@ -982,6 +1022,7 @@ pub async fn resolve_parallel_with_options(
 
     DnsResolutionReport {
         resolved,
+        observations,
         failed,
         total_domains,
         elapsed,
@@ -1007,6 +1048,106 @@ mod tests {
 
     fn upstream_dns_error() -> anyhow::Error {
         std::io::Error::new(std::io::ErrorKind::NotFound, "controlled resolver failure").into()
+    }
+
+    #[tokio::test]
+    async fn background_native_completion_precedes_delayed_delivery() -> Result<()> {
+        static SLOTS: Semaphore = Semaphore::const_new(1);
+        static BACKGROUND: Semaphore = Semaphore::const_new(1);
+        let (release, released) = std::sync::mpsc::channel();
+        let (completed, completion) = tokio::sync::oneshot::channel();
+        let native =
+            bounded_system_lookup_with_quotas(&SLOTS, None, Some(&BACKGROUND), move || {
+                released.recv_timeout(Duration::from_secs(2)).unwrap();
+                let answer =
+                    observe_native_lookup(|| Ok(("127.0.0.1", 3128).to_socket_addrs()?.collect()))?;
+                completed.send(answer.observed).unwrap();
+                Ok(answer)
+            });
+        tokio::pin!(native);
+        assert!(futures::poll!(&mut native).is_pending());
+        release.send(())?;
+        let observed = tokio::time::timeout(Duration::from_secs(2), completion).await??;
+        // Leave the completed JoinHandle unpolled. Capturing clocks in the
+        // async caller would grant this scheduling delay to recovery.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let delivered = SourceObservation::now();
+        let answer = tokio::time::timeout(Duration::from_secs(2), native).await??;
+        assert_eq!(answer.observed, observed);
+        assert!(answer.observed.monotonic < delivered.monotonic);
+        assert!(answer.observed.boot_nanos < delivered.boot_nanos);
+        assert_eq!(answer.addresses, vec!["127.0.0.1:3128".parse()?]);
+        assert_eq!(SLOTS.available_permits(), 1);
+        assert_eq!(BACKGROUND.available_permits(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dns_batch_keeps_original_clocks_while_slow_sources_finish() -> Result<()> {
+        let domains = vec!["fast.test".into(), "slow.test".into()];
+        let (completed, completion) = tokio::sync::oneshot::channel();
+        let completed = parking_lot::Mutex::new(Some(completed));
+        let (release, released) = tokio::sync::oneshot::channel();
+        let released = parking_lot::Mutex::new(Some(released));
+        let batch = resolve_parallel_with_lookup(&domains, 2, |host| {
+            let completed = (host == "fast.test").then(|| completed.lock().take().unwrap());
+            let released = (host == "slow.test").then(|| released.lock().take().unwrap());
+            async move {
+                if let Some(released) = released {
+                    released.await?;
+                }
+                let address = if host == "fast.test" {
+                    "192.0.2.1:0"
+                } else {
+                    "192.0.2.2:0"
+                };
+                let answer = NativeDnsAnswer::new(vec![address.parse()?]);
+                if let Some(completed) = completed {
+                    completed.send(answer.observed).unwrap();
+                }
+                Ok(answer)
+            }
+        });
+        tokio::pin!(batch);
+        assert!(futures::poll!(&mut batch).is_pending());
+        let first = tokio::time::timeout(Duration::from_secs(2), completion).await??;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let before_slow = SourceObservation::now();
+        release.send(()).unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(2), batch).await?;
+        assert!(report.failed.is_empty());
+        assert_eq!(report.resolved.len(), 2);
+        assert_eq!(report.observations[0], first);
+        assert!(report.observations[0].monotonic < before_slow.monotonic);
+        assert!(report.observations[1].monotonic >= before_slow.monotonic);
+        let outcomes = report.outcomes_by_host(|_| true);
+        assert_eq!(outcomes["fast.test"].as_ref().unwrap().1, Some(first));
+        assert_eq!(
+            outcomes["slow.test"].as_ref().unwrap().1,
+            Some(report.observations[1])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn first_late_delivery_preserves_upstream_fallback_expiry() -> Result<()> {
+        let host = "proxy.delayed-completion.invalid";
+        for age in [60, 300, 301] {
+            let cache = UpstreamDnsCache::default();
+            let answer = NativeDnsAnswer::new(vec!["192.0.2.10:3128".parse()?]);
+            let original = answer.observed.monotonic;
+            // Advance the observer instead of subtracting machine uptime.
+            // This models first delivery after a long scheduling pause.
+            let delivered = original + Duration::from_secs(age);
+            let key = (host.to_owned(), 3128);
+            let (observation, _) = cache.begin(&key, delivered);
+            cache.remember(&key, &observation, &answer, delivered);
+            let entries = cache.entries.lock();
+            let entry = &entries[&key];
+            assert_eq!(entry.succeeded_at, Some(original));
+            assert_eq!(entry.usable(delivered), age < 300);
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1062,6 +1203,7 @@ mod tests {
         let answer = NativeDnsAnswer {
             addresses: fresh.clone(),
             started_at: now - Duration::from_secs(1),
+            observed: SourceObservation::now(),
             lookup: Arc::new(()),
         };
         assert_eq!(
@@ -1767,6 +1909,7 @@ mod tests {
             let second = NativeDnsAnswer {
                 addresses,
                 started_at: first.started_at,
+                observed: SourceObservation::now(),
                 lookup: Arc::new(()),
             };
             cache
@@ -1793,6 +1936,7 @@ mod tests {
             let newer = NativeDnsAnswer {
                 addresses: vec![replacement],
                 started_at: first.started_at + Duration::from_nanos(1),
+                observed: SourceObservation::now(),
                 lookup: Arc::new(()),
             };
             cache
@@ -2213,7 +2357,10 @@ mod tests {
                     ),
                 )
                 .await??;
-                assert_eq!(addresses, vec![SocketAddr::new(host.parse()?, port)]);
+                assert_eq!(
+                    addresses.addresses,
+                    vec![SocketAddr::new(host.parse()?, port)]
+                );
                 assert_eq!(GLOBAL.available_permits(), 0);
                 assert_eq!(NON_FORWARDING.available_permits(), 0);
                 assert_eq!(BACKGROUND.available_permits(), 0);
@@ -2995,6 +3142,7 @@ mod tests {
                     vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))],
                 ),
             ],
+            observations: vec![SourceObservation::now(); 2],
             failed: vec![],
             total_domains: 2,
             elapsed: Duration::from_millis(100),
@@ -3014,6 +3162,7 @@ mod tests {
         // Partial success: half the domains resolved.
         let partial = DnsResolutionReport {
             resolved: vec![("a.com".to_string(), v4())],
+            observations: vec![SourceObservation::now()],
             failed: vec![("b.com".to_string(), "NXDOMAIN".to_string())],
             total_domains: 2,
             elapsed: Duration::from_millis(1),
@@ -3027,6 +3176,7 @@ mod tests {
         // warned while starting anyway.
         let total = DnsResolutionReport {
             resolved: vec![],
+            observations: vec![],
             failed: vec![("a.com".to_string(), "SERVFAIL".to_string())],
             total_domains: 1,
             elapsed: Duration::from_millis(1),
@@ -3037,6 +3187,7 @@ mod tests {
         // Nothing attempted: neither a failure nor a meaningful ratio.
         let empty = DnsResolutionReport {
             resolved: vec![],
+            observations: vec![],
             failed: vec![],
             total_domains: 0,
             elapsed: Duration::from_millis(1),
@@ -3047,6 +3198,7 @@ mod tests {
         // Full success.
         let full = DnsResolutionReport {
             resolved: vec![("a.com".to_string(), v4()), ("b.com".to_string(), v4())],
+            observations: vec![SourceObservation::now(); 2],
             failed: vec![],
             total_domains: 2,
             elapsed: Duration::from_millis(1),
@@ -3062,6 +3214,7 @@ mod tests {
                 ("ipv6.example".into(), vec!["::1".parse().unwrap()]),
                 ("empty.example".into(), Vec::new()),
             ],
+            observations: vec![SourceObservation::now(); 2],
             failed: vec![
                 ("missing.example".into(), "NXDOMAIN".into()),
                 ("offline.example".into(), "DNS timeout".into()),
@@ -3084,6 +3237,7 @@ mod tests {
     fn ipv4_report_redacts_credentials_from_domain_context() {
         let report = DnsResolutionReport {
             resolved: Vec::new(),
+            observations: Vec::new(),
             failed: vec![(
                 "http://dns-private-user:dns-private-password@missing.example/path".into(),
                 "Name or service not known".into(),

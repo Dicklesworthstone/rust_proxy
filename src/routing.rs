@@ -9,6 +9,30 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
 
+/// The clocks at which a source actually produced its successful answer.
+/// Carry these through discovery and publication: waiting for other sources
+/// or a writer lock must not make an older answer eligible for longer recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SourceObservation {
+    pub at: DateTime<Utc>,
+    pub boot_nanos: Option<u64>,
+    pub monotonic: std::time::Instant,
+}
+
+impl SourceObservation {
+    pub(crate) fn now() -> Self {
+        // Sample monotonic clocks first; sampling delays can only make their
+        // proven ages older than the subsequently captured wall-clock time.
+        let monotonic = std::time::Instant::now();
+        let boot_nanos = crate::state::boot_time_nanos().ok();
+        Self {
+            at: Utc::now(),
+            boot_nanos,
+            monotonic,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteSourceKind {

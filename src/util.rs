@@ -759,6 +759,24 @@ impl LockedDirectoryPath {
         );
         Ok(())
     }
+
+    /// Resolve a sidecar only inside this captured directory. Detached readers
+    /// retain this descriptor without extending the caller's transaction lock.
+    pub(crate) fn sibling_target(&self, requested: &Path) -> Result<PathBuf> {
+        use std::os::unix::fs::MetadataExt;
+        let target = publication_path(requested)?;
+        let parent = std::fs::metadata(nonempty_parent(&target))?;
+        let locked = self.directory.metadata()?;
+        let name = target
+            .file_name()
+            .context("Sidecar path must name a file")?;
+        anyhow::ensure!(
+            (parent.dev(), parent.ino()) == (locked.dev(), locked.ino())
+                && Some(name) != self.io_path.file_name(),
+            "Routing inventory must target a separate file in the same persistence directory"
+        );
+        Ok(self.io_path.with_file_name(name))
+    }
 }
 
 impl AsRef<Path> for LockedDirectoryPath {
@@ -857,19 +875,7 @@ impl PersistenceLock {
     /// Resolve the alias, check the actual parent inode, then use that pinned
     /// directory for the write as well.
     pub(crate) fn sibling_target(&self, requested: &Path) -> Result<PathBuf> {
-        use std::os::unix::fs::MetadataExt;
-        let target = publication_path(requested)?;
-        let parent = std::fs::metadata(nonempty_parent(&target))?;
-        let locked = self.target.directory.metadata()?;
-        let name = target
-            .file_name()
-            .context("Sidecar path must name a file")?;
-        anyhow::ensure!(
-            (parent.dev(), parent.ino()) == (locked.dev(), locked.ino())
-                && Some(name) != self.io_path().file_name(),
-            "Routing inventory must target a separate file in the same persistence directory"
-        );
-        Ok(self.io_path().with_file_name(name))
+        self.target.sibling_target(requested)
     }
 
     fn acquire_directory(parent: &Path) -> Result<std::fs::File> {

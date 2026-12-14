@@ -3532,11 +3532,13 @@ impl ConfiguredPrediction {
 
     fn from_sources(
         addresses: &[std::net::Ipv4Addr],
-        targets: Vec<SourceOutcome>,
-        upstreams: Vec<SourceOutcome>,
+        targets: impl Into<SourceOutcomes>,
+        upstreams: impl Into<SourceOutcomes>,
         mut unavailable_targets: Vec<String>,
         mut unavailable_upstreams: Vec<String>,
     ) -> Self {
+        let targets = targets.into();
+        let upstreams = upstreams.into();
         let missing = |outcomes: &[SourceOutcome]| -> Vec<String> {
             outcomes
                 .iter()
@@ -3544,8 +3546,8 @@ impl ConfiguredPrediction {
                 .map(|(source, _)| source.label())
                 .collect()
         };
-        unavailable_targets.extend(missing(&targets));
-        unavailable_upstreams.extend(missing(&upstreams));
+        unavailable_targets.extend(missing(&targets.outcomes));
+        unavailable_upstreams.extend(missing(&upstreams.outcomes));
         let mut target_routes = RouteInventory::default();
         let mut upstream_routes = RouteInventory::default();
         target_routes.apply(targets);
@@ -3588,6 +3590,7 @@ async fn predict_configured_addresses(
 ) -> ConfiguredPrediction {
     // Reuse the query's result on both sides. Two independent CDN lookups can
     // return different addresses for the same name within one prediction.
+    let queried_at = routing::SourceObservation::now();
     let resolve = |hosts: Vec<String>| async move {
         let (known, rest): (Vec<_>, Vec<_>) = hosts
             .into_iter()
@@ -3601,6 +3604,7 @@ async fn predict_configured_addresses(
                 .map(std::net::IpAddr::V4)
                 .collect();
             report.resolved.push((host, ips));
+            report.observations.push(queried_at);
         }
         report
     };
@@ -3634,12 +3638,17 @@ async fn predict_configured_addresses(
     let (targets, mut missing_targets) = match targets {
         Ok(outcomes) => (outcomes, Vec::new()),
         Err(_) => {
-            let queried = domain_in_targets.then(|| {
+            let mut queried = SourceOutcomes::default();
+            if domain_in_targets {
                 let entries = addresses.iter().map(ToString::to_string).collect();
-                (RouteSource::Domain(domain.to_owned()), Ok(entries))
-            });
+                queried.push(
+                    RouteSource::Domain(domain.to_owned()),
+                    Ok(entries),
+                    Some(queried_at),
+                );
+            }
             (
-                queried.into_iter().collect(),
+                queried,
                 vec!["target and provider discovery deadline".into()],
             )
         }
@@ -3649,7 +3658,10 @@ async fn predict_configured_addresses(
     }
     let (upstreams, missing_upstreams) = match upstreams {
         Ok(complete) => complete,
-        Err(_) => (Vec::new(), vec!["upstream exclusions".into()]),
+        Err(_) => (
+            SourceOutcomes::default(),
+            vec!["upstream exclusions".into()],
+        ),
     };
     ConfiguredPrediction::from_sources(
         addresses,
@@ -5342,8 +5354,8 @@ impl RoutingOwnerContext {
         config: &AppConfig,
         targets: &mut RouteInventory,
         upstreams: &mut RouteInventory,
-        target_outcomes: Vec<SourceOutcome>,
-        upstream_outcomes: Vec<SourceOutcome>,
+        target_outcomes: impl Into<SourceOutcomes>,
+        upstream_outcomes: impl Into<SourceOutcomes>,
     ) -> Result<()> {
         let backend = self
             .firewall_backend
@@ -6256,7 +6268,7 @@ async fn run_daemon() -> Result<()> {
         let recovered = tokio::select! {
             result = read_restart_history_for_failures(
                 upstream_outcomes.iter().chain(target_outcomes.iter().flatten()),
-                move || state::load_restart_routing_inventory(&history_path),
+                state::load_restart_routing_inventory(&history_path),
             ) => result,
             _ = sigint.recv() => return Ok(()),
             _ = sigterm.recv() => return Ok(()),
@@ -6994,6 +7006,57 @@ struct RouteInventory {
 
 type SourceOutcome = (RouteSource, Result<HashSet<String>>);
 
+/// Discovery answers carry their own observation clocks across slower peers,
+/// configuration I/O and firewall publication. A generation is not a new
+/// observation of every source merely because it was committed successfully.
+#[derive(Default)]
+struct SourceOutcomes {
+    outcomes: Vec<SourceOutcome>,
+    observations: HashMap<RouteSource, routing::SourceObservation>,
+}
+
+impl SourceOutcomes {
+    fn push(
+        &mut self,
+        source: RouteSource,
+        outcome: Result<HashSet<String>>,
+        observation: Option<routing::SourceObservation>,
+    ) {
+        if outcome.is_ok() {
+            if let Some(observation) = observation {
+                self.observations
+                    .entry(source.clone())
+                    .or_insert(observation);
+            }
+        }
+        self.outcomes.push((source, outcome));
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, SourceOutcome> {
+        self.outcomes.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a SourceOutcomes {
+    type Item = &'a SourceOutcome;
+    type IntoIter = std::slice::Iter<'a, SourceOutcome>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+#[cfg(test)]
+impl From<Vec<SourceOutcome>> for SourceOutcomes {
+    fn from(outcomes: Vec<SourceOutcome>) -> Self {
+        let mut observed = Self::default();
+        for (source, outcome) in outcomes {
+            observed.push(source, outcome, Some(routing::SourceObservation::now()));
+        }
+        observed
+    }
+}
+
 const MAX_RESTART_SOURCE_AGE: Duration = Duration::from_secs(300);
 
 #[derive(Debug)]
@@ -7019,7 +7082,7 @@ fn restart_source_failed(outcome: &Result<HashSet<String>>) -> bool {
 /// optional history's persistence lock must not delay a fresh generation.
 async fn read_restart_history_for_failures<'a, T: Send + 'static>(
     outcomes: impl IntoIterator<Item = &'a SourceOutcome>,
-    read: impl FnOnce() -> Result<Option<T>> + Send + 'static,
+    read: impl std::future::Future<Output = Result<Option<T>>>,
 ) -> Result<Option<T>> {
     if !outcomes
         .into_iter()
@@ -7027,9 +7090,12 @@ async fn read_restart_history_for_failures<'a, T: Send + 'static>(
     {
         return Ok(None);
     }
-    DaemonConfigReader::new()
-        .read("Historical routing inventory", read)
+    // The reader keeps its transaction in this cancellable future and sends
+    // only captured paths into native workers. Never move the lock into a
+    // detached worker which could prevent mandatory startup publication.
+    tokio::time::timeout(Duration::from_secs(10), read)
         .await
+        .context("Historical routing inventory exceeded its ten-second configuration I/O budget")?
 }
 
 fn restart_endpoint_identities(config: &AppConfig) -> Result<HashSet<(String, u16)>> {
@@ -7336,20 +7402,22 @@ impl RouteInventory {
         sources
     }
 
-    fn apply(&mut self, outcomes: Vec<SourceOutcome>) -> HashSet<String> {
+    fn apply(&mut self, outcomes: impl Into<SourceOutcomes>) -> HashSet<String> {
+        let outcomes = outcomes.into();
         let enabled: HashSet<_> = outcomes.iter().map(|(source, _)| source.clone()).collect();
         self.sources.retain(|source, _| enabled.contains(source));
-        for (source, outcome) in outcomes {
+        for (source, outcome) in outcomes.outcomes {
             let label = source.label();
             // A successfully resolved IPv6-only upstream needs no IPv4 NAT
             // exclusion. Target/provider sources still require usable IPv4.
             let upstream = matches!(source, RouteSource::Upstream(_));
+            let observed = outcomes.observations.get(&source);
             let cached = self.sources.entry(source).or_default();
             match outcome {
                 Ok(entries) if !entries.is_empty() || upstream => {
                     cached.entries = entries;
-                    cached.last_success_at = Some(chrono::Utc::now());
-                    cached.last_success_boot_nanos = state::boot_time_nanos().ok();
+                    cached.last_success_at = observed.map(|time| time.at);
+                    cached.last_success_boot_nanos = observed.and_then(|time| time.boot_nanos);
                     cached.last_error = None;
                 }
                 outcome => {
@@ -7394,7 +7462,7 @@ impl RouteInventory {
     }
 }
 
-async fn upstream_source_outcomes(config: &AppConfig) -> Result<Vec<SourceOutcome>> {
+async fn upstream_source_outcomes(config: &AppConfig) -> Result<SourceOutcomes> {
     let mut hosts = config
         .proxies
         .iter()
@@ -7414,30 +7482,34 @@ async fn upstream_source_outcomes(config: &AppConfig) -> Result<Vec<SourceOutcom
 fn upstream_outcomes_from_report(
     hosts: Vec<String>,
     report: &dns::DnsResolutionReport,
-) -> Vec<SourceOutcome> {
+) -> SourceOutcomes {
     let by_host = report.outcomes_by_host(|addresses| !addresses.is_empty());
-    hosts
-        .into_iter()
-        .map(|host| {
-            let outcome = match by_host.get(host.as_str()) {
-                Some(Ok(addresses)) => Ok(dns::ipv4_route_entries(addresses).collect()),
-                _ if report
-                    .resolved
-                    .iter()
-                    .any(|(resolved, addresses)| resolved == &host && addresses.is_empty()) =>
-                {
-                    Err(EmptyUpstreamResolution.into())
-                }
-                _ => Err(anyhow::anyhow!("Upstream DNS lookup failed for {host}")),
-            };
-            (RouteSource::Upstream(host), outcome)
-        })
-        .collect()
+    let mut outcomes = SourceOutcomes::default();
+    for host in hosts {
+        let (outcome, observation) = match by_host.get(host.as_str()) {
+            Some(Ok((addresses, observed))) => {
+                (Ok(dns::ipv4_route_entries(addresses).collect()), *observed)
+            }
+            _ if report
+                .resolved
+                .iter()
+                .any(|(resolved, addresses)| resolved == &host && addresses.is_empty()) =>
+            {
+                (Err(EmptyUpstreamResolution.into()), None)
+            }
+            _ => (
+                Err(anyhow::anyhow!("Upstream DNS lookup failed for {host}")),
+                None,
+            ),
+        };
+        outcomes.push(RouteSource::Upstream(host), outcome, observation);
+    }
+    outcomes
 }
 
 fn stage_upstream_outcomes(
     previous: &RouteInventory,
-    outcomes: Vec<SourceOutcome>,
+    outcomes: impl Into<SourceOutcomes>,
     self_exempt: Option<iptables::SelfExemption>,
     test_mode: bool,
 ) -> Result<(RouteInventory, HashSet<String>)> {
@@ -7563,8 +7635,8 @@ fn commit_owned_routing_generation(
     config: &AppConfig,
     targets: &mut RouteInventory,
     upstreams: &mut RouteInventory,
-    target_outcomes: Vec<SourceOutcome>,
-    upstream_outcomes: Vec<SourceOutcome>,
+    target_outcomes: impl Into<SourceOutcomes>,
+    upstream_outcomes: impl Into<SourceOutcomes>,
     self_exempt: Option<iptables::SelfExemption>,
 ) -> Result<()> {
     on_acquired_firewall(iptables::FirewallBackend::Legacy, |budget| {
@@ -7584,8 +7656,8 @@ fn commit_owned_routing_generation_with_budget(
     config: &AppConfig,
     targets: &mut RouteInventory,
     upstreams: &mut RouteInventory,
-    target_outcomes: Vec<SourceOutcome>,
-    upstream_outcomes: Vec<SourceOutcome>,
+    target_outcomes: impl Into<SourceOutcomes>,
+    upstream_outcomes: impl Into<SourceOutcomes>,
     self_exempt: Option<iptables::SelfExemption>,
     budget: &mut iptables::RoutingTransactionBudget,
 ) -> Result<()> {
@@ -7737,7 +7809,7 @@ fn commit_owned_routing_generation_with_budget(
 
 /// All source outcomes belong to one generation; a nonempty feed cannot hide
 /// a target lookup failure, and a second DNS lookup cannot change its meaning.
-async fn target_source_outcomes(config: &AppConfig) -> Vec<SourceOutcome> {
+async fn target_source_outcomes(config: &AppConfig) -> SourceOutcomes {
     target_source_outcomes_with_resolver(config, |domains| async move {
         dns::resolve_parallel(&domains).await
     })
@@ -7747,10 +7819,32 @@ async fn target_source_outcomes(config: &AppConfig) -> Vec<SourceOutcome> {
 async fn target_source_outcomes_with_resolver<F, R>(
     config: &AppConfig,
     resolver: R,
-) -> Vec<SourceOutcome>
+) -> SourceOutcomes
 where
     R: FnOnce(Vec<String>) -> F,
     F: std::future::Future<Output = dns::DnsResolutionReport>,
+{
+    target_source_outcomes_with_fetchers(config, resolver, |provider| async move {
+        match provider {
+            "aws" => ip_ranges::fetch_aws_ipv4().await,
+            "cloudflare" => ip_ranges::fetch_cloudflare_ipv4().await,
+            "google" => ip_ranges::fetch_google_ipv4().await,
+            _ => bail!("Unknown provider route source: {provider}"),
+        }
+    })
+    .await
+}
+
+async fn target_source_outcomes_with_fetchers<F, R, P, PF>(
+    config: &AppConfig,
+    resolver: R,
+    fetch_provider: P,
+) -> SourceOutcomes
+where
+    R: FnOnce(Vec<String>) -> F,
+    F: std::future::Future<Output = dns::DnsResolutionReport>,
+    P: Fn(&'static str) -> PF,
+    PF: std::future::Future<Output = Result<HashSet<String>>>,
 {
     let domains: Vec<_> = config
         .targets
@@ -7774,49 +7868,64 @@ where
         resolver(lookups),
         async {
             if config.settings.include_aws_ip_ranges {
-                Some(ip_ranges::fetch_aws_ipv4().await)
+                Some(observe_source(fetch_provider("aws")).await)
             } else {
                 None
             }
         },
         async {
             if config.settings.include_cloudflare_ip_ranges {
-                Some(ip_ranges::fetch_cloudflare_ipv4().await)
+                Some(observe_source(fetch_provider("cloudflare")).await)
             } else {
                 None
             }
         },
         async {
             if config.settings.include_google_ip_ranges {
-                Some(ip_ranges::fetch_google_ipv4().await)
+                Some(observe_source(fetch_provider("google")).await)
             } else {
                 None
             }
         },
     );
     let by_host = report.outcomes_by_host(|_| true);
-    let mut outcomes = Vec::with_capacity(domains.len());
+    let mut outcomes = SourceOutcomes::default();
     for domain in domains {
-        let outcome = by_host
+        let (outcome, observed) = match by_host
             .get(domain.as_str())
             .copied()
             .unwrap_or(Err("missing resolution outcome"))
-            .map(|addresses| dns::ipv4_route_entries(addresses).collect())
-            .map_err(|error| anyhow::anyhow!("DNS lookup failed for {domain}: {error}"));
-        outcomes.push((RouteSource::Domain(domain), outcome));
+        {
+            Ok((addresses, observed)) => {
+                (Ok(dns::ipv4_route_entries(addresses).collect()), observed)
+            }
+            Err(error) => (
+                Err(anyhow::anyhow!("DNS lookup failed for {domain}: {error}")),
+                None,
+            ),
+        };
+        outcomes.push(RouteSource::Domain(domain), outcome, observed);
     }
     for (name, result) in [("aws", aws), ("cloudflare", cloudflare), ("google", google)] {
-        if let Some(result) = result {
-            outcomes.push((RouteSource::Provider(name), result));
+        if let Some((result, observed)) = result {
+            outcomes.push(RouteSource::Provider(name), result, observed);
         }
     }
     outcomes
 }
 
+async fn observe_source<T>(
+    source: impl std::future::Future<Output = Result<T>>,
+) -> (Result<T>, Option<routing::SourceObservation>) {
+    let result = source.await;
+    let observed = result.is_ok().then(routing::SourceObservation::now);
+    (result, observed)
+}
+
 fn stage_target_outcomes(
     config: &AppConfig,
     inventory: &RouteInventory,
-    outcomes: Vec<SourceOutcome>,
+    outcomes: impl Into<SourceOutcomes>,
 ) -> Result<(RouteInventory, HashSet<String>)> {
     let mut candidate = inventory.clone();
     let entries = candidate.apply(outcomes);
@@ -7857,7 +7966,7 @@ fn stage_target_outcomes(
 fn commit_target_outcomes(
     config: &AppConfig,
     inventory: &mut RouteInventory,
-    outcomes: Vec<SourceOutcome>,
+    outcomes: impl Into<SourceOutcomes>,
 ) -> Result<usize> {
     let (candidate, entries) = stage_target_outcomes(config, inventory, outcomes)?;
     iptables::sync_ipset(
@@ -9532,6 +9641,7 @@ mod tests {
         .is_err());
         let report = dns::DnsResolutionReport {
             resolved: vec![("ipv6.invalid".into(), vec!["::1".parse()?])],
+            observations: vec![routing::SourceObservation::now()],
             failed: vec![],
             total_domains: 1,
             elapsed: Duration::ZERO,
@@ -9672,6 +9782,7 @@ mod tests {
                     "2001:db8::8".parse()?,
                 ],
             )],
+            observations: vec![routing::SourceObservation::now()],
             failed: Vec::new(),
             total_domains: 1,
             elapsed: Duration::ZERO,
@@ -9712,6 +9823,10 @@ mod tests {
             },
             ..AppConfig::default()
         };
+        let mut observations = [routing::SourceObservation::now(); 4];
+        for (index, observed) in observations.iter_mut().enumerate() {
+            observed.at -= chrono::Duration::seconds(index as i64);
+        }
         let report = dns::DnsResolutionReport {
             resolved: vec![
                 ("empty.test".into(), Vec::new()),
@@ -9722,6 +9837,7 @@ mod tests {
                 ("mapped.test".into(), vec!["192.0.2.9".parse()?]),
                 ("empty.test".into(), vec!["192.0.2.10".parse()?]),
             ],
+            observations: observations.to_vec(),
             failed: vec![
                 ("failed.test".into(), "first diagnostic".into()),
                 ("mapped.test".into(), "later failure".into()),
@@ -9741,26 +9857,207 @@ mod tests {
         })
         .await;
         for (index, name) in domains.iter().enumerate() {
-            assert_eq!(upstreams[index].0, RouteSource::Upstream((*name).into()));
-            assert_eq!(targets[index].0, RouteSource::Domain((*name).into()));
+            assert_eq!(
+                upstreams.outcomes[index].0,
+                RouteSource::Upstream((*name).into())
+            );
+            assert_eq!(
+                targets.outcomes[index].0,
+                RouteSource::Domain((*name).into())
+            );
         }
         let mapped = route_set(&["192.0.2.8"]);
         for index in [0, 4] {
-            assert_eq!(targets[index].1.as_ref().unwrap(), &mapped);
-            assert_eq!(upstreams[index].1.as_ref().unwrap(), &mapped);
+            assert_eq!(targets.outcomes[index].1.as_ref().unwrap(), &mapped);
+            assert_eq!(upstreams.outcomes[index].1.as_ref().unwrap(), &mapped);
         }
         let nonempty = route_set(&["192.0.2.10"]);
-        assert_eq!(upstreams[1].1.as_ref().unwrap(), &nonempty);
-        assert!(targets[1].1.as_ref().unwrap().is_empty());
+        assert_eq!(upstreams.outcomes[1].1.as_ref().unwrap(), &nonempty);
+        assert!(targets.outcomes[1].1.as_ref().unwrap().is_empty());
         assert_eq!(
-            targets[2].1.as_ref().unwrap_err().to_string(),
+            targets.outcomes[2].1.as_ref().unwrap_err().to_string(),
             "DNS lookup failed for missing.test: missing resolution outcome"
         );
         assert_eq!(
-            targets[3].1.as_ref().unwrap_err().to_string(),
+            targets.outcomes[3].1.as_ref().unwrap_err().to_string(),
             "DNS lookup failed for failed.test: first diagnostic"
         );
-        assert!(upstreams[2].1.is_err() && upstreams[3].1.is_err());
+        assert!(upstreams.outcomes[2].1.is_err() && upstreams.outcomes[3].1.is_err());
+        for source in [
+            RouteSource::Domain("mapped.test".into()),
+            RouteSource::Upstream("mapped.test".into()),
+        ] {
+            let observed = targets
+                .observations
+                .get(&source)
+                .or_else(|| upstreams.observations.get(&source));
+            assert_eq!(observed, Some(&observations[1]));
+        }
+        assert_eq!(
+            targets.observations[&RouteSource::Domain("empty.test".into())],
+            observations[0]
+        );
+        assert_eq!(
+            upstreams.observations[&RouteSource::Upstream("empty.test".into())],
+            observations[3]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn source_publication_retains_dns_and_feed_completion_clocks() -> Result<()> {
+        let config = AppConfig {
+            targets: vec![TargetSpec::Simple("observed-source.test".into())],
+            settings: Settings {
+                ipset_name: "controlled_routes".into(),
+                include_aws_ip_ranges: false,
+                include_cloudflare_ip_ranges: true,
+                include_google_ip_ranges: false,
+                ..Settings::default()
+            },
+            ..AppConfig::default()
+        };
+        let (completed, completion) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let gathering = target_source_outcomes_with_fetchers(
+            &config,
+            |lookups| async move {
+                // Supply a deterministic local answer through the real DNS
+                // collector, then hold its batch behind another source.
+                let mut report = dns::resolve_parallel(&["198.51.100.7".into()]).await;
+                report.resolved[0].0 = lookups[0].clone();
+                completed.send(report.observations[0]).unwrap();
+                released.await.unwrap();
+                report
+            },
+            |provider| async move {
+                assert_eq!(provider, "cloudflare");
+                Ok(route_set(&["203.0.113.0/24"]))
+            },
+        );
+        tokio::pin!(gathering);
+        assert!(futures::poll!(&mut gathering).is_pending());
+        let dns_observed = tokio::time::timeout(Duration::from_secs(2), completion).await??;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let before_publication = routing::SourceObservation::now();
+        release.send(()).unwrap();
+        let outcomes = tokio::time::timeout(Duration::from_secs(2), gathering).await?;
+        let domain = RouteSource::Domain("observed-source.test".into());
+        let provider = RouteSource::Provider("cloudflare");
+        let feed_observed = outcomes.observations[&provider];
+        assert_eq!(outcomes.observations[&domain], dns_observed);
+        assert!(dns_observed.monotonic < before_publication.monotonic);
+        assert!(feed_observed.monotonic < before_publication.monotonic);
+
+        let mut inventory = RouteInventory::default();
+        ROUTE_RESTORES.with(|records| records.borrow_mut().clear());
+        let count = iptables::with_test_spawn(capture_route_commands, || {
+            commit_target_outcomes(&config, &mut inventory, outcomes)
+        })?;
+        assert_eq!(count, 2);
+        for (source, observed) in [(domain, dns_observed), (provider, feed_observed)] {
+            let applied = &inventory.sources[&source];
+            assert_eq!(applied.last_success_at, Some(observed.at));
+            assert_eq!(applied.last_success_boot_nanos, observed.boot_nanos);
+            assert!(applied.last_error.is_none());
+        }
+        ROUTE_RESTORES.with(|records| {
+            let records = records.borrow();
+            assert_eq!(records.len(), 1);
+            assert!(records[0].contains("add controlled_routes_tmp 198.51.100.7 -exist"));
+            assert!(records[0].contains("add controlled_routes_tmp 203.0.113.0/24 -exist"));
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn newly_published_old_answers_cannot_restart_the_recovery_allowance() -> Result<()> {
+        for age in [60, 300, 301] {
+            let (mut config, _, failed, _) = restart_test_fixture();
+            config.settings.ipset_name = "controlled_routes".into();
+            let observed = routing::SourceObservation {
+                at: chrono::Utc::now() - chrono::Duration::seconds(age),
+                boot_nanos: Some(5_000_000_000),
+                monotonic: std::time::Instant::now(),
+            };
+            let mut target_outcomes = SourceOutcomes::default();
+            target_outcomes.push(
+                RouteSource::Domain("restart-target.invalid".into()),
+                Ok(route_set(&["198.51.100.20"])),
+                Some(observed),
+            );
+            target_outcomes.push(
+                RouteSource::Provider("cloudflare"),
+                Ok(route_set(&["203.0.113.0/24"])),
+                Some(observed),
+            );
+            let mut upstream_outcomes = SourceOutcomes::default();
+            upstream_outcomes.push(
+                RouteSource::Upstream("restart-proxy.invalid".into()),
+                Ok(route_set(&["203.0.113.10"])),
+                Some(observed),
+            );
+            let mut targets = RouteInventory::default();
+            iptables::with_test_spawn(capture_route_commands, || {
+                commit_target_outcomes(&config, &mut targets, target_outcomes)
+            })?;
+            let (upstreams, _) = stage_upstream_outcomes(
+                &RouteInventory::default(),
+                upstream_outcomes,
+                None,
+                false,
+            )?;
+            let sources: Vec<_> = targets
+                .snapshot_sources()
+                .into_iter()
+                .chain(upstreams.snapshot_sources())
+                .collect();
+            assert!(sources.iter().all(|source| {
+                source.last_success_at == Some(observed.at)
+                    && source.last_success_boot_nanos == observed.boot_nanos
+            }));
+            let published_at = chrono::Utc::now();
+            let (restored_targets, restored_upstreams) = restore_restart_sources(
+                &config,
+                &config,
+                &targets.snapshot_inventory(&upstreams),
+                &failed,
+                |success| published_at.signed_duration_since(success).to_std().ok(),
+                |success| {
+                    sources
+                        .iter()
+                        .find(|source| source.last_success_at == Some(success))
+                        .and_then(|source| source.last_success_boot_nanos)
+                },
+            )?;
+            if age < 300 {
+                assert_eq!(restored_targets.sources.len(), 2);
+                assert_eq!(restored_upstreams.sources.len(), 1);
+            } else {
+                assert!(restored_targets.sources.is_empty());
+                assert!(restored_upstreams.sources.is_empty());
+                assert!(stage_target_outcomes(
+                    &config,
+                    &restored_targets,
+                    restart_failed_outcomes(
+                        failed
+                            .iter()
+                            .filter(|source| !matches!(source, RouteSource::Upstream(_)))
+                            .cloned()
+                    ),
+                )
+                .is_err());
+                assert!(stage_upstream_outcomes(
+                    &restored_upstreams,
+                    restart_failed_outcomes([RouteSource::Upstream(
+                        "restart-proxy.invalid".into()
+                    )]),
+                    None,
+                    false,
+                )
+                .is_err());
+            }
+        }
         Ok(())
     }
 
@@ -9793,6 +10090,7 @@ mod tests {
         let first = target_source_outcomes_with_resolver(&config, |domains| async move {
             dns::DnsResolutionReport {
                 resolved: vec![(domains[0].clone(), vec!["198.51.100.7".parse().unwrap()])],
+                observations: vec![routing::SourceObservation::now()],
                 failed: vec![],
                 total_domains: 1,
                 elapsed: Duration::ZERO,
@@ -9806,6 +10104,7 @@ mod tests {
         let failed = target_source_outcomes_with_resolver(&config, |domains| async move {
             dns::DnsResolutionReport {
                 resolved: vec![],
+                observations: vec![],
                 failed: vec![(domains[0].clone(), "controlled resolver outage".into())],
                 total_domains: 1,
                 elapsed: Duration::ZERO,
@@ -10664,6 +10963,7 @@ mod tests {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             let report = dns::DnsResolutionReport {
                 resolved: vec![("restart-proxy.invalid".into(), addresses.clone())],
+                observations: vec![routing::SourceObservation::now()],
                 failed: Vec::new(),
                 total_domains: 1,
                 elapsed: Duration::ZERO,
@@ -10675,6 +10975,7 @@ mod tests {
                     assert_eq!(lookups, vec!["restart-target.invalid"]);
                     dns::DnsResolutionReport {
                         resolved: vec![("restart-target.invalid".into(), addresses)],
+                        observations: vec![routing::SourceObservation::now()],
                         failed: Vec::new(),
                         total_domains: 1,
                         elapsed: Duration::ZERO,
@@ -10685,7 +10986,7 @@ mod tests {
             let attempted = reads.clone();
             let recovered = read_restart_history_for_failures(
                 upstream_outcomes.iter().chain(&target_outcomes),
-                move || {
+                async move {
                     attempted.fetch_add(1, Ordering::SeqCst);
                     Ok(Some("obsolete source evidence"))
                 },
@@ -10745,7 +11046,7 @@ mod tests {
                 RouteSource::Upstream("empty.invalid".into()),
                 authoritative_empty,
             )],
-            || Ok(Some("obsolete upstream addresses")),
+            async { Ok(Some("obsolete upstream addresses")) },
         )
         .await?
         .is_none());
@@ -10766,15 +11067,15 @@ mod tests {
         assert!(targets.sources.is_empty());
         let provider_outcomes = vec![(RouteSource::Provider("cloudflare"), Ok(HashSet::new()))];
         assert!(
-            read_restart_history_for_failures(&provider_outcomes, || Ok(Some(
-                "obsolete provider ranges"
-            )),)
+            read_restart_history_for_failures(&provider_outcomes, async {
+                Ok(Some("obsolete provider ranges"))
+            })
             .await?
             .is_none()
         );
         assert!(stage_target_outcomes(&config, &targets, provider_outcomes).is_err());
         assert!(
-            read_restart_history_for_failures(&[], || Ok(Some("obsolete idle routes")),)
+            read_restart_history_for_failures(&[], async { Ok(Some("obsolete idle routes")) })
                 .await?
                 .is_none()
         );
@@ -10792,6 +11093,7 @@ mod tests {
         config.settings.include_cloudflare_ip_ranges = false;
         let report = dns::DnsResolutionReport {
             resolved: Vec::new(),
+            observations: Vec::new(),
             failed: vec![
                 (
                     "restart-target.invalid".into(),
@@ -10814,8 +11116,9 @@ mod tests {
             Err(anyhow::anyhow!("provider unavailable")),
         );
         for failure in upstream_outcomes
+            .outcomes
             .into_iter()
-            .chain(target_outcomes)
+            .chain(target_outcomes.outcomes)
             .chain([provider_failure])
         {
             // Each source kind must cause the production helper to perform a
@@ -10836,10 +11139,14 @@ mod tests {
             let attempted = reads.clone();
             let path = history_path.clone();
             let caller = std::thread::current().id();
-            let recovered = read_restart_history_for_failures(&outcomes, move || {
-                attempted.fetch_add(1, Ordering::SeqCst);
-                assert_ne!(std::thread::current().id(), caller);
-                Ok(Some(std::fs::read_to_string(path)?))
+            let recovered = read_restart_history_for_failures(&outcomes, async move {
+                tokio::task::spawn_blocking(move || {
+                    attempted.fetch_add(1, Ordering::SeqCst);
+                    assert_ne!(std::thread::current().id(), caller);
+                    Ok(Some(std::fs::read_to_string(path)?))
+                })
+                .await
+                .context("native history fixture worker failed")?
             })
             .await?;
             assert_eq!(recovered.as_deref(), Some("previous routing publication"));

@@ -1249,6 +1249,7 @@ def isolated(binary, namespace_fds):
             require(firewall() == baseline, "failed-reload exercise left routing behind")
 
             qualify_restart_routing_outage(binary, env, log, baseline)
+            qualify_stalled_restart_history(binary, env, log, baseline)
 
             qualify_graceful_drain(binary, env, config, log, baseline)
 
@@ -1501,6 +1502,169 @@ def qualify_direct_recovery(binary, daemon, env, log, chain, expected):
     exchange("selected.test", UPSTREAM, "recovered upstream carries new target traffic")
     require(log.read_text().splitlines() == before_requests + [expected],
             "recovery did not establish exactly one target tunnel")
+
+
+def qualify_stalled_restart_history(binary, original_env, log, baseline):
+    """Fresh routes must start after optional native history I/O times out."""
+    work = WORK / "stalled-restart-history"
+    work.mkdir(mode=0o700)
+    library = work / "stalled-regular-read.so"
+    run("cc", "-std=c11", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
+        str(Path(SCRIPT).with_name("stalled_regular_read.c")), "-o", str(library), "-ldl",
+        stderr=subprocess.STDOUT)
+    hosts = WORK / "hosts"
+    original_hosts = hosts.read_text()
+    outage_target = "stalled-history-outage.invalid"
+    original_nss = Path("/etc/nsswitch.conf").read_text()
+    nss_lines = original_nss.splitlines()
+    require(any(line.partition(":")[0].strip() == "hosts" for line in nss_lines),
+            "stalled history fixture needs an explicit NSS hosts database")
+    nss_fixture = work / "nsswitch.conf"
+    nss_fixture.write_text("\n".join(
+        "hosts: files" if line.partition(":")[0].strip() == "hosts" else line
+        for line in nss_lines) + "\n")
+    run("mount", "--bind", str(nss_fixture), "/etc/nsswitch.conf")
+    resources = ("RP_HISTORY_READ", "rp_history_read", 19085)
+    before_requests = log.read_text().splitlines()
+    expected_requests = []
+    try:
+        for filename in ("runtime.json", "routing.json"):
+            case = work / filename.removesuffix(".json")
+            case.mkdir(mode=0o700)
+            config = case / "config.toml"
+            state = case / "state"
+            env = dict(original_env, RUST_PROXY_CONFIG=str(config),
+                       RUST_PROXY_STATE_DIR=str(state))
+            write_config(config, resources)
+            run(binary, "targets", "add", "selected.test", env=env)
+            run(binary, "targets", "add", outage_target, env=env)
+            hosts.write_text(original_hosts + f"{CONTROL} {outage_target}\n")
+
+            for phase in ("initial", "stalled"):
+                notify = str(case / f"{phase}.notify")
+                local_env = dict(env, NOTIFY_SOCKET=notify)
+                target = state / filename
+                armed = case / "armed"
+                entered = case / "entered"
+                release = case / "release"
+                if phase == "stalled":
+                    hosts.write_text(original_hosts)
+                    try:
+                        socket.getaddrinfo(outage_target, ORIGIN_PORT,
+                                           socket.AF_INET, socket.SOCK_STREAM)
+                    except socket.gaierror:
+                        pass
+                    else:
+                        raise RuntimeError("history read control did not fail native resolution")
+                    saved = target.stat()
+                    armed.write_text("armed")
+                    local_env.update(LD_PRELOAD=str(library),
+                                     RUST_PROXY_STALLED_READ_TARGET=str(target),
+                                     RUST_PROXY_STALLED_READ_ARMED=str(armed),
+                                     RUST_PROXY_STALLED_READ_ENTERED=str(entered),
+                                     RUST_PROXY_STALLED_READ_RELEASE=str(release))
+
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as manager, \
+                        (case / f"{phase}.log").open("w+") as daemon_log:
+                    manager.bind(notify)
+                    manager.setblocking(False)
+                    with subprocess.Popen([binary, "daemon"], env=local_env, stdout=daemon_log,
+                                          stderr=subprocess.STDOUT) as daemon:
+                        try:
+                            def native_reader_open():
+                                for descriptor in Path(f"/proc/{daemon.pid}/fd").iterdir():
+                                    try:
+                                        metadata = descriptor.stat()
+                                    except FileNotFoundError:
+                                        continue
+                                    if (metadata.st_dev, metadata.st_ino) == \
+                                            (saved.st_dev, saved.st_ino):
+                                        return True
+                                return False
+
+                            def ready():
+                                try:
+                                    message = manager.recv(64)
+                                except BlockingIOError:
+                                    return False
+                                require(message == b"READY=1",
+                                        f"unexpected readiness payload: {message!r}")
+                                return True
+
+                            if phase == "stalled":
+                                wait_for(daemon, f"{filename} native history read",
+                                         lambda: entered.exists() and entered.read_bytes() == b"1")
+                                require(firewall() == baseline and not RECEIPT.exists()
+                                        and not PID_FILE.exists() and not ready(),
+                                        "stalled history admitted routing or readiness prematurely")
+                                require(native_reader_open() and not release.exists(),
+                                        "fault fixture did not retain the native history reader")
+                                # Only future reads become normal. The entered
+                                # native read still waits for its release marker.
+                                armed.rename(case / "armed-used")
+                            wait_for(daemon, f"{filename} {phase} managed readiness", ready)
+                            status = json.loads(run(binary, "status", "--json", env=env))
+                            require(status["daemon_running"] and status["rules_active"]
+                                    and status["daemon"]["snapshot"]["identity"]["pid"] == daemon.pid,
+                                    "managed readiness did not identify live owned routing")
+                            report = json.loads(run(binary, "targets", "routes", "--json", env=env))
+                            sources = {source["source"]: source for source in report["sources"]}
+                            require(report["inventory_available"]
+                                    and sources["dns:selected.test"]["entries"] == [TARGET]
+                                    and not sources["dns:selected.test"]["stale"],
+                                    "fresh target coverage was lost behind optional history")
+                            exchange(TARGET, UPSTREAM,
+                                     f"{filename} {phase}: fresh target through CONNECT")
+                            expected_requests.append(f"CONNECT {TARGET}:{ORIGIN_PORT} HTTP/1.1")
+                            if phase == "stalled":
+                                require(native_reader_open() and not release.exists(),
+                                        "startup waited for the fault fixture to release history")
+                                missing = sources[f"dns:{outage_target}"]
+                                require(missing["entries"] == [] and missing["stale"],
+                                        "timed-out history supplied unverified old routes")
+                                exchange(CONTROL, CLIENT, "unavailable historical target stays direct")
+                                committed_generation = report["routing_generation"]
+                                release.write_text("released")
+                                wait_for(daemon, "abandoned history reader completion",
+                                         lambda: not native_reader_open())
+                                after = json.loads(run(binary, "targets", "routes", "--json", env=env))
+                                require(after["inventory_available"]
+                                        and after["routing_generation"] == committed_generation
+                                        and after["sources"] == report["sources"],
+                                        "late native history read changed the applied generation")
+                                exchange(CONTROL, CLIENT, "late history cannot revive an old target")
+                                exchange(TARGET, UPSTREAM, "fresh target survives late history completion")
+                                expected_requests.append(f"CONNECT {TARGET}:{ORIGIN_PORT} HTTP/1.1")
+                            else:
+                                require(sources[f"dns:{outage_target}"]["entries"] == [CONTROL],
+                                        "control did not publish real history for the missing target")
+                            daemon.send_signal(signal.SIGTERM)
+                            require(daemon.wait(timeout=15) == 0,
+                                    f"{filename} {phase}: graceful shutdown failed")
+                            require(firewall() == baseline and not RECEIPT.exists()
+                                    and not PID_FILE.exists(),
+                                    "native history scenario retained owned firewall state")
+                            if phase == "stalled":
+                                daemon_log.seek(0)
+                                output = daemon_log.read()
+                                require("Historical routing inventory exceeded its ten-second "
+                                        "configuration I/O budget" in output,
+                                        f"history fallback did not use its production deadline: {output}")
+                                print(f"PASS {filename} native history timeout permits managed "
+                                      "readiness, fresh CONNECT traffic and unchanged late completion",
+                                      flush=True)
+                        finally:
+                            if daemon.poll() is None:
+                                daemon.kill()
+                                daemon.wait(timeout=5)
+                            if sys.exc_info()[0]:
+                                daemon_log.seek(0)
+                                print(daemon_log.read(), file=sys.stderr)
+        require(log.read_text().splitlines() == before_requests + expected_requests,
+                "native history recovery established an unexpected CONNECT destination")
+    finally:
+        hosts.write_text(original_hosts)
+        nss_fixture.write_text(original_nss)
 
 
 def qualify_interrupted_service_startup(binary, env, config, baseline):

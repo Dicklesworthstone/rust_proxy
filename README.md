@@ -1054,6 +1054,13 @@ Healthy discovery does not open or lock historical publications. Optional
 history is read only after a genuine source failure, so an unavailable history
 file cannot delay startup when fresh answers are sufficient.
 
+When a failed source does require history, the read has one ten-second budget
+and remains cancellable during SIGINT or SIGTERM. The awaiting startup task owns
+the publication lock; a timed-out native file read keeps only a pinned read path.
+Fresh usable sources can therefore proceed to routing and managed readiness
+without waiting for the abandoned read to finish. A late completion cannot
+change the applied generation or revive an unavailable historical route.
+
 Recovery accepts only sources enabled in both the previous applied configuration
 and the current validated configuration. Upstream addresses also require the
 same exact hostname and port. Removed targets, disabled provider feeds and
@@ -1066,6 +1073,11 @@ original successful observation on both the wall clock and the boot clock.
 Recovery preserves that original timestamp and clock anchor, so repeated
 restarts cannot renew the allowance and clock rollback cannot make old data
 young again. Startup rechecks age after discovery and firewall installation.
+DNS clocks are captured when the native resolver completes, and provider clocks
+when that feed completes. Waiting for slower sources, configuration admission or
+publication does not renew either source's recovery allowance. The upstream
+connector likewise preserves the native answer's age when delivery is delayed
+or several callers share a lookup.
 Legacy publications without the original boot-clock anchor require one fresh
 successful run before they can support recovery; recovery across an OS reboot
 is intentionally unavailable.
