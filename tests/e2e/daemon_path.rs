@@ -1331,10 +1331,16 @@ async fn maintenance_drain_zero_and_short_budgets_bound_unfinished_tunnels() -> 
             .map(|_| ())
         };
         cleanup.with_context(|| {
-            format!("drain={drain_secs}, {signal}: {}", read_stderr(&stderr_path))
+            format!(
+                "drain={drain_secs}, {signal}: {}",
+                read_stderr(&stderr_path)
+            )
         })?;
         exercise.with_context(|| {
-            format!("drain={drain_secs}, {signal}: {}", read_stderr(&stderr_path))
+            format!(
+                "drain={drain_secs}, {signal}: {}",
+                read_stderr(&stderr_path)
+            )
         })?;
     }
     Ok(())

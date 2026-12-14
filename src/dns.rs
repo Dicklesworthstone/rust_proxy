@@ -2212,7 +2212,7 @@ mod tests {
             move || {
                 started.send(()).unwrap();
                 blocker.recv().unwrap();
-                Ok(Vec::new())
+                Ok(Vec::<SocketAddr>::new())
             },
         ));
         tokio::time::timeout(Duration::from_secs(2), running)
@@ -2234,7 +2234,7 @@ mod tests {
             Some(&BACKGROUND),
             move || {
                 let _ = entered.send(());
-                Ok(Vec::new())
+                Ok(Vec::<SocketAddr>::new())
             },
         );
         assert!(tokio::time::timeout(Duration::from_millis(30), waiting)
@@ -2283,7 +2283,7 @@ mod tests {
                 Some(&BACKGROUND),
                 move || {
                     let _ = entered.send(());
-                    Ok(Vec::new())
+                    Ok(Vec::<SocketAddr>::new())
                 },
             );
             tokio::pin!(waiting);
@@ -2316,7 +2316,7 @@ mod tests {
                 Some(&BACKGROUND),
                 move || {
                     let _ = entered.send(());
-                    Ok(Vec::new())
+                    Ok(Vec::<SocketAddr>::new())
                 },
             );
             tokio::pin!(waiting);
@@ -2377,7 +2377,7 @@ mod tests {
         let first = tokio::spawn(bounded_system_lookup(&SLOTS, move || {
             started.send(()).unwrap();
             blocker.recv().unwrap();
-            Ok(Vec::new())
+            Ok(Vec::<SocketAddr>::new())
         }));
         running.await.unwrap();
         first.abort();
@@ -2389,7 +2389,7 @@ mod tests {
         let (entered, mut observed) = tokio::sync::oneshot::channel();
         let waiting = bounded_system_lookup(&SLOTS, move || {
             let _ = entered.send(());
-            Ok(Vec::new())
+            Ok(Vec::<SocketAddr>::new())
         });
         assert!(tokio::time::timeout(Duration::from_millis(30), waiting)
             .await
