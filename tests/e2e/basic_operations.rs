@@ -2077,8 +2077,14 @@ async fn proxy_update_preserves_selection_and_rotates_credential_sources_atomica
         config["proxies"][0]["weight"].as_integer(),
         Some(4294967295)
     );
-    config["active_proxy"] = "editable".into();
-    config["activation_request"] = "retain-operator-selection".into();
+    let root = config
+        .as_table_mut()
+        .context("saved configuration must be a TOML table")?;
+    root.insert("active_proxy".into(), "editable".into());
+    root.insert(
+        "activation_request".into(),
+        "retain-operator-selection".into(),
+    );
     std::fs::write(&harness.config_path, toml::to_string(&config)?)?;
     let previous = config.clone();
 

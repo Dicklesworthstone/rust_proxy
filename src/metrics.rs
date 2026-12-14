@@ -128,6 +128,19 @@ pub static DNS_RESOLUTIONS: LazyLock<CounterVec> = LazyLock::new(|| {
     .expect("Failed to create DNS_RESOLUTIONS metric")
 });
 
+/// Configured-upstream lookups that reused an unexpired successful answer.
+/// Fixed reason labels avoid retaining arbitrary hostnames in metric storage.
+pub static UPSTREAM_DNS_FALLBACKS: LazyLock<CounterVec> = LazyLock::new(|| {
+    CounterVec::new(
+        Opts::new(
+            "rust_proxy_upstream_dns_fallbacks_total",
+            "Upstream connections using saved DNS answers during resolver failure",
+        ),
+        &["reason"],
+    )
+    .expect("Failed to create UPSTREAM_DNS_FALLBACKS metric")
+});
+
 /// Total connection retries.
 ///
 /// Labels:
@@ -349,6 +362,7 @@ pub fn init_metrics() -> Result<(), prometheus::Error> {
     register_or_ignore(HEALTH_CHECKS.clone())?;
     register_or_ignore(FAILOVERS.clone())?;
     register_or_ignore(DNS_RESOLUTIONS.clone())?;
+    register_or_ignore(UPSTREAM_DNS_FALLBACKS.clone())?;
     register_or_ignore(CONNECTION_RETRIES.clone())?;
     register_or_ignore(CONNECTIONS_TOTAL.clone())?;
     register_or_ignore(CONFIG_RELOADS.clone())?;

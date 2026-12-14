@@ -1,6 +1,7 @@
 use anyhow::Result;
 use futures::{stream, FutureExt, StreamExt};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -25,6 +26,315 @@ static LATENCY_LOOKUP_SLOTS: Semaphore = Semaphore::const_new(MAX_LATENCY_DNS);
 
 /// Default timeout for individual DNS lookups
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+// This is a bounded outage aid for configured upstream endpoints, not a DNS
+// cache for target routing or direct connections. Every call still asks the
+// native resolver, and only an error/deadline can reuse a prior answer.
+const MAX_CACHED_UPSTREAMS: usize = 256;
+const MAX_CACHED_UPSTREAM_ADDRESSES: usize = 64;
+const MAX_CACHED_UPSTREAM_HOST_BYTES: usize = 253;
+const UPSTREAM_DNS_FALLBACK_AGE: Duration = Duration::from_secs(300);
+const CACHED_UPSTREAM_DNS_WAIT: Duration = Duration::from_millis(250);
+const UPSTREAM_DNS_WARNING_INTERVAL: Duration = Duration::from_secs(30);
+
+struct UpstreamDnsEntry {
+    // Entries have independent lifetimes, so an old lookup cannot repopulate
+    // an evicted entry. Only a newer successful observation supersedes an
+    // older successful answer; cancelled/deferred lookups are not evidence.
+    epoch: Arc<()>,
+    last_success_started_at: Option<Instant>,
+    last_native_lookup: Option<Arc<()>>,
+    addresses: Vec<SocketAddr>,
+    succeeded_at: Option<Instant>,
+    used_at: Instant,
+    warned_at: Option<Instant>,
+}
+
+struct UpstreamDnsObservation {
+    epoch: Arc<()>,
+}
+
+/// Preserve the original native lookup's start through forwarding coalescing.
+/// A caller joining an older worker must not relabel that answer as a newer
+/// observation after a health lookup has replaced or invalidated the cache.
+#[derive(Clone, Debug)]
+pub(crate) struct NativeDnsAnswer {
+    addresses: Vec<SocketAddr>,
+    started_at: Instant,
+    lookup: Arc<()>,
+}
+
+impl NativeDnsAnswer {
+    pub(crate) fn new(addresses: Vec<SocketAddr>) -> Self {
+        Self {
+            addresses,
+            started_at: Instant::now(),
+            lookup: Arc::new(()),
+        }
+    }
+}
+
+fn observe_native_lookup(
+    lookup: impl FnOnce() -> std::io::Result<Vec<SocketAddr>>,
+) -> std::io::Result<NativeDnsAnswer> {
+    let started_at = Instant::now();
+    lookup().map(|addresses| NativeDnsAnswer {
+        addresses,
+        started_at,
+        lookup: Arc::new(()),
+    })
+}
+
+impl UpstreamDnsEntry {
+    fn usable(&self, now: Instant) -> bool {
+        !self.addresses.is_empty()
+            && self
+                .succeeded_at
+                .is_some_and(|at| now.saturating_duration_since(at) < UPSTREAM_DNS_FALLBACK_AGE)
+    }
+}
+
+/// Successful endpoint answers are reusable briefly when native DNS fails.
+/// Separate instances keep controlled resolver tests isolated; production has
+/// one process-local instance, used only by the upstream connector.
+#[derive(Default)]
+pub(crate) struct UpstreamDnsCache {
+    entries: parking_lot::Mutex<HashMap<(String, u16), UpstreamDnsEntry>>,
+}
+
+impl UpstreamDnsCache {
+    fn begin(&self, key: &(String, u16), now: Instant) -> (UpstreamDnsObservation, bool) {
+        let mut entries = self.entries.lock();
+        if !entries.contains_key(key) && entries.len() == MAX_CACHED_UPSTREAMS {
+            // Eviction bounds both memory and lookup work. Reuse never makes
+            // an answer fresher, even when it keeps an endpoint recently used.
+            let oldest = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.used_at)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                entries.remove(&oldest);
+            }
+        }
+        let entry = entries
+            .entry(key.clone())
+            .or_insert_with(|| UpstreamDnsEntry {
+                epoch: Arc::new(()),
+                last_success_started_at: None,
+                last_native_lookup: None,
+                addresses: Vec::new(),
+                succeeded_at: None,
+                used_at: now,
+                warned_at: None,
+            });
+        entry.used_at = now;
+        (
+            UpstreamDnsObservation {
+                epoch: entry.epoch.clone(),
+            },
+            entry.usable(now),
+        )
+    }
+
+    fn remember(
+        &self,
+        key: &(String, u16),
+        observation: &UpstreamDnsObservation,
+        answer: &NativeDnsAnswer,
+        now: Instant,
+    ) {
+        let mut entries = self.entries.lock();
+        let Some(entry) = entries.get_mut(key) else {
+            return;
+        };
+        if !Arc::ptr_eq(&entry.epoch, &observation.epoch) {
+            return;
+        }
+        if let Some(previous) = entry.last_success_started_at {
+            if answer.started_at < previous {
+                return;
+            }
+            if answer.started_at == previous {
+                if !entry
+                    .last_native_lookup
+                    .as_ref()
+                    .is_some_and(|lookup| Arc::ptr_eq(lookup, &answer.lookup))
+                {
+                    // A monotonic clock need not distinguish two separate
+                    // workers started in the same tick. Neither answer can
+                    // prove it supersedes the other: invalidate fallback
+                    // until an unambiguously newer success is observed.
+                    entry.addresses.clear();
+                    entry.succeeded_at = None;
+                    entry.last_native_lookup = Some(answer.lookup.clone());
+                    entry.used_at = now;
+                    entry.warned_at = None;
+                }
+                return;
+            }
+        }
+        // A shared worker's result may be observed by several live callers.
+        // Commit it once, without extending freshness for each follower.
+        entry.last_success_started_at = Some(answer.started_at);
+        entry.last_native_lookup = Some(answer.lookup.clone());
+        let addresses = &answer.addresses;
+        let recovered = entry.warned_at.is_some() && !addresses.is_empty();
+        // An empty success supersedes the old answer. An oversized success
+        // also invalidates it; never retain only an arbitrary prefix of a
+        // valid resolver answer and conceal the remaining usable endpoints.
+        if addresses.is_empty() || addresses.len() > MAX_CACHED_UPSTREAM_ADDRESSES {
+            entry.addresses.clear();
+            entry.succeeded_at = None;
+        } else {
+            entry.addresses = addresses.to_vec();
+            entry.succeeded_at = Some(now);
+        }
+        entry.used_at = now;
+        entry.warned_at = None;
+        drop(entries);
+        if recovered {
+            tracing::info!(
+                host = %key.0,
+                port = key.1,
+                address_count = addresses.len(),
+                "Upstream DNS recovered with a fresh resolver answer"
+            );
+        }
+    }
+
+    fn fallback(
+        &self,
+        key: &(String, u16),
+        deadline: tokio::time::Instant,
+        reason: &'static str,
+        error: anyhow::Error,
+    ) -> Result<Vec<SocketAddr>> {
+        // Local probe contention is not a failed DNS observation. Preserve
+        // its typed deferral rather than treating it as endpoint evidence.
+        if error.is::<ProbeDnsCapacityUnavailable>() || tokio::time::Instant::now() >= deadline {
+            return Err(error);
+        }
+        let now = Instant::now();
+        let mut entries = self.entries.lock();
+        let Some(entry) = entries.get_mut(key).filter(|entry| entry.usable(now)) else {
+            return Err(error);
+        };
+        let age = entry
+            .succeeded_at
+            .map(|at| now.saturating_duration_since(at))
+            .unwrap_or_default();
+        let warn = entry
+            .warned_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= UPSTREAM_DNS_WARNING_INTERVAL);
+        if warn {
+            entry.warned_at = Some(now);
+        }
+        let addresses = entry.addresses.clone();
+        drop(entries);
+        crate::metrics::UPSTREAM_DNS_FALLBACKS
+            .with_label_values(&[reason])
+            .inc();
+        if warn {
+            tracing::warn!(
+                host = %key.0,
+                port = key.1,
+                cache_age_secs = age.as_secs(),
+                reason,
+                %error,
+                "Upstream DNS unavailable; using its last successful answer within the five-minute limit"
+            );
+        }
+        Ok(addresses)
+    }
+
+    /// Independent resolver futures used by the cache and socket tests. Real
+    /// coalesced native lookups use lookup_observed and retain worker identity.
+    #[cfg(test)]
+    pub(crate) async fn lookup(
+        &self,
+        host: &str,
+        port: u16,
+        deadline: tokio::time::Instant,
+        lookup: impl Future<Output = Result<Vec<SocketAddr>>>,
+    ) -> Result<Vec<SocketAddr>> {
+        let started_at = Instant::now();
+        self.lookup_observed(host, port, deadline, async {
+            Ok(NativeDnsAnswer {
+                addresses: lookup.await?,
+                started_at,
+                lookup: Arc::new(()),
+            })
+        })
+        .await
+    }
+
+    async fn lookup_observed(
+        &self,
+        host: &str,
+        port: u16,
+        deadline: tokio::time::Instant,
+        lookup: impl Future<Output = Result<NativeDnsAnswer>>,
+    ) -> Result<Vec<SocketAddr>> {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Upstream DNS lookup deadline already elapsed",
+            )
+            .into());
+        }
+        // Literal addresses need neither DNS nor an outage cache. Preserve
+        // the generic resolver's support for scoped IPv6 names when parsing
+        // an ordinary IpAddr is not sufficient.
+        if let Ok(address) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(address, port)]);
+        }
+        if host.len() > MAX_CACHED_UPSTREAM_HOST_BYTES {
+            let answer = tokio::time::timeout_at(deadline, lookup)
+                .await
+                .map_err(anyhow::Error::new)??;
+            return Ok(answer.addresses);
+        }
+        // Do not fold case or strip a trailing dot: resolver search policy
+        // can distinguish the exact configured host from an absolute name.
+        let key = (host.to_owned(), port);
+        let (observation, cached) = self.begin(&key, Instant::now());
+        let dns_deadline = if cached {
+            now + CACHED_UPSTREAM_DNS_WAIT.min(deadline.duration_since(now) / 2)
+        } else {
+            deadline
+        };
+        match tokio::time::timeout_at(dns_deadline, lookup).await {
+            Ok(Ok(answer)) => {
+                self.remember(&key, &observation, &answer, Instant::now());
+                Ok(answer.addresses)
+            }
+            Ok(Err(error)) => self.fallback(&key, deadline, "resolver_error", error),
+            Err(error) => self.fallback(
+                &key,
+                deadline,
+                "resolver_timeout",
+                anyhow::Error::new(error).context("Upstream DNS lookup timed out"),
+            ),
+        }
+    }
+}
+
+/// Apply outage fallback only around a configured upstream's native lookup.
+/// The supplied future chooses the existing forwarding, health or latency
+/// quotas. Timed-out lookups are dropped, retaining the native worker's
+/// permits until it exits; an abandoned answer cannot refresh this cache.
+/// Socket marks/exclusions and TLS/HTTP authentication remain the caller's
+/// responsibility and must still be checked for every returned address.
+pub(crate) async fn lookup_upstream_with_fallback(
+    host: &str,
+    port: u16,
+    deadline: tokio::time::Instant,
+    lookup: impl Future<Output = Result<NativeDnsAnswer>>,
+) -> Result<Vec<SocketAddr>> {
+    static CACHE: LazyLock<UpstreamDnsCache> = LazyLock::new(UpstreamDnsCache::default);
+    CACHE.lookup_observed(host, port, deadline, lookup).await
+}
 
 /// Report from parallel DNS resolution containing resolved and failed domains
 #[derive(Debug)]
@@ -142,8 +452,12 @@ async fn resolve_domain(domain: &str) -> Result<Vec<IpAddr>> {
 /// cancellation never admits another lookup until the original worker exits.
 /// Preserve resolver order and full socket addresses, including IPv6 scope IDs.
 pub(crate) async fn lookup_socket_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    Ok(lookup_observed_socket_addrs(host, port).await?.addresses)
+}
+
+pub(crate) async fn lookup_observed_socket_addrs(host: &str, port: u16) -> Result<NativeDnsAnswer> {
     static FORWARDING: LazyLock<ForwardLookups> = LazyLock::new(ForwardLookups::default);
-    lookup_forwarding(
+    lookup_forwarding_observed(
         host,
         port,
         &SYSTEM_LOOKUP_SLOTS,
@@ -153,7 +467,7 @@ pub(crate) async fn lookup_socket_addrs(host: &str, port: u16) -> Result<Vec<Soc
     .await
 }
 
-type ForwardAnswer = std::result::Result<Vec<SocketAddr>, Arc<std::io::Error>>;
+type ForwardAnswer = std::result::Result<NativeDnsAnswer, Arc<std::io::Error>>;
 type ForwardReceiver = futures::future::Shared<tokio::sync::oneshot::Receiver<ForwardAnswer>>;
 type ForwardLookups = parking_lot::Mutex<HashMap<(String, u16), ForwardReceiver>>;
 
@@ -168,6 +482,7 @@ impl Drop for ForwardLookupOwner {
     }
 }
 
+#[cfg(test)]
 async fn lookup_forwarding(
     host: &str,
     port: u16,
@@ -175,8 +490,22 @@ async fn lookup_forwarding(
     registry: &'static ForwardLookups,
     lookup: impl FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
 ) -> Result<Vec<SocketAddr>> {
+    Ok(
+        lookup_forwarding_observed(host, port, slots, registry, lookup)
+            .await?
+            .addresses,
+    )
+}
+
+async fn lookup_forwarding_observed(
+    host: &str,
+    port: u16,
+    slots: &'static Semaphore,
+    registry: &'static ForwardLookups,
+    lookup: impl FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+) -> Result<NativeDnsAnswer> {
     if let Ok(address) = host.parse::<IpAddr>() {
-        return Ok(vec![SocketAddr::new(address, port)]);
+        return Ok(NativeDnsAnswer::new(vec![SocketAddr::new(address, port)]));
     }
     let key = (host.to_owned(), port);
     let answer = loop {
@@ -200,7 +529,7 @@ async fn lookup_forwarding(
             // guard removes the reservation and another waiter can take over.
             let permit = slots.acquire().await?;
             tokio::task::spawn_blocking(move || {
-                let result = lookup(&owner.key.0, port).map_err(Arc::new);
+                let result = observe_native_lookup(|| lookup(&owner.key.0, port)).map_err(Arc::new);
                 // The worker owns both guards even after every caller leaves.
                 // Retire this job before waking waiters; no answers are cached.
                 drop(owner);
@@ -238,23 +567,41 @@ impl std::error::Error for ProbeDnsCapacityUnavailable {}
 /// Reject local saturation before waiting so an endpoint's transport deadline
 /// cannot turn a worker admission delay into a false health failure.
 pub(crate) async fn lookup_probe_socket_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    Ok(lookup_observed_probe_socket_addrs(host, port)
+        .await?
+        .addresses)
+}
+
+pub(crate) async fn lookup_observed_probe_socket_addrs(
+    host: &str,
+    port: u16,
+) -> Result<NativeDnsAnswer> {
     if let Ok(address) = host.parse::<IpAddr>() {
-        return Ok(vec![SocketAddr::new(address, port)]);
+        return Ok(NativeDnsAnswer::new(vec![SocketAddr::new(address, port)]));
     }
     let host = host.to_owned();
-    bounded_probe_system_lookup(
+    bounded_probe_lookup(
         &SYSTEM_LOOKUP_SLOTS,
         &NON_FORWARDING_LOOKUP_SLOTS,
-        move || Ok((host.as_str(), port).to_socket_addrs()?.collect()),
+        move || observe_native_lookup(|| Ok((host.as_str(), port).to_socket_addrs()?.collect())),
     )
     .await
 }
 
+#[cfg(test)]
 async fn bounded_probe_system_lookup(
     slots: &'static Semaphore,
     non_forwarding_slots: &'static Semaphore,
     lookup: impl FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
 ) -> Result<Vec<SocketAddr>> {
+    bounded_probe_lookup(slots, non_forwarding_slots, lookup).await
+}
+
+async fn bounded_probe_lookup<T: Send + 'static>(
+    slots: &'static Semaphore,
+    non_forwarding_slots: &'static Semaphore,
+    lookup: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T> {
     let non_forwarding_slot = non_forwarding_slots
         .try_acquire()
         .map_err(|_| ProbeDnsCapacityUnavailable)?;
@@ -274,21 +621,25 @@ async fn bounded_probe_system_lookup(
 /// Latency samples are lower-priority background work. Their native lookups
 /// share discovery's budget and have a smaller independent cap, so cancelling
 /// repeated slow pings cannot consume health or forwarding reservations.
-pub(crate) async fn lookup_latency_socket_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+pub(crate) async fn lookup_observed_latency_socket_addrs(
+    host: &str,
+    port: u16,
+) -> Result<NativeDnsAnswer> {
     if let Ok(address) = host.parse::<IpAddr>() {
-        return Ok(vec![SocketAddr::new(address, port)]);
+        return Ok(NativeDnsAnswer::new(vec![SocketAddr::new(address, port)]));
     }
     let host = host.to_owned();
-    bounded_latency_system_lookup(
+    bounded_latency_lookup(
         &SYSTEM_LOOKUP_SLOTS,
         &NON_FORWARDING_LOOKUP_SLOTS,
         &BACKGROUND_LOOKUP_SLOTS,
         &LATENCY_LOOKUP_SLOTS,
-        move || Ok((host.as_str(), port).to_socket_addrs()?.collect()),
+        move || observe_native_lookup(|| Ok((host.as_str(), port).to_socket_addrs()?.collect())),
     )
     .await
 }
 
+#[cfg(test)]
 async fn bounded_latency_system_lookup(
     slots: &'static Semaphore,
     non_forwarding_slots: &'static Semaphore,
@@ -296,6 +647,23 @@ async fn bounded_latency_system_lookup(
     latency_slots: &'static Semaphore,
     lookup: impl FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
 ) -> Result<Vec<SocketAddr>> {
+    bounded_latency_lookup(
+        slots,
+        non_forwarding_slots,
+        background_slots,
+        latency_slots,
+        lookup,
+    )
+    .await
+}
+
+async fn bounded_latency_lookup<T: Send + 'static>(
+    slots: &'static Semaphore,
+    non_forwarding_slots: &'static Semaphore,
+    background_slots: &'static Semaphore,
+    latency_slots: &'static Semaphore,
+    lookup: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T> {
     // Never queue lower-priority work while holding another quota. A failed
     // admission releases every acquired permit without starting a worker.
     let latency_slot = latency_slots
@@ -516,6 +884,608 @@ pub async fn resolve_ipv4(domains: &[String]) -> Result<HashSet<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn upstream_deadline() -> tokio::time::Instant {
+        tokio::time::Instant::now() + Duration::from_secs(2)
+    }
+
+    fn upstream_dns_error() -> anyhow::Error {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "controlled resolver failure").into()
+    }
+
+    #[tokio::test]
+    async fn upstream_fallback_retains_exact_endpoint_identity_and_replaces_all_addresses(
+    ) -> Result<()> {
+        let cache = UpstreamDnsCache::default();
+        let host = "proxy.fallback.invalid";
+        let port = 3128;
+        let first = vec!["192.0.2.10:3128".parse()?];
+        let result = cache
+            .lookup(host, port, upstream_deadline(), async { Ok(first.clone()) })
+            .await?;
+        assert_eq!(result, first);
+        let fallback_metric =
+            crate::metrics::UPSTREAM_DNS_FALLBACKS.with_label_values(&["resolver_error"]);
+        let before = fallback_metric.get();
+        assert_eq!(
+            cache
+                .lookup(host, port, upstream_deadline(), async {
+                    Err(upstream_dns_error())
+                })
+                .await?,
+            first
+        );
+        assert!(fallback_metric.get() >= before + 1.0);
+
+        for (other_host, other_port) in [
+            ("proxy.fallback.invalid.", port),
+            ("PROXY.fallback.invalid", port),
+            (host, 443),
+        ] {
+            let error = cache
+                .lookup(other_host, other_port, upstream_deadline(), async {
+                    Err(upstream_dns_error())
+                })
+                .await
+                .expect_err("a distinct resolver identity reused another endpoint's answer");
+            assert!(error.is::<std::io::Error>());
+        }
+
+        // Preserve native order and IPv6 flow/scope information. An IPv6-only
+        // success must retire every old IPv4 address from outage fallback.
+        let second = vec![
+            SocketAddr::V6(std::net::SocketAddrV6::new("fe80::1".parse()?, port, 42, 7)),
+            "[2001:db8::10]:3128".parse()?,
+        ];
+        assert_eq!(
+            cache
+                .lookup(host, port, upstream_deadline(), async {
+                    Ok(second.clone())
+                })
+                .await?,
+            second
+        );
+        assert_eq!(
+            cache
+                .lookup(host, port, upstream_deadline(), async {
+                    Err(upstream_dns_error())
+                })
+                .await?,
+            second
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upstream_empty_and_oversized_success_invalidate_previous_fallback() -> Result<()> {
+        let cache = UpstreamDnsCache::default();
+        let host = "proxy.answer-bound.invalid";
+        let first: SocketAddr = "192.0.2.1:3128".parse()?;
+        let oversized: Vec<_> = (0..=MAX_CACHED_UPSTREAM_ADDRESSES)
+            .map(|index| SocketAddr::from(([192, 0, 2, index as u8], 3128)))
+            .collect();
+        for answer in [Vec::new(), oversized] {
+            cache
+                .lookup(host, 3128, upstream_deadline(), async { Ok(vec![first]) })
+                .await?;
+            // The caller still receives the complete successful answer.
+            assert_eq!(
+                cache
+                    .lookup(host, 3128, upstream_deadline(), async {
+                        Ok(answer.clone())
+                    })
+                    .await?,
+                answer
+            );
+            assert!(cache
+                .lookup(host, 3128, upstream_deadline(), async {
+                    Err(upstream_dns_error())
+                })
+                .await
+                .is_err());
+            assert!(cache.entries.lock()[&(host.into(), 3128)]
+                .addresses
+                .is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upstream_fallback_expires_without_refreshing_its_age() -> Result<()> {
+        let cache = UpstreamDnsCache::default();
+        let host = "proxy.age-bound.invalid";
+        let key = (host.to_owned(), 3128);
+        let address: SocketAddr = "192.0.2.1:3128".parse()?;
+        cache
+            .lookup(host, 3128, upstream_deadline(), async { Ok(vec![address]) })
+            .await?;
+        let recorded = cache.entries.lock()[&key].succeeded_at;
+        for _ in 0..3 {
+            assert_eq!(
+                cache
+                    .lookup(host, 3128, upstream_deadline(), async {
+                        Err(upstream_dns_error())
+                    })
+                    .await?,
+                vec![address]
+            );
+            assert_eq!(cache.entries.lock()[&key].succeeded_at, recorded);
+        }
+        // Represent a prior native success without spending five minutes in
+        // the test. Boundary equality is expired, not one more stale use.
+        cache.entries.lock().get_mut(&key).unwrap().succeeded_at =
+            Some(Instant::now() - UPSTREAM_DNS_FALLBACK_AGE);
+        assert!(cache
+            .lookup(host, 3128, upstream_deadline(), async {
+                Err(upstream_dns_error())
+            })
+            .await
+            .is_err());
+        assert!(cache
+            .lookup(host, 3128, upstream_deadline(), std::future::pending())
+            .now_or_never()
+            .is_none());
+        // A new observed answer restores a full, finite freshness interval.
+        cache
+            .lookup(host, 3128, upstream_deadline(), async { Ok(vec![address]) })
+            .await?;
+        assert!(cache.entries.lock()[&key].usable(Instant::now()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upstream_cache_bounds_keys_and_excludes_literal_or_oversized_hosts() -> Result<()> {
+        let cache = UpstreamDnsCache::default();
+        let address: SocketAddr = "192.0.2.1:3128".parse()?;
+        for index in 0..=MAX_CACHED_UPSTREAMS {
+            let host = format!("proxy-{index}.cache.invalid");
+            cache
+                .lookup(&host, 3128, upstream_deadline(), async {
+                    Ok(vec![address])
+                })
+                .await?;
+        }
+        let entries = cache.entries.lock();
+        assert_eq!(entries.len(), MAX_CACHED_UPSTREAMS);
+        assert!(!entries.contains_key(&("proxy-0.cache.invalid".into(), 3128)));
+        assert!(
+            entries.contains_key(&(format!("proxy-{MAX_CACHED_UPSTREAMS}.cache.invalid"), 3128))
+        );
+        drop(entries);
+
+        let literals = UpstreamDnsCache::default();
+        for host in ["192.0.2.1", "2001:db8::1"] {
+            let answer = literals
+                .lookup(host, 3128, upstream_deadline(), std::future::pending())
+                .await?;
+            assert_eq!(answer, vec![SocketAddr::new(host.parse()?, 3128)]);
+        }
+        assert!(literals.entries.lock().is_empty());
+        let oversized = "x".repeat(MAX_CACHED_UPSTREAM_HOST_BYTES + 1);
+        literals
+            .lookup(&oversized, 3128, upstream_deadline(), async {
+                Ok(vec![address])
+            })
+            .await?;
+        assert!(literals.entries.lock().is_empty());
+        assert!(literals
+            .lookup(&oversized, 3128, upstream_deadline(), async {
+                Err(upstream_dns_error())
+            })
+            .await
+            .is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upstream_older_resolution_cannot_replace_newer_success_or_invalidation() -> Result<()>
+    {
+        let cache = UpstreamDnsCache::default();
+        let host = "proxy.generation.invalid";
+        let old: SocketAddr = "192.0.2.1:3128".parse()?;
+        let current: SocketAddr = "192.0.2.2:3128".parse()?;
+        for replacement in [vec![current], Vec::new()] {
+            let (release, blocked) = tokio::sync::oneshot::channel();
+            let older = cache.lookup(host, 3128, upstream_deadline(), async {
+                blocked.await?;
+                Ok(vec![old])
+            });
+            tokio::pin!(older);
+            assert!(futures::poll!(&mut older).is_pending());
+            cache
+                .lookup(host, 3128, upstream_deadline(), async {
+                    Ok(replacement.clone())
+                })
+                .await?;
+            release.send(()).unwrap();
+            // This caller receives its own observed DNS result, but cannot
+            // overwrite the newer generation used by subsequent calls.
+            assert_eq!(older.await?, vec![old]);
+            let fallback = cache
+                .lookup(host, 3128, upstream_deadline(), async {
+                    Err(upstream_dns_error())
+                })
+                .await;
+            if replacement.is_empty() {
+                assert!(fallback.is_err());
+            } else {
+                assert_eq!(fallback?, replacement);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upstream_younger_non_success_cannot_suppress_an_older_authoritative_answer(
+    ) -> Result<()> {
+        let cache = UpstreamDnsCache::default();
+        let host = "proxy.concurrent-outcomes.invalid";
+        let saved: SocketAddr = "192.0.2.1:3128".parse()?;
+        let replacement: SocketAddr = "192.0.2.2:3128".parse()?;
+        for answer in [vec![replacement], Vec::new()] {
+            for younger_outcome in ["failed", "deferred", "cancelled"] {
+                cache
+                    .lookup(host, 3128, upstream_deadline(), async { Ok(vec![saved]) })
+                    .await?;
+                let (release, blocked) = tokio::sync::oneshot::channel();
+                let older = cache.lookup(host, 3128, upstream_deadline(), async {
+                    blocked.await?;
+                    Ok(answer.clone())
+                });
+                tokio::pin!(older);
+                assert!(futures::poll!(&mut older).is_pending());
+                match younger_outcome {
+                    "failed" => {
+                        assert_eq!(
+                            cache
+                                .lookup(host, 3128, upstream_deadline(), async {
+                                    Err(upstream_dns_error())
+                                })
+                                .await?,
+                            vec![saved]
+                        );
+                    }
+                    "deferred" => {
+                        let error = cache
+                            .lookup(host, 3128, upstream_deadline(), async {
+                                Err(ProbeDnsCapacityUnavailable.into())
+                            })
+                            .await
+                            .expect_err("probe contention should remain a deferral");
+                        assert!(error.is::<ProbeDnsCapacityUnavailable>());
+                    }
+                    "cancelled" => {
+                        let cancelled =
+                            cache.lookup(host, 3128, upstream_deadline(), std::future::pending());
+                        // Poll once so this caller is registered, then drop
+                        // it without delivering a native DNS observation.
+                        assert!(cancelled.now_or_never().is_none());
+                    }
+                    _ => unreachable!(),
+                }
+                release.send(()).unwrap();
+                assert_eq!(older.await?, answer);
+                let fallback = cache
+                    .lookup(host, 3128, upstream_deadline(), async {
+                        Err(upstream_dns_error())
+                    })
+                    .await;
+                if answer.is_empty() {
+                    assert!(
+                        fallback.is_err(),
+                        "a younger {younger_outcome} lookup concealed an empty DNS success"
+                    );
+                } else {
+                    assert_eq!(
+                        fallback?, answer,
+                        "a younger {younger_outcome} lookup concealed a DNS replacement"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upstream_coalesced_old_worker_cannot_overwrite_newer_probe_answer() -> Result<()> {
+        static SLOTS: Semaphore = Semaphore::const_new(2);
+        static NON_FORWARDING: Semaphore = Semaphore::const_new(1);
+        static JOBS: LazyLock<ForwardLookups> = LazyLock::new(ForwardLookups::default);
+        let host = "proxy.shared-observation.invalid";
+        let older: SocketAddr = "192.0.2.2:3128".parse()?;
+        let current: SocketAddr = "192.0.2.3:3128".parse()?;
+        for replacement in [vec![current], Vec::new()] {
+            let cache = UpstreamDnsCache::default();
+            let (release, blocked) = std::sync::mpsc::channel();
+            let (entered, running) = tokio::sync::oneshot::channel();
+            let leader = cache.lookup_observed(
+                host,
+                3128,
+                upstream_deadline(),
+                lookup_forwarding_observed(host, 3128, &SLOTS, &JOBS, move |_, _| {
+                    let _ = entered.send(());
+                    blocked.recv().unwrap();
+                    Ok(vec![older])
+                }),
+            );
+            tokio::pin!(leader);
+            assert!(futures::poll!(&mut leader).is_pending());
+            tokio::time::timeout(Duration::from_secs(1), running).await??;
+            // A separate actual native probe finishes while the original
+            // native forwarding worker remains blocked and shareable.
+            let new_answer = replacement.clone();
+            cache
+                .lookup_observed(
+                    host,
+                    3128,
+                    upstream_deadline(),
+                    bounded_probe_lookup(&SLOTS, &NON_FORWARDING, move || {
+                        observe_native_lookup(|| Ok(new_answer))
+                    }),
+                )
+                .await?;
+            let (submitted, mut observed) = tokio::sync::oneshot::channel();
+            let follower = cache.lookup_observed(
+                host,
+                3128,
+                upstream_deadline(),
+                lookup_forwarding_observed(host, 3128, &SLOTS, &JOBS, move |_, _| {
+                    let _ = submitted.send(());
+                    Ok(vec![older])
+                }),
+            );
+            tokio::pin!(follower);
+            assert!(futures::poll!(&mut follower).is_pending());
+            release.send(())?;
+            assert_eq!(leader.await?, vec![older]);
+            assert_eq!(follower.await?, vec![older]);
+            assert_eq!(
+                observed.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed),
+                "the newer caller did not join the original native worker"
+            );
+            let fallback = cache
+                .lookup(host, 3128, upstream_deadline(), async {
+                    Err(upstream_dns_error())
+                })
+                .await;
+            if replacement.is_empty() {
+                assert!(
+                    fallback.is_err(),
+                    "an old shared answer resurrected empty DNS"
+                );
+            } else {
+                assert_eq!(
+                    fallback?, replacement,
+                    "an old shared answer replaced newer DNS"
+                );
+            }
+            assert_eq!(SLOTS.available_permits(), 2);
+            assert_eq!(NON_FORWARDING.available_permits(), 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upstream_shared_observation_does_not_extend_freshness_on_repeated_delivery(
+    ) -> Result<()> {
+        let cache = UpstreamDnsCache::default();
+        let host = "proxy.shared-freshness.invalid";
+        let key = (host.to_owned(), 3128);
+        let answer = NativeDnsAnswer::new(vec!["192.0.2.1:3128".parse()?]);
+        cache
+            .lookup_observed(host, 3128, upstream_deadline(), async {
+                Ok(answer.clone())
+            })
+            .await?;
+        let original = Instant::now() - Duration::from_secs(60);
+        cache.entries.lock().get_mut(&key).unwrap().succeeded_at = Some(original);
+        cache
+            .lookup_observed(host, 3128, upstream_deadline(), async {
+                Ok(answer.clone())
+            })
+            .await?;
+        assert_eq!(cache.entries.lock()[&key].succeeded_at, Some(original));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upstream_equal_time_independent_answers_invalidate_ambiguous_fallback() -> Result<()> {
+        let host = "proxy.equal-time.invalid";
+        let saved: SocketAddr = "192.0.2.1:3128".parse()?;
+        let replacement: SocketAddr = "192.0.2.2:3128".parse()?;
+        for addresses in [vec![replacement], Vec::new()] {
+            let cache = UpstreamDnsCache::default();
+            let first = NativeDnsAnswer::new(vec![saved]);
+            let second = NativeDnsAnswer {
+                addresses,
+                started_at: first.started_at,
+                lookup: Arc::new(()),
+            };
+            cache
+                .lookup_observed(host, 3128, upstream_deadline(), async { Ok(first.clone()) })
+                .await?;
+            cache
+                .lookup_observed(host, 3128, upstream_deadline(), async {
+                    Ok(second.clone())
+                })
+                .await?;
+            // Neither job's subsequent follower may turn the ambiguous
+            // pair back into a positive cache entry or refresh its age.
+            for duplicate in [first.clone(), second.clone(), first.clone()] {
+                cache
+                    .lookup_observed(host, 3128, upstream_deadline(), async { Ok(duplicate) })
+                    .await?;
+                assert!(cache
+                    .lookup(host, 3128, upstream_deadline(), async {
+                        Err(upstream_dns_error())
+                    })
+                    .await
+                    .is_err());
+            }
+            let newer = NativeDnsAnswer {
+                addresses: vec![replacement],
+                started_at: first.started_at + Duration::from_nanos(1),
+                lookup: Arc::new(()),
+            };
+            cache
+                .lookup_observed(host, 3128, upstream_deadline(), async { Ok(newer) })
+                .await?;
+            assert_eq!(
+                cache
+                    .lookup(host, 3128, upstream_deadline(), async {
+                        Err(upstream_dns_error())
+                    })
+                    .await?,
+                vec![replacement]
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upstream_evicted_observation_cannot_repopulate_a_new_entry() -> Result<()> {
+        let cache = UpstreamDnsCache::default();
+        let host = "proxy.retired.invalid";
+        let old: SocketAddr = "192.0.2.1:3128".parse()?;
+        let current: SocketAddr = "192.0.2.2:3128".parse()?;
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        let retired = cache.lookup(host, 3128, upstream_deadline(), async {
+            blocked.await?;
+            Ok(vec![old])
+        });
+        tokio::pin!(retired);
+        assert!(futures::poll!(&mut retired).is_pending());
+        for index in 0..MAX_CACHED_UPSTREAMS {
+            cache
+                .lookup(
+                    &format!("proxy-{index}.eviction.invalid"),
+                    3128,
+                    upstream_deadline(),
+                    async { Ok(vec![current]) },
+                )
+                .await?;
+        }
+        assert!(!cache.entries.lock().contains_key(&(host.into(), 3128)));
+        cache
+            .lookup(host, 3128, upstream_deadline(), async { Ok(vec![current]) })
+            .await?;
+        release.send(()).unwrap();
+        assert_eq!(retired.await?, vec![old]);
+        assert_eq!(
+            cache
+                .lookup(host, 3128, upstream_deadline(), async {
+                    Err(upstream_dns_error())
+                })
+                .await?,
+            vec![current]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upstream_fallback_preserves_local_probe_deferral_and_caller_deadline() -> Result<()> {
+        let cache = UpstreamDnsCache::default();
+        let host = "proxy.capacity.invalid";
+        let address: SocketAddr = "192.0.2.1:3128".parse()?;
+        cache
+            .lookup(host, 3128, upstream_deadline(), async { Ok(vec![address]) })
+            .await?;
+        let error = cache
+            .lookup(host, 3128, upstream_deadline(), async {
+                Err(anyhow::Error::new(ProbeDnsCapacityUnavailable).context("Probe DNS"))
+            })
+            .await
+            .expect_err("local admission was mislabeled a failed resolver");
+        assert!(error.is::<ProbeDnsCapacityUnavailable>());
+        let error = cache
+            .lookup(host, 3128, tokio::time::Instant::now(), async {
+                Ok(vec![address])
+            })
+            .await
+            .expect_err("a completed caller deadline reused a cached address");
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(160);
+        assert_eq!(
+            cache
+                .lookup(host, 3128, deadline, std::future::pending())
+                .await?,
+            vec![address]
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "DNS left no transport budget"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upstream_timeout_keeps_native_worker_quota_and_discards_late_answer() -> Result<()> {
+        static SLOTS: Semaphore = Semaphore::const_new(1);
+        let cache = UpstreamDnsCache::default();
+        let host = "proxy.native-outage.invalid";
+        let address: SocketAddr = "192.0.2.1:3128".parse()?;
+        let late: SocketAddr = "192.0.2.2:3128".parse()?;
+        cache
+            .lookup(host, 3128, upstream_deadline(), async { Ok(vec![address]) })
+            .await?;
+        let recorded = cache.entries.lock()[&(host.into(), 3128)].succeeded_at;
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (entered, running) = tokio::sync::oneshot::channel();
+        let native = bounded_system_lookup(&SLOTS, move || {
+            let _ = entered.send(());
+            blocked.recv().unwrap();
+            Ok(vec![late])
+        });
+        let answer = cache.lookup(host, 3128, upstream_deadline(), native);
+        tokio::pin!(answer);
+        assert!(futures::poll!(&mut answer).is_pending());
+        tokio::time::timeout(Duration::from_secs(1), running).await??;
+        assert_eq!(answer.await?, vec![address]);
+        assert_eq!(SLOTS.available_permits(), 0);
+
+        let (submitted, mut observed) = tokio::sync::oneshot::channel();
+        assert_eq!(
+            cache
+                .lookup(
+                    host,
+                    3128,
+                    upstream_deadline(),
+                    bounded_system_lookup(&SLOTS, move || {
+                        let _ = submitted.send(());
+                        Ok(vec![late])
+                    }),
+                )
+                .await?,
+            vec![address]
+        );
+        assert_eq!(
+            observed.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed),
+            "a cached timeout admitted another native worker before the original finished"
+        );
+        assert_eq!(SLOTS.available_permits(), 0);
+        release.send(())?;
+        let permit = tokio::time::timeout(Duration::from_secs(1), SLOTS.acquire()).await??;
+        drop(permit);
+        assert_eq!(
+            cache
+                .lookup(host, 3128, upstream_deadline(), async {
+                    Err(upstream_dns_error())
+                })
+                .await?,
+            vec![address],
+            "late native completion refreshed an abandoned lookup"
+        );
+        assert_eq!(
+            cache.entries.lock()[&(host.into(), 3128)].succeeded_at,
+            recorded
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn probe_admission_rejects_local_contention_without_spawning_work() -> Result<()> {

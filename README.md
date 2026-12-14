@@ -212,6 +212,43 @@ rust_proxy proxy add mesh-us us-wa.proxymesh.com:31280 \
 an HTTP or HTTPS proxy URL, or a bare host and port for HTTP. Environment-backed credentials may
 be provided in the daemon's environment when it starts.
 
+Use `--priority`, `--weight`, and `--health-check-url` to configure failover
+preference, weighted traffic share, and a per-proxy GET health check at creation.
+
+### `rust_proxy proxy update`
+
+Update an existing upstream while retaining its ID, active selection, and routing
+state. Changes are saved atomically and picked up by the daemon's configuration
+watcher. Existing tunnels finish through their original upstream; new tunnels
+use the applied configuration. Use `reload --wait` when a script needs to confirm
+that the daemon accepted the saved change.
+
+```bash
+rust_proxy proxy update mesh-us --url https://replacement.example:8443 \
+  --username-env PROXY_USER --password-env PROXY_PASS
+rust_proxy reload --wait
+
+rust_proxy proxy update mesh-us --priority 0 --weight 300 \
+  --health-check-url https://health.example/ready
+rust_proxy proxy update mesh-us --clear-health-check-url
+```
+
+Unspecified fields retain their values. `--username` and `--password` replace
+the corresponding stored value and clear its environment source;
+`--username-env` and `--password-env` switch that field to an environment source
+and discard its stored value. A URL replacement retains configured credential
+fields, which keep their usual precedence over URL userinfo. `--clear-auth`
+removes both configured credentials and URL userinfo. `--clear-priority` restores
+the default priority, and `--clear-health-check-url` restores the common health
+target. Invalid endpoints, incomplete credentials, and invalid health targets
+are rejected before saving.
+
+`proxy update` accepts `--json` and `--format toon`. Its success record includes
+`updated`, the active proxy, and whether routing is enabled, without returning
+credentials or health URL secrets. `updated: false` means the requested values
+were already saved; the file is left untouched. A successful edit reports saved
+configuration; a subsequent `reload --wait` reports the daemon's applied result.
+
 ### `rust_proxy proxy remove`
 Remove a proxy definition. Removing the active proxy in `single` mode disables
 routing and requests a clean daemon shutdown when the configuration change is
@@ -897,6 +934,31 @@ failback. Setting `auto_failover = false` disables these connection-level
 alternatives. Once a tunnel is established, application data is never replayed
 through another endpoint. The existing degradation policy and explicit opt-in
 for direct fallback still govern connections with no eligible proxy.
+
+Forwarding, proxy health checks, and latency probes retain recent successful
+DNS answers for their upstream endpoints. If a later lookup fails or stalls,
+they may use the same hostname and port's last answer for up to five minutes
+after that successful lookup. A cached endpoint gives live DNS at most 250 ms,
+capped at half the caller's remaining connection budget, so a resolver outage
+leaves time to establish the tunnel. Without a usable saved answer, the usual
+resolver and connection deadlines apply.
+
+The cache is process-local and bounded to 256 endpoints with at most 64 addresses
+per saved answer. Fresh successful resolution replaces the previous IPv4/IPv6
+answer; a successful empty answer clears it. An answer with more than 64 addresses
+is returned in full for the current connection and clears the saved fallback.
+Reusing an answer does not renew its five-minute lifetime. Exact hostname
+spelling and port identify an entry, so
+relative names, absolute names with a trailing dot, and different ports remain
+separate. Literal IPs do not need this cache. No application DNS, direct target
+probe, or provider feed uses these saved upstream answers.
+
+Saved addresses still require the current socket mark or applied firewall
+exclusion, and HTTPS continues to validate the configured proxy hostname.
+Authentication, TLS, TCP, or CONNECT errors do not restore an older DNS answer.
+Fallback and DNS recovery are logged; the
+`rust_proxy_upstream_dns_fallbacks_total` metric counts resolver-error and
+resolver-timeout fallbacks without recording hostnames or credentials as labels.
 
 ### Degradation timing
 

@@ -144,16 +144,29 @@ async fn resolve_daemon_endpoint(
     host: &str,
     port: u16,
     purpose: ConnectionPurpose,
+    deadline: tokio::time::Instant,
 ) -> Result<(Vec<SocketAddr>, Arc<DaemonSocketPolicy>)> {
     let policy = DAEMON_SOCKET_POLICY
         .read()
         .map_err(|_| anyhow!("Daemon socket policy is unavailable"))?
         .clone();
-    let addresses = match purpose {
-        ConnectionPurpose::Forwarding => crate::dns::lookup_socket_addrs(host, port).await?,
-        ConnectionPurpose::Probe => crate::dns::lookup_probe_socket_addrs(host, port).await?,
-        ConnectionPurpose::Latency => crate::dns::lookup_latency_socket_addrs(host, port).await?,
+    // Only configured upstreams may reuse a recent DNS answer. Native lookup
+    // work retains its purpose-specific reservation, and every returned address
+    // still passes the captured firewall policy before a socket can be opened.
+    let lookup = async {
+        match purpose {
+            ConnectionPurpose::Forwarding => {
+                crate::dns::lookup_observed_socket_addrs(host, port).await
+            }
+            ConnectionPurpose::Probe => {
+                crate::dns::lookup_observed_probe_socket_addrs(host, port).await
+            }
+            ConnectionPurpose::Latency => {
+                crate::dns::lookup_observed_latency_socket_addrs(host, port).await
+            }
+        }
     };
+    let addresses = crate::dns::lookup_upstream_with_fallback(host, port, deadline, lookup).await?;
     Ok((addresses, policy))
 }
 
@@ -163,7 +176,7 @@ async fn connect_daemon_tcp_for(
     purpose: ConnectionPurpose,
     deadline: tokio::time::Instant,
 ) -> Result<TcpStream> {
-    let (addresses, policy) = resolve_daemon_endpoint(host, port, purpose).await?;
+    let (addresses, policy) = resolve_daemon_endpoint(host, port, purpose, deadline).await?;
     connect_approved_addresses_until(addresses, &policy, deadline).await
 }
 
@@ -182,7 +195,7 @@ async fn connect_daemon_upstream(
     purpose: ConnectionPurpose,
     deadline: tokio::time::Instant,
 ) -> Result<ConnectedUpstream> {
-    let (addresses, policy) = resolve_daemon_endpoint(host, port, purpose).await?;
+    let (addresses, policy) = resolve_daemon_endpoint(host, port, purpose, deadline).await?;
     connect_approved_upstream_until(addresses, &policy, deadline).await
 }
 
@@ -3343,6 +3356,302 @@ mod tests {
         assert!(request.contains("Host: target.invalid:443\r\n"));
         assert!(request.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn upstream_dns_outage_preserves_authenticated_tunnel_bytes() -> Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let mut upstream = address_pool_upstream(address.port());
+        upstream.host = "cached-forwarding-outage.invalid".into();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        crate::dns::lookup_upstream_with_fallback(
+            &upstream.host,
+            upstream.port,
+            deadline,
+            std::future::ready(Ok(crate::dns::NativeDnsAnswer::new(vec![address]))),
+        )
+        .await?;
+
+        // The real forwarding entry point performs another native lookup of
+        // the deliberately unresolvable name. Its recent answer must still
+        // reach this authenticated proxy and preserve binary tunnel traffic.
+        tokio::time::timeout_at(deadline, async {
+            let forward = async {
+                let (mut socket, mut received) = try_proxy_connect(
+                    &upstream,
+                    "target.invalid",
+                    443,
+                    &RetryConfig {
+                        max_retries: 0,
+                        ..RetryConfig::default()
+                    },
+                )
+                .await?;
+                assert_eq!(socket.peer_addr()?, address);
+                socket.write_all(b"\0REQUEST\xff").await?;
+                socket.shutdown().await?;
+                socket.read_to_end(&mut received).await?;
+                assert_eq!(received, b"\0READY\xff\0REQUEST\xff");
+                Ok::<_, anyhow::Error>(())
+            };
+            let server = async {
+                let (mut socket, _) = listener.accept().await?;
+                read_address_connect(&mut socket).await?;
+                socket
+                    .write_all(b"HTTP/1.1 200 Established\r\n\r\n\0READY\xff")
+                    .await?;
+                let mut request = Vec::new();
+                socket.read_to_end(&mut request).await?;
+                assert_eq!(request, b"\0REQUEST\xff");
+                socket.write_all(&request).await?;
+                socket.shutdown().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(forward, server)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn upstream_dns_outage_still_requires_a_complete_authenticated_health_get() -> Result<()>
+    {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let host = "cached-health-outage.invalid";
+        let mut config = single_proxy_config(address);
+        let proxy = &mut config.proxies[0];
+        proxy.url = format!("http://{host}:{}", address.port());
+        proxy.auth.username = Some("user".into());
+        proxy.auth.password = Some("pass".into());
+        let target = crate::config::HealthCheckTarget::parse("GET http://target.invalid/health")?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        crate::dns::lookup_upstream_with_fallback(
+            host,
+            address.port(),
+            deadline,
+            std::future::ready(Ok(crate::dns::NativeDnsAnswer::new(vec![address]))),
+        )
+        .await?;
+
+        tokio::time::timeout_at(deadline, async {
+            let probe = async {
+                let result = crate::health::check_proxy_health(proxy, 2000, &target).await;
+                assert!(result.success(), "{:?}", result.failure_reason);
+                Ok::<_, anyhow::Error>(())
+            };
+            let server = async {
+                let (mut socket, _) = listener.accept().await?;
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    anyhow::ensure!(request.len() < 4096, "health request too large");
+                    request.push(socket.read_u8().await?);
+                }
+                let request = String::from_utf8(request)?;
+                assert!(request.starts_with("GET http://target.invalid/health HTTP/1.1\r\n"));
+                assert!(request.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready")
+                    .await?;
+                // A complete body ends the probe without waiting for this
+                // keep-open fixture to close its transport first.
+                let mut extra = [0u8; 1];
+                assert_eq!(socket.read(&mut extra).await?, 0);
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(probe, server)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn upstream_dns_cache_does_not_change_direct_target_resolution() -> Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let host = "cached-direct-control.invalid";
+        crate::dns::lookup_upstream_with_fallback(
+            host,
+            address.port(),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            std::future::ready(Ok(crate::dns::NativeDnsAnswer::new(vec![address]))),
+        )
+        .await?;
+        let result = crate::health::check_target_reachable(
+            300,
+            &crate::config::HealthCheckTarget::Connect {
+                host: host.into(),
+                port: address.port(),
+            },
+        )
+        .await;
+        assert!(
+            !result.success(),
+            "a direct target probe must not adopt a saved upstream address"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upstream_dns_stall_leaves_time_for_cached_connect_establishment() -> Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let upstream = address_pool_upstream(address.port());
+        let cache = crate::dns::UpstreamDnsCache::default();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1800);
+        cache
+            .lookup(
+                &upstream.host,
+                upstream.port,
+                deadline,
+                std::future::ready(Ok(vec![address])),
+            )
+            .await?;
+
+        tokio::time::timeout_at(deadline, async {
+            let forward = async {
+                let addresses = cache
+                    .lookup(
+                        &upstream.host,
+                        upstream.port,
+                        deadline,
+                        std::future::pending(),
+                    )
+                    .await?;
+                let connected = connect_approved_upstream_until(
+                    addresses,
+                    &DaemonSocketPolicy::default(),
+                    deadline,
+                )
+                .await?;
+                let (mut socket, mut received) =
+                    finish_upstream_tunnel(connected, &upstream, "target.invalid", 443, deadline)
+                        .await?;
+                socket.read_to_end(&mut received).await?;
+                assert_eq!(received, b"AFTER-DNS-STALL");
+                Ok::<_, anyhow::Error>(())
+            };
+            let server = async {
+                let (mut socket, _) = listener.accept().await?;
+                read_address_connect(&mut socket).await?;
+                // The caller has time for actual protocol negotiation after
+                // the resolver stalls; DNS cannot consume its whole budget.
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\n\r\nAFTER-DNS-STALL")
+                    .await?;
+                socket.shutdown().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(forward, server)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn upstream_dns_cache_never_bypasses_current_firewall_exclusions() -> Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let cache = crate::dns::UpstreamDnsCache::default();
+        let host = "cached-firewall-outage.invalid";
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        cache
+            .lookup(
+                host,
+                address.port(),
+                deadline,
+                std::future::ready(Ok(vec![address])),
+            )
+            .await?;
+        let cached = cache
+            .lookup(
+                host,
+                address.port(),
+                deadline,
+                std::future::ready(Err(anyhow!("controlled DNS failure"))),
+            )
+            .await?;
+        let blocked = DaemonSocketPolicy::for_firewall(None, &HashSet::new())?;
+        let error = connect_approved_upstream_until(cached.clone(), &blocked, deadline)
+            .await
+            .expect_err("cached addresses still require a safe routing generation");
+        assert!(error.to_string().contains("applied firewall exclusions"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err(),
+            "a cached but unapproved address must receive no socket"
+        );
+        let allowed =
+            DaemonSocketPolicy::for_firewall(None, &HashSet::from([address.ip().to_string()]))?;
+        let socket = connect_approved_addresses_until(cached, &allowed, deadline).await?;
+        assert_approved_socket_relays(socket, &listener, b"approved cached address").await
+    }
+
+    #[tokio::test]
+    async fn fresh_upstream_dns_replaces_cache_without_retrying_old_address_on_rejection(
+    ) -> Result<()> {
+        let (listeners, addresses) = address_pool(2).await?;
+        let cache = crate::dns::UpstreamDnsCache::default();
+        let upstream = address_pool_upstream(addresses[0].port());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        for &address in &addresses {
+            cache
+                .lookup(
+                    &upstream.host,
+                    upstream.port,
+                    deadline,
+                    std::future::ready(Ok(vec![address])),
+                )
+                .await?;
+        }
+        let refreshed = cache
+            .lookup(
+                &upstream.host,
+                upstream.port,
+                deadline,
+                std::future::ready(Err(anyhow!("controlled DNS failure"))),
+            )
+            .await?;
+        assert_eq!(refreshed, vec![addresses[1]]);
+        tokio::time::timeout_at(deadline, async {
+            let forward = async {
+                let connected = connect_approved_upstream_until(
+                    refreshed,
+                    &DaemonSocketPolicy::default(),
+                    deadline,
+                )
+                .await?;
+                let error =
+                    finish_upstream_tunnel(connected, &upstream, "target.invalid", 443, deadline)
+                        .await
+                        .expect_err("DNS fallback never changes the authentication contract");
+                assert!(error.is::<ProxyAuthenticationRejected>());
+                Ok::<_, anyhow::Error>(())
+            };
+            let server = async {
+                let (mut socket, _) = listeners[1].accept().await?;
+                read_address_connect(&mut socket).await?;
+                socket.write_all(b"HTTP/1.1 407 Rejected\r\n\r\n").await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(forward, server)?;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), listeners[0].accept())
+                    .await
+                    .is_err(),
+                "a retired DNS address must never receive a fallback connection"
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
     }
 
     fn tls_upstream_fixture() -> Result<(

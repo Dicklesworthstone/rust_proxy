@@ -286,8 +286,18 @@ async fn proxy_update_rotates_authenticated_endpoint_without_stopping_existing_t
     let mut child = reload_fields_spawn(&home)?;
     let pid = child.0.id();
     let address = ([127, 0, 0, 1], port).into();
-    wait_for_listener(address, &home, &mut child).await?;
+    // Published readiness verifies this daemon's owned listener without
+    // opening an extra client whose CONNECT could race the traffic counters.
+    // The first two byte-exact tunnels below prove that listener is usable.
+    reload_fields_wait(&home, &mut child, |_| true).await?;
+    let client_counts = || {
+        (
+            reload_fields_client_count(&alpha),
+            reload_fields_client_count(&beta),
+        )
+    };
     reload_fields_traffic(address, &[(&alpha, 2), (&beta, 0)], "before proxy update").await?;
+    assert_eq!(client_counts(), (2, 0), "baseline tunnel inventory");
 
     // This tunnel must remain on its originally admitted endpoint after the
     // new endpoint starts receiving subsequent connections.
@@ -296,6 +306,7 @@ async fn proxy_update_rotates_authenticated_endpoint_without_stopping_existing_t
     let mut echoed = vec![0; PAYLOAD.len()];
     tokio::time::timeout(Duration::from_secs(3), established.read_exact(&mut echoed)).await??;
     assert_eq!(echoed, PAYLOAD);
+    assert_eq!(client_counts(), (3, 0), "one established tunnel was added");
 
     let updated_url = format!("http://127.0.0.1:{}", beta.port);
     let state_dir = home.temp.path().join(".state/rust_proxy");
@@ -339,9 +350,19 @@ async fn proxy_update_rotates_authenticated_endpoint_without_stopping_existing_t
         "updated authenticated endpoint",
     )
     .await?;
+    assert_eq!(
+        client_counts(),
+        (3, 3),
+        "new tunnels use the updated endpoint"
+    );
     established.write_all(PAYLOAD).await?;
     tokio::time::timeout(Duration::from_secs(3), established.read_exact(&mut echoed)).await??;
     assert_eq!(echoed, PAYLOAD, "update interrupted an existing tunnel");
+    assert_eq!(
+        client_counts(),
+        (3, 3),
+        "existing tunnel traffic must not establish another upstream CONNECT"
+    );
 
     let saved = std::fs::read(&home.config_path)?;
     let rejected = Command::new(proxy_binary())
@@ -357,6 +378,11 @@ async fn proxy_update_rotates_authenticated_endpoint_without_stopping_existing_t
         "rejected endpoint update",
     )
     .await?;
+    assert_eq!(
+        client_counts(),
+        (3, 5),
+        "rejected update preserves the authenticated endpoint"
+    );
     assert_alive(&mut child.0, "after proxy updates");
     let observed = format!(
         "{}{}{}{}",
