@@ -291,6 +291,388 @@ fn cli_8bnf_machine(
     Ok(value)
 }
 
+async fn operational_tty_run(
+    harness: &TestHarness,
+    args: &[&str],
+    environment: &[(&str, &str)],
+) -> anyhow::Result<std::process::Output> {
+    use std::io::{IsTerminal, Read};
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let mut master = -1;
+    let mut slave = -1;
+    let size = libc::winsize {
+        ws_row: 40,
+        ws_col: 200,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: openpty writes two descriptors and reads the initialized size;
+    // the optional name and termios pointers are null.
+    if unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &size,
+        )
+    } == -1
+    {
+        return Err(std::io::Error::last_os_error()).context("open test pseudoterminal");
+    }
+    // SAFETY: openpty returned distinct, owned descriptors. These Files close
+    // them on every error path and after the child and reader finish.
+    let master = unsafe { std::fs::File::from_raw_fd(master) };
+    let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+    assert!(slave.is_terminal());
+    for file in [&master, &slave] {
+        // Do not leak a duplicate slave into the child: it would prevent the
+        // reader from observing EOF after stdout closes.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(std::io::Error::last_os_error()).context("isolate test PTY descriptors");
+        }
+    }
+    if unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+        return Err(std::io::Error::last_os_error()).context("make test PTY nonblocking");
+    }
+    let master = tokio::io::unix::AsyncFd::new(master)?;
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rust_proxy"));
+    command
+        .args(args)
+        .env("RUST_PROXY_CONFIG", &harness.config_path)
+        .env("RUST_PROXY_STATE_DIR", &harness.state_dir)
+        .env("TERM", "xterm-256color")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(slave))
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    for key in [
+        "CI",
+        "GITHUB_ACTIONS",
+        "CLAUDE_CODE",
+        "CODEX_CLI",
+        "NO_COLOR",
+        "RUST_PROXY_OUTPUT_FORMAT",
+        "TOON_DEFAULT_FORMAT",
+    ] {
+        command.env_remove(key);
+    }
+    for (key, value) in environment {
+        command.env(key, value);
+    }
+    let child = command.spawn()?;
+    drop(command);
+    let read_stdout = async {
+        let mut stdout = Vec::new();
+        let mut buffer = [0; 4096];
+        loop {
+            let mut ready = master.readable().await?;
+            match ready.try_io(|fd| fd.get_ref().read(&mut buffer)) {
+                Ok(Ok(0)) => break,
+                Ok(Ok(count)) => stdout.extend_from_slice(&buffer[..count]),
+                // Linux PTYs report EIO when the last slave closes.
+                Ok(Err(error)) if error.raw_os_error() == Some(libc::EIO) => break,
+                Ok(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Ok(Err(error)) => return Err(error),
+                Err(_) => continue,
+            }
+        }
+        Ok(stdout)
+    };
+    let (mut output, stdout) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::try_join!(child.wait_with_output(), read_stdout)
+    })
+    .await
+    .context("terminal operation exceeded its independent process watchdog")??;
+    output.stdout = stdout;
+    assert!(
+        output.status.success(),
+        "PTY {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(output)
+}
+
+#[tokio::test]
+async fn operational_machine_real_terminal_preserves_human_output_and_explicit_json(
+) -> anyhow::Result<()> {
+    for explicit_json in [false, true] {
+        let harness = TestHarness::new().await?;
+        let data = harness.temp_dir.path().join("tty-completion-data");
+        let environment = [("XDG_DATA_HOME", data.to_str().unwrap())];
+        let flags = if explicit_json {
+            vec!["--json"]
+        } else {
+            vec![]
+        };
+        let commands = [
+            (vec!["init", "--force"], "initialized successfully"),
+            (vec!["activate", "test-proxy"], "Activated proxy"),
+            (
+                vec!["deactivate", "--keep-rules"],
+                "Kept the current routing configuration and firewall rules.",
+            ),
+            (vec!["service", "install", "--dry-run"], "Would verify"),
+            (
+                vec!["completions", "install", "--shell", "bash", "--dry-run"],
+                "Would install Bash completions",
+            ),
+        ];
+        let mut saved = Vec::new();
+        for (index, (mut args, expected_human)) in commands.into_iter().enumerate() {
+            args.extend(flags.iter().copied());
+            let output = operational_tty_run(&harness, &args, &environment).await?;
+            if explicit_json {
+                let report = cli_8bnf_machine(&output, "json")?;
+                assert_eq!(report["ok"], true);
+                match index {
+                    0 => assert_eq!(report["created"], true),
+                    1 => {
+                        assert_eq!(report["result"], "saved");
+                        assert_eq!(report["active_proxy"], "test-proxy");
+                    }
+                    2 => {
+                        assert_eq!(report["result"], "kept");
+                        assert_eq!(report["saved"], false);
+                    }
+                    3 | 4 => assert_eq!(report["dry_run"], true),
+                    _ => unreachable!(),
+                }
+            } else {
+                let text = std::str::from_utf8(&output.stdout)?;
+                assert!(text.contains(expected_human), "{args:?}: {text}");
+                assert!(serde_json::from_slice::<serde_json::Value>(&output.stdout).is_err());
+            }
+            match index {
+                0 => {
+                    let initialized: toml::Value =
+                        toml::from_str(&std::fs::read_to_string(&harness.config_path)?)?;
+                    assert!(initialized.get("settings").is_some());
+                    let mut config = cli_8bnf_config(&harness)?;
+                    config.as_table_mut().unwrap().remove("active_proxy");
+                    config["settings"]
+                        .as_table_mut()
+                        .context("terminal test settings")?
+                        .insert("routing_enabled".into(), false.into());
+                    std::fs::write(&harness.config_path, toml::to_string(&config)?)?;
+                }
+                1 => {
+                    saved = std::fs::read(&harness.config_path)?;
+                    let config: toml::Value = toml::from_str(std::str::from_utf8(&saved)?)?;
+                    assert_eq!(config["active_proxy"].as_str(), Some("test-proxy"));
+                    assert_eq!(config["settings"]["routing_enabled"].as_bool(), Some(true));
+                    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(
+                        harness.state_dir.join("state.json"),
+                    )?)?;
+                    assert!(state["proxies"]["test-proxy"]["activated_at"].is_string());
+                }
+                _ => assert_eq!(std::fs::read(&harness.config_path)?, saved),
+            }
+            assert!(!harness.state_dir.join("runtime.json").exists());
+            assert!(!data.exists(), "completion preview created a directory");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn operational_machine_service_generate_accepts_non_utf8_output_paths() -> anyhow::Result<()>
+{
+    use std::os::unix::ffi::OsStringExt;
+
+    let harness = TestHarness::new().await?;
+    let filename = std::ffi::OsString::from_vec(b"generated-\xff.service".to_vec());
+    let unit_path = harness.temp_dir.path().join(filename);
+    let generated = std::process::Command::new(env!("CARGO_BIN_EXE_rust_proxy"))
+        .args(["service", "generate", "--output"])
+        .arg(&unit_path)
+        .arg("--json")
+        .env("RUST_PROXY_CONFIG", &harness.config_path)
+        .env("RUST_PROXY_STATE_DIR", &harness.state_dir)
+        .env_remove("RUST_PROXY_OUTPUT_FORMAT")
+        .env_remove("TOON_DEFAULT_FORMAT")
+        .output()?;
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let report = cli_8bnf_machine(&generated, "json")?;
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["operation"], "service_generate");
+    assert_eq!(report["unit_path"], unit_path.display().to_string());
+    assert_eq!(report["installed"], false);
+    // The output acknowledgement may use a display representation, but the
+    // generated unit must exist at the exact original non-UTF-8 filename.
+    let unit = std::fs::read_to_string(&unit_path)?;
+    assert!(unit.contains("[Service]"));
+    assert!(unit.contains("ExecStart="));
+    Ok(())
+}
+
+#[tokio::test]
+async fn operational_machine_mutations_report_saved_intent_in_each_format() -> anyhow::Result<()> {
+    for (flags, environment, format) in [
+        (vec![], vec![], "json"),
+        (vec!["--json"], vec![], "json"),
+        (vec!["--format", "toon"], vec![], "toon"),
+        (vec![], vec![("RUST_PROXY_OUTPUT_FORMAT", "toon")], "toon"),
+        (
+            vec!["--format", "json"],
+            vec![("RUST_PROXY_OUTPUT_FORMAT", "toon")],
+            "json",
+        ),
+    ] {
+        let harness = TestHarness::new().await?;
+        let run = |mut args: Vec<&str>| -> anyhow::Result<serde_json::Value> {
+            args.extend(flags.iter().copied());
+            let result = cli_8bnf_run(&harness, &args, &environment)?;
+            assert!(result.status.success(), "{args:?}: {result:?}");
+            cli_8bnf_machine(&result, format)
+        };
+        let initialized = run(vec!["init", "--force"])?;
+        assert_eq!(initialized["ok"], true);
+        assert_eq!(initialized["created"], true);
+        assert_eq!(
+            initialized["config_path"],
+            harness.config_path.to_str().unwrap()
+        );
+        let repeated = run(vec!["init"])?;
+        assert_eq!(repeated["created"], false);
+
+        let added = run(vec![
+            "proxy",
+            "add",
+            "machine-proxy",
+            "http://127.0.0.1:12345",
+        ])?;
+        assert_eq!(added["added"], true);
+        let target = run(vec!["targets", "add", "Private.Example."])?;
+        assert_eq!(target["ok"], true);
+        assert_eq!(target["added"], true);
+        assert_eq!(target["domain"], "private.example");
+        assert!(target["provider"].is_null());
+        let removed = run(vec!["targets", "remove", "PRIVATE.EXAMPLE"])?;
+        assert_eq!(removed["ok"], true);
+        assert_eq!(removed["removed"], true);
+        assert_eq!(removed["domain"], "private.example");
+
+        let activated = run(vec!["activate", "machine-proxy"])?;
+        assert_eq!(activated["ok"], true);
+        assert_eq!(activated["result"], "saved");
+        assert_eq!(activated["active_proxy"], "machine-proxy");
+        assert_eq!(activated["routing_enabled"], true);
+        assert_eq!(activated["daemon_requested"], false);
+        assert!(activated.get("applied").is_none());
+        assert!(!harness.state_dir.join("runtime.json").exists());
+        let saved = std::fs::read(&harness.config_path)?;
+        let mut config: toml::Value = toml::from_str(std::str::from_utf8(&saved)?)?;
+        assert_eq!(config["active_proxy"].as_str(), Some("machine-proxy"));
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(harness.state_dir.join("state.json"))?)?;
+        assert!(state["proxies"]["machine-proxy"]["activated_at"].is_string());
+
+        let kept = run(vec!["deactivate", "--keep-rules"])?;
+        assert_eq!(kept["result"], "kept");
+        assert_eq!(kept["saved"], false);
+        assert_eq!(kept["firewall"]["inspected"], false);
+        assert_eq!(kept["after"]["active_proxy"], "machine-proxy");
+        assert_eq!(std::fs::read(&harness.config_path)?, saved);
+
+        // Balanced routing can clear its preferred proxy without disabling
+        // routing. Its response must describe that real saved transition.
+        config["settings"]["load_balance_strategy"] = "round_robin".into();
+        std::fs::write(&harness.config_path, toml::to_string(&config)?)?;
+        let cleared = run(vec!["deactivate", "--keep-rules"])?;
+        assert_eq!(cleared["saved"], true);
+        assert_eq!(cleared["before"]["active_proxy"], "machine-proxy");
+        assert!(cleared["after"]["active_proxy"].is_null());
+        assert_eq!(cleared["after"]["routing_enabled"], true);
+        assert_eq!(cleared["firewall"]["action"], "kept");
+        let config: toml::Value = toml::from_str(&std::fs::read_to_string(&harness.config_path)?)?;
+        assert!(config.get("active_proxy").is_none());
+        assert_eq!(config["settings"]["routing_enabled"].as_bool(), Some(true));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn operational_machine_selection_rejects_prompting_before_mutation() -> anyhow::Result<()> {
+    let harness = TestHarness::new().await?;
+    std::fs::write(
+        &harness.config_path,
+        toml::to_string(&cli_8bnf_config(&harness)?)?,
+    )?;
+    let original = std::fs::read(&harness.config_path)?;
+    for flags in [vec![], vec!["--json"], vec!["--format", "toon"]] {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rust_proxy"));
+        command
+            .args(["activate", "--select"])
+            .args(flags)
+            .env("RUST_PROXY_CONFIG", &harness.config_path)
+            .env("RUST_PROXY_STATE_DIR", &harness.state_dir)
+            .env_remove("RUST_PROXY_OUTPUT_FORMAT")
+            .env_remove("TOON_DEFAULT_FORMAT")
+            .kill_on_drop(true);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), command.output())
+            .await
+            .context("machine selection waited for an interactive response")??;
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("pass a proxy ID"));
+        cli_8bnf_clean_output(&result);
+        assert_eq!(std::fs::read(&harness.config_path)?, original);
+        assert!(!harness.state_dir.join("state.json").exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn operational_machine_diagnostics_and_reload_errors_keep_structured_results(
+) -> anyhow::Result<()> {
+    let harness = TestHarness::new().await?;
+    let tools = doctor_test_tools(&harness)?;
+    let original = std::fs::read(&harness.config_path)?;
+    for (flags, format) in [
+        (vec![], "json"),
+        (vec!["--json"], "json"),
+        (vec!["--format", "toon"], "toon"),
+    ] {
+        doctor_test_tool(&tools, "ipset", "printf '%s\\n' 'ipset v7.22'\n")?;
+        let mut args = vec!["diagnose"];
+        args.extend(flags.iter().copied());
+        let ready = cli_8bnf_run(&harness, &args, &[("PATH", tools.to_str().unwrap())])?;
+        assert!(ready.status.success());
+        let ready = cli_8bnf_machine(&ready, format)?;
+        assert_eq!(ready["dependencies_available"], true);
+        assert_eq!(ready["checks"].as_array().unwrap().len(), 3);
+
+        doctor_test_tool(&tools, "ipset", "exit 1\n")?;
+        let missing = cli_8bnf_run(&harness, &args, &[("PATH", tools.to_str().unwrap())])?;
+        // Diagnose retains its historical informational exit status. The
+        // report must still expose failure; doctor provides a gating command.
+        assert!(missing.status.success());
+        let missing = cli_8bnf_machine(&missing, format)?;
+        assert_eq!(missing["dependencies_available"], false);
+        assert!(missing["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| { check["name"] == "ipset" && check["status"] == "error" }));
+
+        let mut args = vec!["reload", "--wait", "--timeout-secs", "1"];
+        args.extend(flags.iter().copied());
+        let reload = cli_8bnf_run(&harness, &args, &[])?;
+        assert_eq!(reload.status.code(), Some(1));
+        let reload = cli_8bnf_machine(&reload, format)?;
+        assert_eq!(reload["signal_sent"], false);
+        assert_eq!(reload["result"], "unconfirmed");
+        assert_eq!(std::fs::read(&harness.config_path)?, original);
+    }
+    Ok(())
+}
+
 /// Offline validation/output contracts only; no daemon or kernel interception.
 #[tokio::test]
 async fn cli_8bnf_check_exact_exit_codes_and_json_payloads() -> anyhow::Result<()> {
@@ -2727,6 +3109,11 @@ async fn deactivate_reports_permission_failure_and_accepts_confirmed_absence() -
         "{}",
         String::from_utf8_lossy(&keep.stderr)
     );
+    let kept: serde_json::Value = serde_json::from_slice(&keep.stdout)?;
+    assert_eq!(kept["result"], "kept");
+    assert_eq!(kept["saved"], false);
+    assert_eq!(kept["firewall"]["inspected"], false);
+    assert_eq!(kept["after"]["active_proxy"], "upstream");
     assert_eq!(std::fs::read(&harness.config_path)?, before);
 
     // Preview may read firewall state. A denied probe cannot be presented as
@@ -2763,7 +3150,12 @@ async fn deactivate_reports_permission_failure_and_accepts_confirmed_absence() -
         "{}",
         String::from_utf8_lossy(&absent.stderr)
     );
-    assert!(String::from_utf8_lossy(&absent.stdout).contains("deactivated"));
+    let absent: serde_json::Value = serde_json::from_slice(&absent.stdout)?;
+    assert_eq!(absent["result"], "deactivated");
+    assert_eq!(absent["saved"], true);
+    assert_eq!(absent["after"]["routing_enabled"], false);
+    assert!(absent["after"]["active_proxy"].is_null());
+    assert_eq!(absent["firewall"]["action"], "confirmed_absent");
     let config: toml::Value = toml::from_str(&std::fs::read_to_string(&harness.config_path)?)?;
     assert!(config.get("active_proxy").is_none());
     assert_eq!(config["settings"]["routing_enabled"].as_bool(), Some(false));
@@ -2990,7 +3382,11 @@ async fn service_install_replacement_dry_run_never_executes_systemd_or_changes_c
         )?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
     }
-    for replace in [false, true] {
+    for (replace, output_flags, format) in [
+        (false, vec![], "json"),
+        (true, vec!["--json"], "json"),
+        (true, vec!["--format", "toon"], "toon"),
+    ] {
         let mut args = vec![
             "service",
             "install",
@@ -3001,6 +3397,7 @@ async fn service_install_replacement_dry_run_never_executes_systemd_or_changes_c
         if replace {
             args.push("--replace");
         }
+        args.extend(output_flags);
         let result = cli_8bnf_run(
             &harness,
             &args,
@@ -3010,15 +3407,37 @@ async fn service_install_replacement_dry_run_never_executes_systemd_or_changes_c
             ],
         )?;
         assert!(result.status.success());
-        let stdout = String::from_utf8(result.stdout)?;
-        assert!(stdout.contains("[Service]"));
-        assert!(stdout.contains("Restart=on-failure"));
-        assert!(stdout.contains("systemctl daemon-reload"));
+        let report = cli_8bnf_machine(&result, format)?;
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["operation"], "service_install");
+        assert_eq!(report["dry_run"], true);
+        assert_eq!(report["replace"], replace);
+        assert_eq!(
+            report["unit_path"],
+            "/etc/systemd/system/rust_proxy.service"
+        );
+        assert_eq!(report["changes_service_enablement"], false);
+        assert_eq!(report["starts_service"], false);
+        let unit = report["unit"].as_str().unwrap();
+        assert!(unit.contains("[Service]"));
+        assert!(unit.contains("Restart=on-failure"));
+        assert!(unit.contains("cleanup-stale --recorded-only"));
+        let actions = report["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 3);
+        assert!(actions[0]
+            .as_str()
+            .unwrap()
+            .contains("systemd-analyze verify"));
+        assert!(actions[2]
+            .as_str()
+            .unwrap()
+            .contains("systemctl daemon-reload"));
+        let publication = actions[1].as_str().unwrap();
         if replace {
-            assert!(stdout.contains("preserve a backup"));
-            assert!(stdout.contains("atomically replace"));
+            assert!(publication.contains("Preserve a backup"));
+            assert!(publication.contains("atomically replace"));
         } else {
-            assert!(stdout.contains("preserving any differing existing unit"));
+            assert!(publication.contains("preserving any differing existing unit"));
         }
         assert_eq!(std::fs::read(&harness.config_path)?, original_config);
         assert!(
@@ -3066,8 +3485,12 @@ async fn completion_install_and_uninstall_publish_real_scripts_in_xdg_locations(
             &environment,
         )?;
         assert!(preview.status.success());
-        cli_8bnf_clean_output(&preview);
-        assert!(String::from_utf8_lossy(&preview.stdout).contains(path.to_str().unwrap()));
+        let preview = cli_8bnf_machine(&preview, "json")?;
+        assert_eq!(preview["operation"], "completions_install");
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["installed"], false);
+        assert_eq!(preview["path"], path.to_str().unwrap());
+        assert_eq!(preview["shell"], shell);
         assert!(!path.parent().unwrap().exists());
 
         // Detection is exercised by a real child; the other shells exercise
@@ -3079,19 +3502,29 @@ async fn completion_install_and_uninstall_publish_real_scripts_in_xdg_locations(
         };
         let installed = cli_8bnf_run(&harness, &install_args, &environment)?;
         assert!(installed.status.success());
-        cli_8bnf_clean_output(&installed);
+        let installed = cli_8bnf_machine(&installed, "json")?;
+        assert_eq!(installed["ok"], true);
+        assert_eq!(installed["installed"], true);
+        assert_eq!(installed["dry_run"], false);
+        assert_eq!(installed["path"], path.to_str().unwrap());
         if shell == "elvish" {
-            assert!(
-                String::from_utf8_lossy(&installed.stdout).contains(&format!(
+            assert_eq!(
+                installed["activation_hint"],
+                format!(
                     "Add to {}: use rust_proxy",
                     config.join("elvish/rc.elv").display()
-                ))
+                )
             );
         }
         assert_eq!(std::fs::read(&path)?, generated.stdout);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))?;
-        let repeated = cli_8bnf_run(&harness, &install_args, &environment)?;
+        let mut repeated_args = install_args.clone();
+        repeated_args.extend(["--format", "toon"]);
+        let repeated = cli_8bnf_run(&harness, &repeated_args, &environment)?;
         assert!(repeated.status.success());
+        let repeated = cli_8bnf_machine(&repeated, "toon")?;
+        assert_eq!(repeated["installed"], true);
+        assert_eq!(repeated["created_dir"], false);
         assert_eq!(std::fs::read(&path)?, generated.stdout);
         assert_eq!(
             std::fs::metadata(&path)?.permissions().mode() & 0o777,
@@ -3099,19 +3532,27 @@ async fn completion_install_and_uninstall_publish_real_scripts_in_xdg_locations(
         );
 
         for removed in [true, false] {
+            let format = if removed { "json" } else { "toon" };
             let uninstalled = cli_8bnf_run(
                 &harness,
-                &["completions", "uninstall", "--shell", shell],
+                &[
+                    "completions",
+                    "uninstall",
+                    "--shell",
+                    shell,
+                    "--format",
+                    format,
+                ],
                 &environment,
             )?;
             assert!(uninstalled.status.success());
-            cli_8bnf_clean_output(&uninstalled);
-            let text = String::from_utf8(uninstalled.stdout)?;
-            assert!(text.starts_with(if removed {
-                "Removed "
-            } else {
-                "No completion file at "
-            }));
+            let uninstalled = cli_8bnf_machine(&uninstalled, format)?;
+            assert_eq!(uninstalled["ok"], true);
+            assert_eq!(uninstalled["operation"], "completions_uninstall");
+            assert_eq!(uninstalled["dry_run"], false);
+            assert_eq!(uninstalled["results"].as_array().unwrap().len(), 1);
+            assert_eq!(uninstalled["results"][0]["removed"], removed);
+            assert_eq!(uninstalled["results"][0]["path"], path.to_str().unwrap());
             assert!(!path.exists());
         }
     }
@@ -3135,10 +3576,16 @@ async fn completion_previews_preserve_files_and_uninstall_does_not_follow_symlin
         &environment,
     )?;
     assert!(preview.status.success());
-    cli_8bnf_clean_output(&preview);
-    let text = String::from_utf8(preview.stdout)?;
-    for shell in ["Bash", "Zsh", "Fish", "PowerShell", "Elvish"] {
-        assert!(text.contains(&format!("Would remove {shell} completions")));
+    let preview = cli_8bnf_machine(&preview, "json")?;
+    assert_eq!(preview["dry_run"], true);
+    let results = preview["results"]
+        .as_array()
+        .context("completion previews")?;
+    assert_eq!(results.len(), 5);
+    for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
+        assert!(results
+            .iter()
+            .any(|result| result["shell"] == shell && result["removed"] == false));
     }
     assert!(!data.exists());
     assert!(!config.exists());
@@ -3276,10 +3723,15 @@ async fn global_path_selectors_override_environment_for_cli_and_service_operatio
         config,
     ])?;
     assert!(activated.status.success());
-    let activation_guidance = String::from_utf8_lossy(&activated.stdout);
-    assert!(activation_guidance.contains("both selected path options passed explicitly"));
-    assert!(activation_guidance.contains(&format!("--config: {config}")));
-    assert!(activation_guidance.contains(&format!("--state-dir: {state}")));
+    let activation = cli_8bnf_machine(&activated, "json")?;
+    assert_eq!(activation["result"], "saved");
+    assert_eq!(activation["active_proxy"], "selected-only");
+    assert_eq!(activation["config_path"], config);
+    assert_eq!(
+        activation["state_path"],
+        selected_state.join("state.json").to_str().unwrap()
+    );
+    assert_eq!(activation["daemon_requested"], false);
     let selected = run(&[
         "proxy",
         "--config",
@@ -3344,6 +3796,12 @@ async fn global_path_selectors_override_environment_for_cli_and_service_operatio
         "--hardened",
     ])?;
     assert!(generated.status.success());
+    let generation = cli_8bnf_machine(&generated, "json")?;
+    assert_eq!(generation["ok"], true);
+    assert_eq!(generation["operation"], "service_generate");
+    assert_eq!(generation["unit_path"], unit_path.to_str().unwrap());
+    assert_eq!(generation["installed"], false);
+    assert_eq!(generation["hardened"], true);
     let generated = std::fs::read_to_string(&unit_path)?;
     let install_preview = run(&[
         "--config",
@@ -3355,7 +3813,11 @@ async fn global_path_selectors_override_environment_for_cli_and_service_operatio
         "--dry-run",
     ])?;
     assert!(install_preview.status.success());
-    for unit in [generated, String::from_utf8(install_preview.stdout)?] {
+    let install_preview = cli_8bnf_machine(&install_preview, "json")?;
+    for unit in [
+        generated,
+        install_preview["unit"].as_str().unwrap().to_owned(),
+    ] {
         assert!(unit.contains(&format!("Environment=\"RUST_PROXY_CONFIG={config}\"")));
         assert!(unit.contains(&format!("Environment=\"RUST_PROXY_STATE_DIR={state}\"")));
         assert!(!unit.contains(&format!(

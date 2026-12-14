@@ -71,6 +71,8 @@ enum Commands {
     Init {
         #[arg(long)]
         force: bool,
+        #[command(flatten)]
+        output: OutputArgs,
     },
     /// Manage proxy entries
     Proxy {
@@ -91,6 +93,8 @@ enum Commands {
         select: bool,
         #[arg(long)]
         run: bool,
+        #[command(flatten)]
+        output: OutputArgs,
     },
     /// Deactivate proxy routing (requires firewall privileges to clear rules)
     Deactivate {
@@ -100,18 +104,16 @@ enum Commands {
         /// Inspect the selected configuration and owned firewall resources without modifying them
         #[arg(short = 'n', long)]
         dry_run: bool,
-        /// Print the dry-run plan as JSON
-        #[arg(long, requires = "dry_run")]
-        json: bool,
-        /// Machine format for the dry-run plan
-        #[arg(long, value_enum, requires = "dry_run")]
-        format: Option<OutputFormatArg>,
+        #[command(flatten)]
+        output: OutputArgs,
     },
     /// Clear stale firewall/pid state left by a crashed daemon
     CleanupStale {
         /// Recover only a recorded daemon; do not infer ownership from configuration
         #[arg(long)]
         recorded_only: bool,
+        #[command(flatten)]
+        output: OutputArgs,
     },
     /// Manage systemd service files
     Service {
@@ -126,13 +128,15 @@ enum Commands {
         /// Total seconds for identifying, signaling, and confirming the reload (default 30)
         #[arg(long, requires = "wait", value_parser = clap::value_parser!(u64).range(1..=3600))]
         timeout_secs: Option<u64>,
+        #[command(flatten)]
+        output: OutputArgs,
     },
     /// Run transparent proxy daemon (requires sudo)
     Daemon,
     /// Show current status
     Status(OutputArgs),
     /// Check system dependencies (deprecated, use doctor)
-    Diagnose,
+    Diagnose(OutputArgs),
     /// Comprehensive health check for rust_proxy
     Doctor {
         /// Output results in machine format (JSON/TOON)
@@ -242,6 +246,8 @@ enum CompletionAction {
         /// Preview the destination without creating directories or files
         #[arg(long)]
         dry_run: bool,
+        #[command(flatten)]
+        output: OutputArgs,
     },
     /// Remove installed completions without modifying shell startup files
     Uninstall {
@@ -253,11 +259,14 @@ enum CompletionAction {
         /// Preview removals without changing files
         #[arg(long)]
         dry_run: bool,
+        #[command(flatten)]
+        output: OutputArgs,
     },
 }
 
 #[derive(Args)]
 struct OutputArgs {
+    /// Output the result in machine format (JSON/TOON)
     #[arg(long)]
     json: bool,
     /// Machine output format (json or toon)
@@ -362,9 +371,15 @@ enum TargetCmd {
         domain: String,
         #[arg(long)]
         provider: Option<ProviderArg>,
+        #[command(flatten)]
+        output: OutputArgs,
     },
     /// Remove target domain
-    Remove { domain: String },
+    Remove {
+        domain: String,
+        #[command(flatten)]
+        output: OutputArgs,
+    },
     /// List target domains
     List(OutputArgs),
     /// Inspect the daemon's applied IPv4 routes, source provenance, and exclusions
@@ -433,6 +448,8 @@ enum ServiceAction {
         /// Show the unit and installation steps without changing the system
         #[arg(long)]
         dry_run: bool,
+        #[command(flatten)]
+        output: OutputArgs,
     },
     /// Generate systemd service file
     Generate {
@@ -448,6 +465,8 @@ enum ServiceAction {
         /// Apply security hardening in the generated service
         #[arg(long)]
         hardened: bool,
+        #[command(flatten)]
+        machine: OutputArgs,
     },
 }
 
@@ -520,8 +539,12 @@ async fn async_main() -> Result<()> {
     config::select_command_paths(cli.config, cli.state_dir)?;
 
     match cli.command {
-        Commands::Init { force } => {
-            let output = OutputDispatcher::from_flags(false, false, None);
+        Commands::Init {
+            force,
+            output: args,
+        } => {
+            let output =
+                OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
             init_config(force, &output)?
         }
         Commands::Proxy { command } => {
@@ -534,14 +557,13 @@ async fn async_main() -> Result<()> {
             proxy_cmd(command, &output)?
         }
         Commands::Targets { command } => {
-            let output = match &command {
-                TargetCmd::List(args)
-                | TargetCmd::Ranges { output: args, .. }
-                | TargetCmd::Routes { output: args, .. } => {
-                    OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into))
-                }
-                _ => OutputDispatcher::from_flags(false, false, None),
-            };
+            let (TargetCmd::List(args)
+            | TargetCmd::Add { output: args, .. }
+            | TargetCmd::Remove { output: args, .. }
+            | TargetCmd::Ranges { output: args, .. }
+            | TargetCmd::Routes { output: args, .. }) = &command;
+            let output =
+                OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
             targets_cmd(command, &output)?
         }
         Commands::List(args) => {
@@ -549,30 +571,48 @@ async fn async_main() -> Result<()> {
                 OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
             list_cmd(&output)?
         }
-        Commands::Activate { id, select, run } => {
-            let output = OutputDispatcher::from_flags(false, false, None);
+        Commands::Activate {
+            id,
+            select,
+            run,
+            output: args,
+        } => {
+            let output =
+                OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
             activate_cmd(id, select, run, &output).await?
         }
         Commands::Deactivate {
             keep_rules,
             dry_run,
-            json,
-            format,
+            output: args,
         } => {
-            let output = OutputDispatcher::from_flags(json, false, format.map(Into::into));
+            let output =
+                OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
             deactivate_cmd(keep_rules, dry_run, &output)?
         }
-        Commands::CleanupStale { recorded_only } => {
-            let output = OutputDispatcher::from_flags(false, false, None);
+        Commands::CleanupStale {
+            recorded_only,
+            output: args,
+        } => {
+            let output =
+                OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
             cleanup_stale_cmd(recorded_only, &output)?
         }
         Commands::Service { action } => {
-            let output = OutputDispatcher::from_flags(false, false, None);
+            let (ServiceAction::Install { output: args, .. }
+            | ServiceAction::Generate { machine: args, .. }) = &action;
+            let output =
+                OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
             service_cmd(action, &output)?
         }
         Commands::Daemon => run_daemon().await?,
-        Commands::Reload { wait, timeout_secs } => {
-            let output = OutputDispatcher::from_flags(false, false, None);
+        Commands::Reload {
+            wait,
+            timeout_secs,
+            output: args,
+        } => {
+            let output =
+                OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
             reload_cmd(
                 &output,
                 wait.then(|| Duration::from_secs(timeout_secs.unwrap_or(30))),
@@ -584,9 +624,10 @@ async fn async_main() -> Result<()> {
                 OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
             status_cmd(&output)?
         }
-        Commands::Diagnose => {
-            let output = OutputDispatcher::from_flags(false, false, None);
-            diagnose_cmd(&output)?
+        Commands::Diagnose(args) => {
+            let output =
+                OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into));
+            diagnose_cmd(&output).await?
         }
         Commands::Doctor {
             json,
@@ -637,7 +678,16 @@ async fn async_main() -> Result<()> {
             let output = OutputDispatcher::from_flags(json, false, format.map(Into::into));
             ping_cmd(proxy_id, count, interval_ms, &output).await?
         }
-        Commands::Completions { shell, action } => completions_cmd(shell, action)?,
+        Commands::Completions { shell, action } => {
+            let output = match &action {
+                Some(
+                    CompletionAction::Install { output: args, .. }
+                    | CompletionAction::Uninstall { output: args, .. },
+                ) => OutputDispatcher::from_flags(args.json, false, args.format.map(Into::into)),
+                _ => OutputDispatcher::from_flags(false, false, None),
+            };
+            completions_cmd(shell, action, &output)?
+        }
     }
 
     Ok(())
@@ -655,6 +705,7 @@ fn init_config(force: bool, output: &OutputDispatcher) -> Result<()> {
         // Config exists and --force not used
         if output.mode().is_json() {
             output.print_json(&serde_json::json!({
+                "ok": true,
                 "config_path": config_path.display().to_string(),
                 "state_path": state_path.display().to_string(),
                 "created": false,
@@ -685,6 +736,7 @@ fn init_config(force: bool, output: &OutputDispatcher) -> Result<()> {
 
     if output.mode().is_json() {
         output.print_json(&serde_json::json!({
+            "ok": true,
             "config_path": config_path.display().to_string(),
             "state_path": state_path.display().to_string(),
             "created": true,
@@ -971,7 +1023,9 @@ fn targets_cmd(cmd: TargetCmd, output: &OutputDispatcher) -> Result<()> {
         .map_or(path.as_path(), |lock| lock.io_path());
     let mut config = AppConfig::load_from_location(read_path, &path)?;
     match cmd {
-        TargetCmd::Add { domain, provider } => {
+        TargetCmd::Add {
+            domain, provider, ..
+        } => {
             let domain = config::canonical_target_domain(&domain)?;
             if config.targets.iter().any(|d| {
                 config::canonical_target_domain(d.domain()).ok().as_deref() == Some(domain.as_str())
@@ -995,12 +1049,12 @@ fn targets_cmd(cmd: TargetCmd, output: &OutputDispatcher) -> Result<()> {
                     .context("Missing configuration transaction")?,
             )?;
             if output.mode().is_json() {
-                output.print_json(&serde_json::json!({"added": true, "domain": domain, "provider": provider.map(|p| p.as_str())}));
+                output.print_json(&serde_json::json!({"ok": true, "added": true, "domain": domain, "provider": provider.map(|p| p.as_str())}));
             } else {
                 output.print_rich("[green]Target added.[/]");
             }
         }
-        TargetCmd::Remove { domain } => {
+        TargetCmd::Remove { domain, .. } => {
             let domain = config::canonical_target_domain(&domain)?;
             let before = config.targets.len();
             config.targets.retain(|d| {
@@ -1015,7 +1069,9 @@ fn targets_cmd(cmd: TargetCmd, output: &OutputDispatcher) -> Result<()> {
                     .context("Missing configuration transaction")?,
             )?;
             if output.mode().is_json() {
-                output.print_json(&serde_json::json!({"removed": true, "domain": domain}));
+                output.print_json(
+                    &serde_json::json!({"ok": true, "removed": true, "domain": domain}),
+                );
             } else {
                 output.print_rich("[green]Target removed.[/]");
             }
@@ -1050,6 +1106,7 @@ fn targets_cmd(cmd: TargetCmd, output: &OutputDispatcher) -> Result<()> {
             let scope_note = "Routing matches destination IPv4 addresses for TCP. Domains sharing matched addresses can also be routed. Enabled feeds add all advertised provider ranges, regardless of target provider hints.";
             if output.mode().is_json() {
                 output.print_json(&serde_json::json!({
+                    "ok": true,
                     "state": "configured",
                     "changed": changed,
                     "enabled_providers": enabled,
@@ -1632,7 +1689,7 @@ async fn activate_cmd(
     id: Option<String>,
     select: bool,
     run: bool,
-    _output: &OutputDispatcher,
+    output: &OutputDispatcher,
 ) -> Result<()> {
     let config = AppConfig::load()?;
     if config.proxies.is_empty() {
@@ -1645,6 +1702,10 @@ async fn activate_cmd(
             if !select {
                 bail!("Missing proxy id. Use --select for interactive mode.");
             }
+            anyhow::ensure!(
+                !output.mode().is_json() && std::io::stdin().is_terminal(),
+                "Interactive selection requires a terminal and human output; pass a proxy ID when piping or using --json/--format"
+            );
             let choices: Vec<String> = config.proxies.iter().map(|p| p.id.clone()).collect();
             let selection = inquire::Select::new("Select proxy", choices).prompt()?;
             selection
@@ -1655,6 +1716,8 @@ async fn activate_cmd(
     // after it completes, so another CLI operation is never overwritten.
     let mutation = util::PersistenceLock::acquire(&config::config_path()?)?;
     let mut config = AppConfig::load_from_location(mutation.io_path(), mutation.path())?;
+    let previous_proxy = config.active_proxy.clone();
+    let config_path = mutation.path().to_path_buf();
     config.request_activation(&target_id)?;
     config.save(&mutation)?;
     drop(mutation); // Config/state may share a directory; never nest its flock.
@@ -1667,14 +1730,36 @@ async fn activate_cmd(
         stats.last_active = stats.last_active.max(Some(now));
     })?;
 
-    println!("Activated proxy {}", target_id.green());
+    if output.mode().is_json() {
+        // Saving an activation request does not establish that a daemon has
+        // applied it. --run emits this same single result before entering the
+        // foreground daemon, whose readiness and failures remain on stderr.
+        output.print_json(&serde_json::json!({
+            "ok": true,
+            "operation": "activate",
+            "result": "saved",
+            "saved": true,
+            "config_path": config_path.display().to_string(),
+            "state_path": state_path.display().to_string(),
+            "previous_proxy": previous_proxy,
+            "active_proxy": target_id,
+            "routing_enabled": config.settings.routing_enabled,
+            "daemon_requested": run,
+            "message": "Activation request saved; daemon reconciliation is required before it governs new connections",
+        }));
+    } else {
+        output.print_plain(&format!("Activated proxy {}", target_id.green()));
+    }
 
     if run {
         run_daemon().await?;
-    } else {
-        println!("To apply machine-wide routing, run `sudo rust_proxy daemon` with both selected path options passed explicitly:");
-        println!("  --config: {}", config::config_path()?.display());
-        println!("  --state-dir: {}", config::state_dir()?.display());
+    } else if !output.mode().is_json() {
+        output.print_plain("To apply machine-wide routing, run `sudo rust_proxy daemon` with both selected path options passed explicitly:");
+        output.print_plain(&format!("  --config: {}", config_path.display()));
+        output.print_plain(&format!(
+            "  --state-dir: {}",
+            config::state_dir()?.display()
+        ));
     }
 
     Ok(())
@@ -1736,6 +1821,7 @@ fn deactivate_cmd(keep_rules: bool, dry_run: bool, output: &OutputDispatcher) ->
     let mut config = AppConfig::load_from_location(mutation.io_path(), mutation.path())?;
     mutation.verify_selected_directory()?;
     let previous_proxy = config.active_proxy.clone();
+    let previous_routing_enabled = config.settings.routing_enabled;
     let (action, chain_name, ipset_name) = deactivate_config_routing(
         &mut config,
         mutation.path(),
@@ -1744,33 +1830,77 @@ fn deactivate_cmd(keep_rules: bool, dry_run: bool, output: &OutputDispatcher) ->
         firewall_authorized,
     )?;
 
-    match action {
+    let saved = match action {
         DeactivateAction::ProceedClear => {
             config.save(&mutation)?;
-            println!("Proxy routing deactivated.");
+            if !output.mode().is_json() {
+                output.print_plain("Proxy routing deactivated.");
+            }
+            true
         }
         DeactivateAction::WarnRemains => {
-            eprintln!(
+            output.print_json(&serde_json::json!({
+                "ok": false,
+                "operation": "deactivate",
+                "dry_run": false,
+                "result": "blocked",
+                "saved": false,
+                "config_path": config_path.display().to_string(),
+                "active_proxy": config.active_proxy,
+                "routing_enabled": config.settings.routing_enabled,
+                "firewall": {"action": "not_removed", "chain": chain_name, "ipset": ipset_name},
+                "reason": "Firewall privileges are required; routing rules and configuration were preserved",
+            }));
+            output.eprint_plain(
                 "Warning: missing firewall privileges; routing rules were NOT removed and remain active."
             );
-            eprintln!(
+            output.eprint_plain(&format!(
                 "Remaining: iptables chain '{}' and ipset '{}'.",
                 chain_name, ipset_name
-            );
-            eprintln!("Re-run `sudo rust_proxy deactivate` with both selected path options passed explicitly:");
-            eprintln!("  --config: {}", config_path.display());
-            eprintln!("  --state-dir: {}", config::state_dir()?.display());
-            std::process::exit(1);
+            ));
+            output.eprint_plain("Re-run `sudo rust_proxy deactivate` with both selected path options passed explicitly:");
+            output.eprint_plain(&format!("  --config: {}", config_path.display()));
+            output.eprint_plain(&format!(
+                "  --state-dir: {}",
+                config::state_dir()?.display()
+            ));
+            bail!("Routing rules remain; the configuration was preserved");
         }
         DeactivateAction::NoteKept => {
             if config.active_proxy != previous_proxy {
                 config.save(&mutation)?;
-                println!("Cleared the preferred proxy. Firewall rules and routing mode were kept.");
+                if !output.mode().is_json() {
+                    output.print_plain(
+                        "Cleared the preferred proxy. Firewall rules and routing mode were kept.",
+                    );
+                }
+                true
             } else {
-                println!("Kept the current routing configuration and firewall rules.");
+                if !output.mode().is_json() {
+                    output
+                        .print_plain("Kept the current routing configuration and firewall rules.");
+                }
+                false
             }
         }
-    }
+    };
+
+    output.print_json(&serde_json::json!({
+        "ok": true,
+        "operation": "deactivate",
+        "dry_run": false,
+        "result": if keep_rules { "kept" } else { "deactivated" },
+        "saved": saved,
+        "config_path": config_path.display().to_string(),
+        "before": {"active_proxy": previous_proxy, "routing_enabled": previous_routing_enabled},
+        "after": {"active_proxy": config.active_proxy, "routing_enabled": config.settings.routing_enabled},
+        "firewall": {
+            "action": if keep_rules { "kept" } else { "confirmed_absent" },
+            "inspected": !keep_rules,
+            "chain": chain_name,
+            "ipset": ipset_name,
+        },
+    }));
 
     Ok(())
 }
@@ -2094,6 +2224,11 @@ async fn reload_cmd(output: &OutputDispatcher, wait: Option<Duration>) -> Result
             "pid": pid,
             "message": "Reload signal sent; check status for the reload result",
         }));
+        if !output.mode().is_json() {
+            output.print_plain(&format!(
+                "Reload signal sent to daemon (PID {pid}); check status for the reload result."
+            ));
+        }
         return Ok(());
     };
     let response = tokio::time::timeout_at(deadline, request.wait(&path))
@@ -2111,6 +2246,20 @@ async fn reload_cmd(output: &OutputDispatcher, wait: Option<Duration>) -> Result
                 "routing_generation": ack.routing_generation,
                 "pending_restart_fields": ack.pending_restart_fields,
             }));
+            if !output.mode().is_json() {
+                output.print_plain(&format!(
+                    "Daemon (PID {pid}) {} the reload; configuration generation {}, routing generation {}.",
+                    if ack.applied { "applied" } else { "rejected" },
+                    ack.config_generation,
+                    ack.routing_generation,
+                ));
+                if !ack.pending_restart_fields.is_empty() {
+                    output.print_plain(&format!(
+                        "Restart required for: {}",
+                        ack.pending_restart_fields.join(", "),
+                    ));
+                }
+            }
             anyhow::ensure!(ack.applied, "Daemon rejected the requested configuration");
             Ok(())
         }
@@ -2339,45 +2488,35 @@ fn cleanup_stale_locked(
     }
 }
 
-fn diagnose_cmd(_output: &OutputDispatcher) -> Result<()> {
-    let iptables_version = std::process::Command::new("iptables")
-        .arg("-V")
-        .output()
-        .ok()
-        .filter(|output| output.status.success());
-    let iptables_ok = iptables_version.is_some();
-    let nft_required = iptables_version
-        .as_ref()
-        .is_some_and(|output| String::from_utf8_lossy(&output.stdout).contains("(nf_tables)"));
-    let ipset_ok = std::process::Command::new("ipset")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-
-    println!("iptables: {}", if iptables_ok { "ok" } else { "missing" });
-    let restore_ok = std::process::Command::new("iptables-restore")
-        .arg("--version")
-        .output()
-        .is_ok_and(|output| output.status.success());
-    println!(
-        "iptables-restore: {}",
-        if restore_ok { "ok" } else { "missing" }
-    );
-    println!("ipset:    {}", if ipset_ok { "ok" } else { "missing" });
-    if nft_required {
-        let nft_ok = std::process::Command::new("nft")
-            .arg("--version")
-            .output()
-            .is_ok_and(|output| output.status.success());
-        println!(
-            "nft:      {} (required for atomic nf_tables acquisition)",
-            if nft_ok {
-                "ok"
+async fn diagnose_cmd(output: &OutputDispatcher) -> Result<()> {
+    // The deprecated command keeps its informational exit status, but shares
+    // doctor's bounded subprocess probes and reports missing tools explicitly.
+    let checks = check_system_dependencies().await;
+    if output.mode().is_json() {
+        output.print_json(&serde_json::json!({
+            "dependencies_available": checks.iter().all(|check| check.status == DoctorStatus::Ok),
+            "checks": checks,
+        }));
+    } else {
+        for check in checks {
+            let available = check.status == DoctorStatus::Ok;
+            if check.name == "nft" {
+                output.print_plain(&format!(
+                    "nft:      {} (required for atomic nf_tables acquisition)",
+                    if available {
+                        "ok"
+                    } else {
+                        "missing; install nftables"
+                    },
+                ));
             } else {
-                "missing; install nftables"
+                output.print_plain(&format!(
+                    "{}: {}",
+                    check.name,
+                    if available { "ok" } else { "missing" },
+                ));
             }
-        );
+        }
     }
     Ok(())
 }
@@ -4989,46 +5128,70 @@ async fn ping_cmd(
     Ok(())
 }
 
-fn completions_cmd(shell: Option<Shell>, action: Option<CompletionAction>) -> Result<()> {
+fn completions_cmd(
+    shell: Option<Shell>,
+    action: Option<CompletionAction>,
+    output: &OutputDispatcher,
+) -> Result<()> {
     match (shell, action) {
         (Some(shell), None) | (None, Some(CompletionAction::Generate { shell })) => {
             let mut cmd = Cli::command();
             generate(shell, &mut cmd, "rust_proxy", &mut std::io::stdout());
         }
-        (None, Some(CompletionAction::Install { shell, dry_run })) => {
+        (None, Some(CompletionAction::Install { shell, dry_run, .. })) => {
             let shell = completion_shell(shell)?;
             let result =
                 util::install_completions(shell, &mut Cli::command(), "rust_proxy", dry_run)?;
-            if !dry_run {
-                println!(
-                    "Installed {} completions to {}",
+            let activation_hint = match shell {
+                util::Shell::Bash => format!(
+                    "Load now: source '{}'",
+                    result.path.display().to_string().replace('\'', "'\\''")
+                ),
+                util::Shell::PowerShell => format!(
+                    "Add to your PowerShell profile: . '{}'",
+                    result.path.display().to_string().replace('\'', "''")
+                ),
+                util::Shell::Elvish => format!(
+                    "Add to {}: use rust_proxy",
+                    result
+                        .path
+                        .parent()
+                        .and_then(std::path::Path::parent)
+                        .context("Missing Elvish configuration directory")?
+                        .join("rc.elv")
+                        .display()
+                ),
+                _ => shell.activation_hint().to_string(),
+            };
+            if output.mode().is_json() {
+                output.print_json(&serde_json::json!({
+                    "ok": true,
+                    "operation": "completions_install",
+                    "dry_run": dry_run,
+                    "shell": shell.name(),
+                    "path": result.path.display().to_string(),
+                    "installed": !dry_run,
+                    "created_dir": result.created_dir,
+                    "activation_hint": activation_hint,
+                    "warning": result.warning,
+                }));
+            } else {
+                output.print_plain(&format!(
+                    "{} {} completions to {}",
+                    if dry_run {
+                        "Would install"
+                    } else {
+                        "Installed"
+                    },
                     shell.display_name(),
                     result.path.display()
-                );
-                match shell {
-                    util::Shell::Bash => println!(
-                        "Load now: source '{}'",
-                        result.path.display().to_string().replace('\'', "'\\''")
-                    ),
-                    util::Shell::PowerShell => println!(
-                        "Add to your PowerShell profile: . '{}'",
-                        result.path.display().to_string().replace('\'', "''")
-                    ),
-                    util::Shell::Elvish => println!(
-                        "Add to {}: use rust_proxy",
-                        result
-                            .path
-                            .parent()
-                            .and_then(std::path::Path::parent)
-                            .context("Missing Elvish configuration directory")?
-                            .join("rc.elv")
-                            .display()
-                    ),
-                    _ => println!("{}", shell.activation_hint()),
+                ));
+                if !dry_run {
+                    output.print_plain(&activation_hint);
                 }
-            }
-            if let Some(warning) = result.warning {
-                eprintln!("Note: {warning}");
+                if let Some(warning) = result.warning {
+                    output.eprint_plain(&format!("Note: {warning}"));
+                }
             }
         }
         (
@@ -5037,6 +5200,7 @@ fn completions_cmd(shell: Option<Shell>, action: Option<CompletionAction>) -> Re
                 shell,
                 all,
                 dry_run,
+                ..
             }),
         ) => {
             let shells = if all {
@@ -5051,21 +5215,44 @@ fn completions_cmd(shell: Option<Shell>, action: Option<CompletionAction>) -> Re
                 vec![completion_shell(shell)?]
             };
             let mut errors = Vec::new();
+            let mut removals = Vec::new();
             for shell in shells {
                 match util::uninstall_completions(shell, dry_run) {
-                    Ok(result) if !dry_run => println!(
-                        "{} {}",
-                        if result.removed {
-                            "Removed"
+                    Ok(result) => {
+                        if output.mode().is_json() {
+                            removals.push(serde_json::json!({
+                                "shell": shell.name(),
+                                "path": result.path.display().to_string(),
+                                "removed": result.removed,
+                            }));
+                        } else if dry_run {
+                            output.print_plain(&format!(
+                                "Would remove {} completions from {} if present",
+                                shell.display_name(),
+                                result.path.display()
+                            ));
                         } else {
-                            "No completion file at"
-                        },
-                        result.path.display()
-                    ),
-                    Ok(_) => {}
+                            output.print_plain(&format!(
+                                "{} {}",
+                                if result.removed {
+                                    "Removed"
+                                } else {
+                                    "No completion file at"
+                                },
+                                result.path.display()
+                            ));
+                        }
+                    }
                     Err(error) => errors.push(format!("{}: {error:#}", shell.display_name())),
                 }
             }
+            output.print_json(&serde_json::json!({
+                "ok": errors.is_empty(),
+                "operation": "completions_uninstall",
+                "dry_run": dry_run,
+                "results": removals,
+                "errors": errors,
+            }));
             if !errors.is_empty() {
                 bail!("Completion removal failed: {}", errors.join("; "));
             }
@@ -5095,33 +5282,73 @@ fn completion_shell(shell: Option<Shell>) -> Result<util::Shell> {
 
 fn service_cmd(action: ServiceAction, output: &OutputDispatcher) -> Result<()> {
     match action {
-        ServiceAction::Install { replace, dry_run } => {
+        ServiceAction::Install {
+            replace, dry_run, ..
+        } => {
             let unit_dir = std::path::Path::new("/etc/systemd/system");
+            let unit_path = unit_dir.join("rust_proxy.service");
             let unit = render_service("root", "root", true)?;
             if dry_run {
-                println!("{unit}");
-                if replace {
-                    println!("Would verify {}/rust_proxy.service, preserve a backup of any differing regular unit, atomically replace it, then run systemctl daemon-reload.", unit_dir.display());
+                let publication = if replace {
+                    "Preserve a backup of any differing regular unit and atomically replace it."
                 } else {
-                    println!("Would verify and install {}/rust_proxy.service, preserving any differing existing unit, then run systemctl daemon-reload.", unit_dir.display());
+                    "Install the verified unit, preserving any differing existing unit."
+                };
+                if output.mode().is_json() {
+                    output.print_json(&serde_json::json!({
+                        "ok": true,
+                        "operation": "service_install",
+                        "dry_run": true,
+                        "unit_path": unit_path.display().to_string(),
+                        "replace": replace,
+                        "unit": unit,
+                        "actions": [
+                            "Verify the generated unit with systemd-analyze verify.",
+                            publication,
+                            "Run systemctl daemon-reload.",
+                        ],
+                        "changes_service_enablement": false,
+                        "starts_service": false,
+                    }));
+                } else {
+                    output.print_plain(&unit);
+                    output.print_plain(&format!(
+                        "Would verify {}. {publication} Then run systemctl daemon-reload.",
+                        unit_path.display()
+                    ));
                 }
                 return Ok(());
             }
             iptables::require_root().context("Service installation requires root (use sudo)")?;
             let installed = util::install_service_unit(&unit, unit_dir, replace)?;
-            output.print_plain(&format!(
-                "{} {} and reloaded systemd.",
-                if installed.changed {
-                    "Installed"
-                } else {
-                    "Verified existing"
-                },
-                installed.unit_path.display(),
-            ));
-            if let Some(backup) = installed.backup_path {
-                output.print_plain(&format!("Previous unit preserved at {}", backup.display()));
+            if output.mode().is_json() {
+                output.print_json(&serde_json::json!({
+                    "ok": true,
+                    "operation": "service_install",
+                    "dry_run": false,
+                    "unit_path": installed.unit_path.display().to_string(),
+                    "backup_path": installed.backup_path.as_ref().map(|path| path.display().to_string()),
+                    "changed": installed.changed,
+                    "systemd_reloaded": true,
+                    "changes_service_enablement": false,
+                    "starts_service": false,
+                }));
+            } else {
+                output.print_plain(&format!(
+                    "{} {} and reloaded systemd.",
+                    if installed.changed {
+                        "Installed"
+                    } else {
+                        "Verified existing"
+                    },
+                    installed.unit_path.display(),
+                ));
+                if let Some(backup) = installed.backup_path {
+                    output.print_plain(&format!("Previous unit preserved at {}", backup.display()));
+                }
+                output
+                    .print_plain("To enable and start it: sudo systemctl enable --now rust_proxy");
             }
-            output.print_plain("To enable and start it: sudo systemctl enable --now rust_proxy");
             Ok(())
         }
         ServiceAction::Generate {
@@ -5129,6 +5356,7 @@ fn service_cmd(action: ServiceAction, output: &OutputDispatcher) -> Result<()> {
             user,
             group,
             hardened,
+            ..
         } => service_generate(output_path, user, group, hardened, output),
     }
 }
@@ -5152,18 +5380,30 @@ fn service_generate(
     std::fs::write(&output_path, service_content)
         .with_context(|| format!("Failed to write {}", output_path.display()))?;
 
-    output.print_plain(&format!(
-        "Generated systemd service file: {}",
-        output_path.display()
-    ));
-    output.print_plain("");
-    output.print_plain("To install:");
-    output.print_plain(&format!(
-        "  sudo cp {} /etc/systemd/system/rust_proxy.service",
-        output_path.display()
-    ));
-    output.print_plain("  sudo systemctl daemon-reload");
-    output.print_plain("  sudo systemctl enable --now rust_proxy");
+    if output.mode().is_json() {
+        output.print_json(&serde_json::json!({
+            "ok": true,
+            "operation": "service_generate",
+            "unit_path": output_path.display().to_string(),
+            "user": user,
+            "group": group,
+            "hardened": hardened,
+            "installed": false,
+        }));
+    } else {
+        output.print_plain(&format!(
+            "Generated systemd service file: {}",
+            output_path.display()
+        ));
+        output.print_plain("");
+        output.print_plain("To install:");
+        output.print_plain(&format!(
+            "  sudo cp {} /etc/systemd/system/rust_proxy.service",
+            output_path.display()
+        ));
+        output.print_plain("  sudo systemctl daemon-reload");
+        output.print_plain("  sudo systemctl enable --now rust_proxy");
+    }
 
     Ok(())
 }

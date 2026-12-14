@@ -755,14 +755,39 @@ remaining silent on success. Combining this option with `--test-connectivity`
 shares one bounded probe round.
 
 ### Output formats
-Machine output supports JSON or TOON.
+Commands use human output on an interactive terminal and one structured JSON
+document when stdout is piped or redirected. This includes configuration
+mutations, activation/deactivation, reload, dependency diagnostics, service
+installation/generation, and completion installation/removal. `--json` and
+`--format json|toon` explicitly select machine output; the existing environment
+format preferences also apply. CI/agent environments and `NO_COLOR` select
+machine output automatically.
 
 ```bash
 rust_proxy list --format json
 rust_proxy list --format toon
+rust_proxy activate primary --json
+rust_proxy deactivate --keep-rules --format toon
+rust_proxy reload --wait --json
+rust_proxy service install --dry-run --json
+rust_proxy completions install --shell bash --dry-run --json
 RUST_PROXY_OUTPUT_FORMAT=toon rust_proxy status --json
 TOON_DEFAULT_FORMAT=toon rust_proxy list --json
 ```
+
+Mutation results describe what was saved or changed. Saving a selected proxy
+does not itself confirm that a running daemon applied it; use `reload --wait`
+and `status` for the daemon's acknowledgement and observed state. Service
+installation reports unit publication and manager reload separately from
+starting or enabling the service. Previews include the proposed actions and
+leave configuration, files, and service state unchanged.
+
+Shell completion **generation** (`completions bash` or `completions generate bash`)
+emits the raw script, since stdout is its file payload. Help/version output,
+quiet-mode silence, and the long-running daemon log stream are also separate
+from command result documents. Daemon logs and error diagnostics go to stderr;
+command failures retain nonzero exit statuses. An interactive `activate --select`
+requires terminal input and human output; scripts should supply a proxy ID.
 
 ### `rust_proxy diagnose`
 Check system dependencies.

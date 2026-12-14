@@ -251,7 +251,7 @@ pub struct CompletionRemoval {
 /// * `shell` - The shell to install completions for
 /// * `cmd` - The clap Command to generate completions from
 /// * `bin_name` - The binary name to use in the completions
-/// * `dry_run` - If true, print what would be done without making changes
+/// * `dry_run` - If true, return the planned destination without making changes
 ///
 /// # Returns
 ///
@@ -297,11 +297,6 @@ pub fn install_completions(
     };
 
     if dry_run {
-        println!(
-            "Would install {} completions to {}",
-            shell.display_name(),
-            path.display()
-        );
         return Ok(InstallResult {
             path,
             created_dir: false,
@@ -341,7 +336,7 @@ pub fn install_completions(
 /// # Arguments
 ///
 /// * `shell` - The shell whose completions should be removed
-/// * `dry_run` - If true, print what would be done without making changes
+/// * `dry_run` - If true, return the planned destination without making changes
 ///
 /// # Returns
 ///
@@ -358,11 +353,6 @@ pub fn uninstall_completions(shell: Shell, dry_run: bool) -> Result<CompletionRe
     let path = shell.completion_path()?;
 
     if dry_run {
-        println!(
-            "Would remove {} completions from {} if present",
-            shell.display_name(),
-            path.display()
-        );
         return Ok(CompletionRemoval {
             path,
             removed: false,
