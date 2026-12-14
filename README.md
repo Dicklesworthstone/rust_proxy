@@ -1066,6 +1066,15 @@ capped at half the caller's remaining connection budget, so a resolver outage
 leaves time to establish the tunnel. Without a usable saved answer, the usual
 resolver and connection deadlines apply.
 
+Health and latency probes can also use a recent saved upstream answer when
+their native DNS worker reservation is full. They open no additional resolver
+work and still perform the actual TCP, authenticated CONNECT, or complete GET
+transaction within their existing deadline. A successful health transaction
+can therefore drive failover or failback during resolver saturation; a 407,
+connection refusal, or incomplete health response still records a failure.
+An uncached, expired, or invalidated endpoint continues to defer without
+changing its remote health or latency history.
+
 Successful upstream discovery during startup, reload, and periodic refresh also
 supplies this cache. The first client can therefore use a startup answer during
 a subsequent DNS outage even when health and latency probes are disabled.
@@ -1088,8 +1097,9 @@ Saved addresses still require the current socket mark or applied firewall
 exclusion, and HTTPS continues to validate the configured proxy hostname.
 Authentication, TLS, TCP, or CONNECT errors do not restore an older DNS answer.
 Fallback and DNS recovery are logged; the
-`rust_proxy_upstream_dns_fallbacks_total` metric counts resolver-error and
-resolver-timeout fallbacks without recording hostnames or credentials as labels.
+`rust_proxy_upstream_dns_fallbacks_total` metric distinguishes `resolver_error`,
+`resolver_timeout`, and `resolver_capacity` fallbacks without recording
+hostnames or credentials as labels.
 
 ### Restarting during a source outage
 
@@ -1531,8 +1541,9 @@ four for live forwarding even when both kinds of background work stall.
 Routing discovery, provider feeds and latency samples share a further
 24-worker limit, leaving four workers for health checks. Latency samples have
 their own four-worker cap within that background budget. When local DNS
-capacity is occupied, a latency sample defers for one second without changing
-the endpoint's latency or remote failure history. These quotas stay held by
+capacity is occupied and no usable upstream answer is cached, a latency sample
+defers for one second without changing the endpoint's latency or remote failure
+history. These quotas stay held by
 the native worker after its caller times out and are released only when it
 returns.
 

@@ -391,9 +391,11 @@ impl UpstreamDnsCache {
         reason: &'static str,
         error: anyhow::Error,
     ) -> Result<Vec<SocketAddr>> {
-        // Local probe contention is not a failed DNS observation. Preserve
-        // its typed deferral rather than treating it as endpoint evidence.
-        if error.is::<ProbeDnsCapacityUnavailable>() || tokio::time::Instant::now() >= deadline {
+        // A saved address does not establish endpoint health. When native
+        // workers are occupied, it lets the caller perform its actual bounded
+        // TCP/TLS/CONNECT or GET operation without starting another lookup.
+        // A missing or expired answer preserves the original typed deferral.
+        if tokio::time::Instant::now() >= deadline {
             return Err(error);
         }
         let now = Instant::now();
@@ -492,7 +494,14 @@ impl UpstreamDnsCache {
                 self.remember(&key, &observation, &answer, Instant::now());
                 Ok(answer.addresses)
             }
-            Ok(Err(error)) => self.fallback(&key, deadline, "resolver_error", error),
+            Ok(Err(error)) => {
+                let reason = if error.is::<ProbeDnsCapacityUnavailable>() {
+                    "resolver_capacity"
+                } else {
+                    "resolver_error"
+                };
+                self.fallback(&key, deadline, reason, error)
+            }
             Err(error) => self.fallback(
                 &key,
                 deadline,
@@ -2326,13 +2335,14 @@ mod tests {
                         );
                     }
                     "deferred" => {
-                        let error = cache
-                            .lookup(host, 3128, upstream_deadline(), async {
-                                Err(ProbeDnsCapacityUnavailable.into())
-                            })
-                            .await
-                            .expect_err("probe contention should remain a deferral");
-                        assert!(error.is::<ProbeDnsCapacityUnavailable>());
+                        assert_eq!(
+                            cache
+                                .lookup(host, 3128, upstream_deadline(), async {
+                                    Err(ProbeDnsCapacityUnavailable.into())
+                                })
+                                .await?,
+                            vec![saved]
+                        );
                     }
                     "cancelled" => {
                         let cancelled =
@@ -2566,20 +2576,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upstream_fallback_preserves_local_probe_deferral_and_caller_deadline() -> Result<()> {
+    async fn upstream_capacity_fallback_preserves_age_invalidation_and_caller_deadline(
+    ) -> Result<()> {
         let cache = UpstreamDnsCache::default();
         let host = "proxy.capacity.invalid";
         let address: SocketAddr = "192.0.2.1:3128".parse()?;
+        let denied =
+            || async { Err(anyhow::Error::new(ProbeDnsCapacityUnavailable).context("Probe DNS")) };
+        let error = cache
+            .lookup(host, 3128, upstream_deadline(), denied())
+            .await
+            .expect_err("an uncached endpoint bypassed resolver admission");
+        assert!(error.is::<ProbeDnsCapacityUnavailable>());
         cache
             .lookup(host, 3128, upstream_deadline(), async { Ok(vec![address]) })
             .await?;
-        let error = cache
-            .lookup(host, 3128, upstream_deadline(), async {
-                Err(anyhow::Error::new(ProbeDnsCapacityUnavailable).context("Probe DNS"))
-            })
-            .await
-            .expect_err("local admission was mislabeled a failed resolver");
-        assert!(error.is::<ProbeDnsCapacityUnavailable>());
+        let key = (host.to_owned(), 3128);
+        let succeeded_at = cache.entries.lock()[&key].succeeded_at;
+        for _ in 0..3 {
+            assert_eq!(
+                cache
+                    .lookup(host, 3128, upstream_deadline(), denied())
+                    .await?,
+                vec![address]
+            );
+            assert_eq!(cache.entries.lock()[&key].succeeded_at, succeeded_at);
+        }
         let error = cache
             .lookup(host, 3128, tokio::time::Instant::now(), async {
                 Ok(vec![address])
@@ -2601,6 +2623,24 @@ mod tests {
             tokio::time::Instant::now() < deadline,
             "DNS left no transport budget"
         );
+        cache.entries.lock().get_mut(&key).unwrap().succeeded_at =
+            Instant::now().checked_sub(UPSTREAM_DNS_FALLBACK_AGE);
+        let error = cache
+            .lookup(host, 3128, upstream_deadline(), denied())
+            .await
+            .expect_err("an expired answer bypassed resolver admission");
+        assert!(error.is::<ProbeDnsCapacityUnavailable>());
+        cache
+            .lookup(host, 3128, upstream_deadline(), async { Ok(vec![address]) })
+            .await?;
+        cache
+            .lookup(host, 3128, upstream_deadline(), async { Ok(Vec::new()) })
+            .await?;
+        let error = cache
+            .lookup(host, 3128, upstream_deadline(), denied())
+            .await
+            .expect_err("an empty authoritative answer revived an old endpoint");
+        assert!(error.is::<ProbeDnsCapacityUnavailable>());
         Ok(())
     }
 
@@ -3268,6 +3308,191 @@ mod tests {
         Ok(())
     }
 
+    async fn cached_health_recovery_while_dns_is_saturated(
+        primary: crate::config::ProxyConfig,
+        primary_listener: tokio::net::TcpListener,
+        backup: crate::config::ProxyConfig,
+        backup_listener: tokio::net::TcpListener,
+        target: crate::config::HealthCheckTarget,
+    ) -> Result<()> {
+        use crate::config::AppConfig;
+        use crate::state::{HealthStatus, RuntimeState, StateStore};
+        use std::sync::atomic::{AtomicU16, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::watch;
+        use tokio::task::JoinSet;
+
+        async fn serve(listener: TcpListener, status: Arc<AtomicU16>) -> Result<()> {
+            loop {
+                let (mut socket, _) = listener.accept().await?;
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    anyhow::ensure!(request.len() < 1024, "unexpected CONNECT request size");
+                    request.push(socket.read_u8().await?);
+                }
+                let request = String::from_utf8(request)?;
+                assert!(request.starts_with("CONNECT target.invalid:443 HTTP/1.1\r\n"));
+                assert!(request.contains(
+                    "Proxy-Authorization: Basic cXVvdGEtdXNlcjpxdW90YS1wYXNzd29yZA==\r\n"
+                ));
+                let code = status.load(Ordering::SeqCst);
+                socket
+                    .write_all(format!("HTTP/1.1 {code} Proxy response\r\n\r\n").as_bytes())
+                    .await?;
+            }
+        }
+
+        let endpoints = [
+            (
+                "localhost".to_owned(),
+                primary_listener.local_addr()?.port(),
+            ),
+            ("localhost".to_owned(), backup_listener.local_addr()?.port()),
+        ];
+        let ages: Vec<_> = {
+            let cache = UPSTREAM_DNS_CACHE.entries.lock();
+            endpoints
+                .iter()
+                .map(|key| cache[key].succeeded_at)
+                .collect()
+        };
+        let primary_status = Arc::new(AtomicU16::new(407));
+        let mut servers = JoinSet::new();
+        servers.spawn(serve(primary_listener, primary_status.clone()));
+        let backup_server = servers.spawn(serve(backup_listener, Arc::new(AtomicU16::new(200))));
+        let primary_id = primary.id.clone();
+        let backup_id = backup.id.clone();
+        let mut config = AppConfig {
+            proxies: vec![primary, backup],
+            active_proxy: Some(primary_id.clone()),
+            ..AppConfig::default()
+        };
+        config.settings.health_check_target = target;
+        config.settings.health_check_interval_secs = 1;
+        config.settings.health_check_timeout_ms = 1000;
+        config.settings.consecutive_failures_threshold = 1;
+        config.settings.failback_delay_secs = 0;
+        config.settings.degradation_delay_secs = 0;
+        let state = Arc::new(StateStore::new_for_testing());
+        let runtime = RuntimeState::new(Some(primary_id.clone()));
+        let (_config_tx, config_rx) = watch::channel(Arc::new(config));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut workers = JoinSet::new();
+        workers.spawn(crate::health::health_check_loop(
+            config_rx,
+            state.clone(),
+            runtime.clone(),
+            stop_rx,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while runtime.get_effective_proxy().await.as_ref() != Some(&backup_id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let stats = state.get_all_stats().await;
+        assert_eq!(stats[&primary_id].health_status, HealthStatus::Unhealthy);
+        assert!(stats[&primary_id]
+            .last_failure_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("407")));
+        assert!(stats[&primary_id].consecutive_failures >= 1);
+        assert_eq!(stats[&backup_id].health_status, HealthStatus::Healthy);
+        assert!(
+            crate::metrics::HEALTH_CHECKS
+                .with_label_values(&[&primary_id, "unhealthy"])
+                .get()
+                >= 1.0
+        );
+        assert_eq!(
+            crate::metrics::FAILOVERS
+                .with_label_values(&[&primary_id, &backup_id])
+                .get(),
+            1.0
+        );
+
+        // A fresh authenticated CONNECT over the saved address is sufficient
+        // recovery evidence even while every native probe worker stays stuck.
+        primary_status.store(200, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while runtime.get_effective_proxy().await.as_ref() != Some(&primary_id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        assert!(!runtime.is_failed_over().await);
+        assert!(state.latest_health_check_succeeded(&primary_id).await);
+        assert_eq!(
+            crate::metrics::FAILOVERS
+                .with_label_values(&[&backup_id, &primary_id])
+                .get(),
+            1.0
+        );
+
+        // Closing the backup listener turns the next cached-address attempt
+        // into a real TCP refusal. DNS contention must not hide that failure.
+        backup_server.abort();
+        assert!(servers
+            .join_next()
+            .await
+            .unwrap()
+            .unwrap_err()
+            .is_cancelled());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while state.get_health_status(&backup_id).await != HealthStatus::Unhealthy {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let stats = state.get_all_stats().await;
+        assert!(stats[&backup_id]
+            .last_failure_reason
+            .as_deref()
+            .is_some_and(|reason| reason.to_ascii_lowercase().contains("refused")));
+        assert!(
+            crate::metrics::HEALTH_CHECKS
+                .with_label_values(&[&backup_id, "unhealthy"])
+                .get()
+                >= 1.0
+        );
+        assert_eq!(
+            runtime.get_effective_proxy().await.as_ref(),
+            Some(&primary_id)
+        );
+        for id in [&primary_id, &backup_id] {
+            assert_eq!(
+                crate::metrics::HEALTH_CHECKS
+                    .with_label_values(&[id, "deferred"])
+                    .get(),
+                0.0
+            );
+        }
+        assert!(
+            crate::metrics::UPSTREAM_DNS_FALLBACKS
+                .with_label_values(&["resolver_capacity"])
+                .get()
+                >= 5.0
+        );
+        assert_eq!(NON_FORWARDING_LOOKUP_SLOTS.available_permits(), 0);
+        assert_eq!(
+            SYSTEM_LOOKUP_SLOTS.available_permits(),
+            MAX_CONCURRENT_DNS - MAX_NON_FORWARDING_DNS
+        );
+        {
+            let cache = UPSTREAM_DNS_CACHE.entries.lock();
+            for (key, age) in endpoints.iter().zip(ages) {
+                assert_eq!(cache[key].succeeded_at, age, "a real probe renewed DNS age");
+            }
+        }
+        stop_tx.send(true)?;
+        tokio::time::timeout(Duration::from_secs(2), workers.join_next())
+            .await?
+            .unwrap()?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn stalled_probe_dns_preserves_live_hostname_tunnels() -> Result<()> {
         use crate::config::{AppConfig, HealthCheckTarget, ProxyAuth, ProxyConfig};
@@ -3410,6 +3635,19 @@ mod tests {
             host: "target.invalid".into(),
             port: 443,
         };
+        let cold_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let cold_port = cold_listener.local_addr()?.port();
+        let mut cold_proxy = proxy.clone();
+        cold_proxy.id = "dns-reserved-uncached".into();
+        cold_proxy.url = format!("http://localhost:{cold_port}");
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut primary = proxy.clone();
+        primary.id = "dns-cached-primary".into();
+        primary.url = format!("http://localhost:{}", primary_listener.local_addr()?.port());
+        let backup_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut backup = proxy.clone();
+        backup.id = "dns-cached-backup".into();
+        backup.url = format!("http://localhost:{}", backup_listener.local_addr()?.port());
         let mut releases = Vec::new();
         for _ in 0..MAX_LATENCY_DNS {
             releases.push(stall_native_lookup(LookupKind::Latency).await?);
@@ -3442,6 +3680,8 @@ mod tests {
         // Latency and discovery share the background quota: the health service
         // still resolves localhost and completes authenticated CONNECT here.
         assert_probe_works(&proxy, &connect_target, &listener).await?;
+        assert_probe_works(&primary, &connect_target, &primary_listener).await?;
+        assert_probe_works(&backup, &connect_target, &backup_listener).await?;
         for _ in MAX_BACKGROUND_DNS..MAX_NON_FORWARDING_DNS {
             releases.push(stall_native_lookup(LookupKind::Health).await?);
         }
@@ -3451,8 +3691,57 @@ mod tests {
             MAX_CONCURRENT_DNS - MAX_NON_FORWARDING_DNS,
         );
 
-        // Local saturation must defer every real health path before its
-        // endpoint deadline, without opening a socket or recording a failure.
+        cached_health_recovery_while_dns_is_saturated(
+            primary,
+            primary_listener,
+            backup,
+            backup_listener,
+            connect_target.clone(),
+        )
+        .await?;
+
+        // GET probes still validate the full authenticated response. Reusing
+        // DNS must neither skip the request nor accept a truncated body.
+        for complete in [true, false] {
+            let get_target = HealthCheckTarget::Get {
+                url: "http://target.invalid/health".into(),
+            };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let (health, server) = tokio::join!(
+                    crate::health::check_proxy_health(&proxy, 1000, &get_target),
+                    async {
+                        let (mut socket, _) = listener.accept().await?;
+                        let mut request = Vec::new();
+                        while !request.ends_with(b"\r\n\r\n") {
+                            anyhow::ensure!(request.len() < 1024, "unexpected GET request size");
+                            request.push(socket.read_u8().await?);
+                        }
+                        let request = String::from_utf8(request)?;
+                        assert!(
+                            request.starts_with("GET http://target.invalid/health HTTP/1.1\r\n")
+                        );
+                        assert!(request.contains(
+                            "Proxy-Authorization: Basic cXVvdGEtdXNlcjpxdW90YS1wYXNzd29yZA==\r\n"
+                        ));
+                        socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+                            .await?;
+                        socket
+                            .write_all(if complete { b"good" } else { b"no" })
+                            .await?;
+                        Ok::<_, anyhow::Error>(())
+                    },
+                );
+                server?;
+                assert_eq!(health.success(), complete, "{:?}", health.failure_reason);
+                assert!(!health.deferred());
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        }
+
+        // An uncached endpoint still defers every real health path before its
+        // deadline, without opening a socket or recording a failure.
         for target in [
             connect_target.clone(),
             HealthCheckTarget::Get {
@@ -3464,12 +3753,12 @@ mod tests {
         ] {
             let health = tokio::time::timeout(
                 Duration::from_millis(250),
-                crate::health::check_proxy_health(&proxy, 5000, &target),
+                crate::health::check_proxy_health(&cold_proxy, 5000, &target),
             )
             .await?;
             assert!(!health.success());
             assert!(health.deferred(), "{:?}", health.failure_reason);
-            let report = crate::ConnectivityResult::from_probe(&proxy.id, health);
+            let report = crate::ConnectivityResult::from_probe(&cold_proxy.id, health);
             let json = serde_json::to_value(&report)?;
             assert_eq!(json["status"], "deferred");
             assert!(json["latency_ms"].is_null());
@@ -3477,7 +3766,7 @@ mod tests {
             assert_eq!(doctor.status, crate::DoctorStatus::Warning);
             assert!(doctor.message.contains("probe deferred"));
             assert!(
-                tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                tokio::time::timeout(Duration::from_millis(30), cold_listener.accept())
                     .await
                     .is_err()
             );
@@ -3491,13 +3780,13 @@ mod tests {
         assert!(direct.deferred());
         let probe_error = tokio::time::timeout(
             Duration::from_millis(100),
-            crate::proxy::connect_probe_tcp("localhost", port),
+            crate::proxy::connect_probe_tcp("localhost", cold_port),
         )
         .await?
         .expect_err("probe bypassed its DNS quota");
         assert!(probe_error.is::<ProbeDnsCapacityUnavailable>());
         assert!(
-            tokio::time::timeout(Duration::from_millis(30), listener.accept())
+            tokio::time::timeout(Duration::from_millis(30), cold_listener.accept())
                 .await
                 .is_err()
         );
@@ -3515,8 +3804,8 @@ mod tests {
         assert_probe_works(&numeric_proxy, &connect_target, &listener).await?;
 
         {
-            // Exhaust even the forwarding reserve: numeric latency sampling
-            // still requires no resolver worker, and carries real TCP bytes.
+            // Exhaust even the forwarding reserve: numeric and cached
+            // latency samples need no new worker and carry real TCP bytes.
             let _forwarding = SYSTEM_LOOKUP_SLOTS
                 .acquire_many(u32::try_from(MAX_CONCURRENT_DNS - MAX_NON_FORWARDING_DNS)?)
                 .await?;
@@ -3530,12 +3819,27 @@ mod tests {
                 Ok::<_, anyhow::Error>(())
             })
             .await??;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let mut cached = crate::proxy::connect_latency_tcp("localhost", port).await?;
+                let (mut peer, _) = listener.accept().await?;
+                cached.write_all(b"cached-latency").await?;
+                let mut payload = [0; 14];
+                peer.read_exact(&mut payload).await?;
+                assert_eq!(&payload, b"cached-latency");
+                let error = crate::proxy::connect_latency_tcp("localhost", cold_port)
+                    .await
+                    .expect_err("an uncached latency sample bypassed native worker limits");
+                assert!(error.is::<ProbeDnsCapacityUnavailable>());
+                assert_eq!(SYSTEM_LOOKUP_SLOTS.available_permits(), 0);
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
         }
 
         // Exercise the real scheduling/publication loop while every probe DNS
         // worker is still blocked. A local deferral must preserve the last
         // endpoint observation instead of driving failover or fail-closed.
-        let id = &proxy.id;
+        let id = &cold_proxy.id;
         let state = Arc::new(StateStore::new_for_testing());
         state
             .record_health_check(id, true, Some(5.0), None, 1)
@@ -3557,7 +3861,7 @@ mod tests {
         let prior_deferred = deferred.get();
         let prior_samples = latency.get_sample_count();
         let mut config = AppConfig {
-            proxies: vec![proxy.clone()],
+            proxies: vec![cold_proxy.clone()],
             active_proxy: Some(id.clone()),
             ..AppConfig::default()
         };
@@ -3651,7 +3955,7 @@ mod tests {
         assert_eq!(LATENCY_LOOKUP_SLOTS.available_permits(), MAX_LATENCY_DNS);
         drop(recovered);
         tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::try_join!(reply_to_connect(&listener, false), async {
+            tokio::try_join!(reply_to_connect(&cold_listener, false), async {
                 while healthy.get() == prior_healthy
                     || state.get_all_stats().await[id].last_health_check
                         == prior_stats[id].last_health_check
